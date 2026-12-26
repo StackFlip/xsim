@@ -10,9 +10,11 @@ import hashlib
 import json
 import os
 import plistlib
+import re
 import resource
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -46,6 +48,7 @@ from runtime import (  # noqa: E402
     profile_boot_timeline,
     xctest_runner,
 )
+from runtime.device_types import PROFILES, write_device_types  # noqa: E402
 
 BANNED_HOST_TOKENS = (
     "/home/" + "sal",
@@ -77,8 +80,8 @@ def _make_trampoline_macho(tramp_uuid: bytes) -> bytes:
     buf = bytearray(0x3000)
     buf[: len(hdr)] = hdr
     buf[len(hdr) : len(hdr) + len(cmds)] = cmds
-    buf[0x169A : 0x169A + 8] = prepare_runtime.EXPECTED_TRAMPOLINE_SPECIAL_BYTES
-    buf[0x16EA : 0x16EA + 8] = prepare_runtime.EXPECTED_TRAMPOLINE_SPAWN_BYTES
+    buf[0x169A : 0x169A + 8] = prepare_runtime.TRAMPOLINE_CALLSITES["x86_64"].special_bytes
+    buf[0x16EA : 0x16EA + 8] = prepare_runtime.TRAMPOLINE_CALLSITES["x86_64"].spawn_bytes
     return bytes(buf)
 
 
@@ -303,19 +306,108 @@ class RuntimeIndexTests(unittest.TestCase):
             prepare_runtime.build_runtime_indexes(*args)
 
 
+def write_sysroot(root: Path, cpu: int) -> Path:
+    library = root / "usr/lib/system/libxsim_kernel.dylib"
+    library.parent.mkdir(parents=True, exist_ok=True)
+    header = struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, 0, 0, 0, 0)
+    library.write_bytes(header)
+    (root / "usr/lib/libSystem.B.dylib").write_bytes(header)
+    return library
+
+
 class ParallelPreparationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.rr = self.base / "RuntimeRoot"
         self.bridges = self.base / "bridges"
+        write_sysroot(self.base, 0x01000007)
 
-    def build_bridges(self) -> dict[str, object]:
+    def test_reject_incomplete_catalog_before_publication(self) -> None:
+        catalog = self.base / "input"
+        catalog.mkdir()
+        _make_test_catalog(catalog)
+        tsv = catalog / "server.v2.tsv"
+        header, row = tsv.read_text().splitlines()
+        for data in (header, header + "\n" + row.replace("4096\t0\t4096", "4096\t1\t4096")):
+            tsv.write_text(data + "\n")
+            with self.assertRaises(ValueError):
+                prepare_runtime.verify_and_install_catalog_v2(catalog, self.base / "published")
+            self.assertFalse((self.base / "published").exists())
+
+    def test_image_worker_no_engine_or_borrowed_cache(self) -> None:
+        version = self.rr / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True)
+        (self.rr / "sbin").mkdir()
+        (self.rr / "sbin/launchd_sim").touch()
+        (self.rr / "usr/lib/system").mkdir(parents=True)
+        catalog = self.base / "input"
+        catalog.mkdir()
+        _make_test_catalog(catalog)
+        for name in prepare_runtime.SIM_SYSTEM_LIBS:
+            (self.base / name).touch()
+        self.bridges.mkdir()
+        (self.bridges / "libsystem_sim_kernel.dylib").touch()
+        apple = self.enterContext(mock.patch.object(prepare_runtime, "verify_coresim_root", return_value={}))
+        self.enterContext(mock.patch.object(prepare_runtime, "_build_bridges", return_value={}))
+        self.enterContext(mock.patch.object(subprocess, "run", side_effect=AssertionError("unexpected command")))
+        prepare = partial(
+            prepare_runtime.prepare_runtime,
+            out_dir=self.base,
+            runtime_root=self.rr,
+            catalog_dir=catalog,
+            coresim_root=self.base,
+            min_free_gib=1,
+            worker=prepare_runtime.ImageInputs(
+                "image-id", self.base, self.base, self.base / "power", self.base / "appctl"
+            ),
+        )
+        version.write_bytes(plistlib.dumps({"ProductVersion": "26.4"}))
+        with self.assertRaisesRegex(ValueError, "26.5"):
+            prepare()
+        version.write_bytes(plistlib.dumps({"ProductVersion": "26.5", "ProductBuildVersion": "fixture"}))
+        with self.assertRaisesRegex(ValueError, "launchd_sim"):
+            prepare()
+        self.assertFalse((self.base / "prepared-manifest.json").exists())
+        launchd = b"test" * 1024
+        (self.rr / "sbin/launchd_sim").write_bytes(launchd)
+        table = catalog / "server.v2.tsv"
+        digest = hashlib.sha256(launchd).hexdigest()
+        table.write_text(table.read_text().replace("a" * 64, digest).replace("b" * 64, digest))
+        receipt = prepare()
+        self.assertEqual(receipt["image_id"], "image-id")
+        self.assertIsNone(receipt["dyld_cache"])
+        self.assertEqual(receipt["simulator_arch"], "x86_64")
+        write_sysroot(self.base, 0x0100000C)
+        self.assertEqual(prepare()["simulator_arch"], "arm64")
+        # A cache of the other architecture would leave dyld_sim without any cache.
+        cache = self.base / "x86-cache"
+        cache.mkdir()
+        for name in prepare_runtime.DYLD_CACHES["x86_64"].files:
+            (cache / name).write_bytes(b"cache")
+        with self.assertRaisesRegex(ValueError, "x86_64.*arm64"):
+            prepare(dyld_cache_dir=cache)
+        self.assertTrue((self.base / "overlay/usr/lib/system/libsystem_sim_kernel.dylib").is_file())
+        self.assertTrue((self.base / "catalog/ro-hash-index.bin").is_file())
+        self.assertFalse((self.base / "toolchain-cache").exists())
+        # Without Xcode the simulator parts are xsim's own, so nothing of Apple's is looked for.
+        apple.assert_called()
+        apple.reset_mock()
+        own = prepare(coresim_root=None)["coresim"]
+        apple.assert_not_called()
+        assert isinstance(own, dict)
+        self.assertEqual(own["coresim_root"], str((self.base / "devices").resolve()))
+        self.assertEqual((own["device_type_name"], own["coresimulator_version"]), ("iPhone 17e", ""))
+        self.assertTrue((self.base / "devices" / str(own["device_profile_rel"])).is_file())
+        self.assertFalse((self.base / "CoreSimulator").exists())
+
+    def build_bridges(self, appctl: Path | None = None) -> dict[str, object]:
         return prepare_runtime._build_bridges(
             runtime_root=self.rr,
             sysroot_dir=self.base,
             sim_system_dir=self.base,
             bridges_dir=self.bridges,
             runtime_version="26.4",
+            appctl=appctl,
         )
 
     def test_bridge_order_overlap_and_failure(self) -> None:
@@ -336,7 +428,20 @@ class ParallelPreparationTests(unittest.TestCase):
 
         self.enterContext(mock.patch.object(prepare_runtime, "build_per_runtime_bridges", side_effect=runtime_pair))
         self.enterContext(mock.patch.object(prepare_runtime, "compile_iokit_power_bridge", side_effect=power))
-        for name in ("spawn_stdio", "audio_host", "a11y_host", "webinspector", "xcuitest", "net_proxy", "indigo_input"):
+        for name in (
+            "spawn_stdio",
+            "audio_host",
+            "a11y_host",
+            "webinspector",
+            "xcuitest",
+            "net_proxy",
+            "indigo_input",
+            "sfb_listener",
+            "screen_client",
+            "input_client",
+            "screen_server",
+            "fast_fs",
+        ):
             self.enterContext(mock.patch.object(prepare_runtime, f"compile_{name}_bridge", return_value={}))
         appctl = self.enterContext(mock.patch.object(prepare_runtime, "compile_appctl_bridge", return_value=None))
         keys = [
@@ -350,14 +455,119 @@ class ParallelPreparationTests(unittest.TestCase):
             "xcuitest_bridge",
             "net_proxy_sim",
             "indigo_input_bridge",
+            "sfb_listener",
+            "screen_client_sim",
+            "input_client_sim",
+            "screen_server",
+            "fast_fs_sim",
         ]
         self.assertEqual(list(self.build_bridges()), keys)
-        appctl.assert_called_once_with(self.bridges / "xsim-appctl", runtime_version="26.4")
+        appctl.assert_called_once_with(self.bridges / "xsim-appctl", runtime_version="26.4", arch="x86_64")
         appctl.return_value = {"sha256": "ok"}
         self.assertEqual(list(self.build_bridges()), [*keys, "appctl"])
         appctl.side_effect = RuntimeError("compile failed")
         with self.assertRaisesRegex(RuntimeError, "compile failed"):
             self.build_bridges()
+
+        # The preparation image has no Apple SDK, so it must use its own copy or fail.
+        appctl.reset_mock(side_effect=True)
+        with self.assertRaisesRegex(FileNotFoundError, "appctl"):
+            self.build_bridges(appctl=self.base / "appctl")
+        (self.base / "appctl").write_bytes(b"prebuilt")
+        receipt = self.build_bridges(appctl=self.base / "appctl")["appctl"]
+        installed = self.bridges / "xsim-appctl"
+        self.assertEqual(installed.read_bytes(), b"prebuilt")
+        self.assertEqual(receipt, {"path": str(installed), "sha256": hashlib.sha256(b"prebuilt").hexdigest()})
+        self.assertTrue(installed.stat().st_mode & 0o100)
+        appctl.assert_not_called()
+
+    def test_bridges_follow_the_architecture_of_the_image(self) -> None:
+        names = [name for name in dir(prepare_runtime) if re.fullmatch(r"compile_\w+_bridge", name)]
+        guest = [name for name in names if name != "compile_iokit_power_bridge"]
+        self.assertEqual(len(guest), 13)
+        compilers = {
+            name: self.enterContext(mock.patch.object(prepare_runtime, name, return_value={})) for name in names
+        }
+        pair = self.enterContext(mock.patch.object(prepare_runtime, "build_per_runtime_bridges"))
+        pair.return_value = {}
+        for arch, cpu in (("x86_64", 0x01000007), ("arm64", 0x0100000C)):
+            write_sysroot(self.base, cpu)
+            self.build_bridges()
+            for call in (pair, *(compilers[name] for name in guest)):
+                self.assertEqual(call.call_args.kwargs["arch"], arch)
+
+        both = struct.pack(">2I", 0xCAFEBABE, 2)
+        for cpu in (0x01000007, 0x0100000C):
+            both += struct.pack(">5I", cpu, 0, 4096, 32, 12)
+        (self.base / "usr/lib/libSystem.B.dylib").write_bytes(both)
+        self.build_bridges()
+        display = ("compile_sfb_listener_bridge", "compile_screen_server_bridge", "compile_indigo_input_bridge")
+        for name in guest:
+            expected = "x86_64" if name in display else "arm64"
+            self.assertEqual(compilers[name].call_args.kwargs["arch"], expected, name)
+
+    def test_display_programs_are_x86_64_wherever_darling_runs_it(self) -> None:
+        """Apple's macOS frameworks, which sfb-listener loads, have x86_64 and arm64e slices only."""
+        write_sysroot(self.base, 0x0100000C)
+        library = self.base / "usr/lib/libSystem.B.dylib"
+        thin = {cpu: struct.pack("<8I", 0xFEEDFACF, cpu, 0, 6, 0, 0, 0, 0) for cpu in (0x01000007, 0x0100000C)}
+        both = struct.pack(">2I", 0xCAFEBABE, 2)
+        for cpu in thin:
+            both += struct.pack(">5I", cpu, 0, 4096, 32, 12)
+        for data, expected in ((thin[0x01000007], "x86_64"), (both, "x86_64"), (thin[0x0100000C], "arm64")):
+            library.write_bytes(data)
+            self.assertEqual(prepare_runtime.display_arch(self.base), expected)
+        for bad in (b"", b"\x7fELF" + bytes(28), both[:20]):
+            library.write_bytes(bad)
+            with self.assertRaisesRegex(ValueError, "libSystem"):
+                prepare_runtime.display_arch(self.base)
+
+    def test_sysroot_architecture_is_never_guessed(self) -> None:
+        library = write_sysroot(self.base, 0x0100000C)
+        self.assertEqual(prepare_runtime.sysroot_arch(self.base), "arm64")
+        both = struct.pack(">2I", 0xCAFEBABE, 2)
+        for cpu in (0x01000007, 0x0100000C):
+            both += struct.pack(">5I", cpu, 0, 4096, 32, 12)
+        for bad in (both, struct.pack("<8I", 0xFEEDFACF, 7, 0, 6, 0, 0, 0, 0), b"", b"\x7fELF" + bytes(28)):
+            library.write_bytes(bad)
+            with self.assertRaisesRegex(ValueError, "libxsim_kernel"):
+                prepare_runtime.sysroot_arch(self.base)
+        library.unlink()
+        with self.assertRaises(FileNotFoundError):
+            prepare_runtime.sysroot_arch(self.base)
+
+    def test_missing_simulator_sdk_is_reported(self) -> None:
+        with (
+            mock.patch.object(prepare_runtime, "resolve_ios_sim_sdk", return_value=None),
+            mock.patch.object(sys, "stderr", new_callable=StringIO) as err,
+        ):
+            self.assertIsNone(prepare_runtime.compile_appctl_bridge(self.bridges / "xsim-appctl"))
+        self.assertIn("XSIM_IOS_SDK", err.getvalue())
+
+    def test_appctl_is_compiled_for_the_requested_architecture(self) -> None:
+        def run(cmd: list[str], **_kwargs: object) -> None:
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"x")
+
+        output = self.bridges / "xsim-appctl"
+        for arch in ("x86_64", "arm64"):
+            with (
+                mock.patch.object(prepare_runtime, "resolve_ios_sim_sdk", return_value=self.base),
+                mock.patch.object(prepare_runtime, "find_llvm_tool", return_value="tool"),
+                mock.patch.object(prepare_runtime, "sign_macho_adhoc"),
+                mock.patch.object(prepare_runtime.subprocess, "run", side_effect=run) as commands,
+            ):
+                prepare_runtime.compile_appctl_bridge(output, arch=arch)
+                prepare_runtime.compile_appctl_bridge(output, headers=Path("/darling/MacOSX.sdk"), arch=arch)
+            compile_cmd, link_cmd, own_cmd, _ = (call.args[0] for call in commands.call_args_list)
+            self.assertIn(f"--target={arch}-apple-ios17.0-simulator", compile_cmd)
+            self.assertEqual(compile_cmd[compile_cmd.index("-isysroot") + 1], str(self.base))
+            self.assertEqual(own_cmd[own_cmd.index("-isysroot") + 1], "/darling/MacOSX.sdk")
+            self.assertEqual(link_cmd[link_cmd.index("-arch") + 1], arch)
+            # Linking must not depend on an SDK.
+            self.assertNotIn("-syslibroot", link_cmd)
+            self.assertEqual(sum(part.endswith(".tbd") for part in link_cmd), len(prepare_runtime.APPCTL_IMPORTS))
+        with self.assertRaisesRegex(ValueError, "riscv64"):
+            prepare_runtime.compile_appctl_bridge(output, arch="riscv64")
 
     def test_concurrent_compilers_stage_isolated_outputs_and_preserve_previous_file(self) -> None:
         self.bridges.mkdir()
@@ -411,7 +621,7 @@ class ParallelPreparationTests(unittest.TestCase):
         def extract(*args: object) -> dict[str, str]:
             self.assertFalse(started.is_set())
             extracted.set()
-            return {"sysroot": "sys", "sim_system": "sim", "image_id": "id"}
+            return {"sysroot": str(self.base), "sim_system": "sim", "image_id": "id"}
 
         def cache(**kwargs: object) -> dict[str, str]:
             self.assertTrue(extracted.is_set())
@@ -501,6 +711,21 @@ class RuntimeUnitTests(unittest.TestCase):
         macros_fat, _ = prepare_runtime.extract_trampoline_macros(fat_blob)
         self.assertEqual(macros_fat, macros)
 
+        # The arm64 slice has its own callsites; a slice of the other architecture is not accepted.
+        with self.assertRaises(ValueError):
+            prepare_runtime.extract_trampoline_macros(tramp, "arm64")
+        arm = bytearray(tramp)
+        struct.pack_into("<I", arm, 4, 0x0100000C)
+        arm[0x1858:0x1860] = bytes.fromhex("82008052b0000094")
+        arm[0x189C:0x18A4] = bytes.fromhex("e40313aa8d000094")
+        macros_arm, meta_arm = prepare_runtime.extract_trampoline_macros(bytes(arm), "arm64")
+        self.assertEqual(meta_arm["arch"], "arm64")
+        self.assertIn("-DXSIM_TRAMPOLINE_SPAWN_RETURN=0x18a4", macros_arm)
+        self.assertIn("-DXSIM_TRAMPOLINE_SPECIAL_RETURN=0x1860", macros_arm)
+        arm[0x18A0] ^= 0xFF
+        with self.assertRaises(ValueError):
+            prepare_runtime.extract_trampoline_macros(bytes(arm), "arm64")
+
         # Mutated callsite fails fast
         bad = bytearray(tramp)
         bad[0x16EA] ^= 0xFF
@@ -512,6 +737,15 @@ class RuntimeUnitTests(unittest.TestCase):
             lc = struct.pack("<6I", 0x32, 24, 1, 0x0B0000, 0x0B0000, 0)
             hdr = struct.pack("<8I", 0xFEEDFACF, 0x01000007, 3, 6, 1, len(lc), 0, 0)
             dylib.write_bytes(hdr + lc + b"\x00" * 32)
+            for cpu, supported in ((0x0100000C, True), (7, False)):
+                other = Path(tmp) / f"{cpu:x}.dylib"
+                other.write_bytes(struct.pack("<8I", 0xFEEDFACF, cpu, 3, 6, 1, len(lc), 0, 0) + lc + bytes(32))
+                if supported:
+                    common.set_macho_platform(other, 7)
+                    self.assertEqual(struct.unpack_from("<6I", other.read_bytes(), 32)[2], 7)
+                else:
+                    with self.assertRaises(ValueError):
+                        common.set_macho_platform(other, 7)
             common.set_macho_platform(dylib, 7)
             cmd, sz, plat, minos, sdk, _ = struct.unpack_from("<6I", dylib.read_bytes(), 32)
             self.assertEqual((cmd, sz, plat, minos, sdk), (0x32, 24, 7, 0x0D0000, 0x0D0000))
@@ -528,6 +762,10 @@ class RuntimeUnitTests(unittest.TestCase):
         )
         self.assertEqual(names, ["___init_libsystem_sim_kernel", "_objc_msgSend_shim"])
         self.assertIn("tbd-version: 4", tbd)
+        self.assertIn("targets: [ x86_64-macos ]", tbd)
+        arm_tbd, _ = prepare_runtime.build_sim_kernel_tbd(sample, "/a", "arm64")
+        self.assertEqual(arm_tbd.count("arm64-macos"), 2)
+        self.assertNotIn("x86_64", arm_tbd)
 
         with self.assertRaises(ValueError):
             prepare_runtime.build_sim_kernel_tbd("0x100 _other\n", "/a")
@@ -543,6 +781,15 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(res["entitlements_sha256"], ent_sha)
             self.assertEqual(res["record_count"], 1)
             self.assertEqual((cat_out / "server.v2.tsv").stat().st_mode & 0o777, 0o444)
+
+            # Each generation has its own entitlement pack, even if its full digest is correct.
+            table = cat_in / "server.v2.tsv"
+            original = table.read_text()
+            table.write_text(original.replace("1" * 64, "2" * 64, 1))
+            with self.assertRaisesRegex(ValueError, "generation"):
+                prepare_runtime.verify_and_install_catalog_v2(cat_in, root / "mismatched")
+            self.assertFalse((root / "mismatched").exists())
+            table.write_text(original)
 
             # Corrupt entitlements rejects cleanly
             (cat_in / "entitlements.bin").write_bytes(b"corrupt")
@@ -847,6 +1094,11 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertIn(f"targets: [ {arch}-ios-simulator ]", stub)
                 self.assertIn("install-name: '/usr/lib/libSystem.B.dylib'", stub)
                 for symbol in (
+                    "__dyld_image_count",
+                    "__dyld_get_image_header",
+                    "__dyld_get_image_name",
+                    "__dyld_get_shared_cache_range",
+                    "_dyld_image_path_containing_address",
                     "_dlsym",
                     "_getprogname",
                     "_pthread_create",
@@ -937,6 +1189,81 @@ class RuntimeUnitTests(unittest.TestCase):
                 self.assertEqual(env["XSIM_SERVE_SOCKET"], "/Volumes/SystemRoot/run/xsim/serve.sock")
             for env in (boot["ChildDefaults"], boot["Self"], spawn):
                 self.assertEqual(env["DYLD_INSERT_LIBRARIES"].split(":").count(path), 1)
+
+    def test_springboard_skips_app_only_bridges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prepared = root / "prepared"
+            bridges = prepared / "bridges"
+            bridges.mkdir(parents=True)
+            omitted = {"XsimWebInspectorSim.dylib", "XsimNetProxySim.dylib"}
+            for name in (*omitted, "XsimA11yHostSim.dylib", "XsimSpawnStdioSim.dylib"):
+                (bridges / name).touch()
+            with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(prepared)):
+                for cold in (False, True):
+                    if cold:
+                        (bridges / "XsimAudioHostSim.dylib").touch()
+                    sess = self._stage(root, str(cold), device_unmigrated=cold)
+                    boot = plistlib.loads((sess / "config/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
+                    defaults = boot["ChildDefaults"]["DYLD_INSERT_LIBRARIES"]
+                    self.assertEqual(
+                        json.loads((sess / "spawn-env.json").read_text())["env"]["DYLD_INSERT_LIBRARIES"], defaults
+                    )
+                    self.assertTrue(all(name in defaults for name in omitted))
+                    expected = [path for path in defaults.split(":") if Path(path).name not in omitted]
+                    sb = plistlib.loads((sess / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
+                    self.assertEqual(sb["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"].split(":"), expected)
+
+    def test_spawn_stdio_adapter_redirects_and_buffers_by_line(self) -> None:
+        source = REPO_ROOT / "adapters/display/spawn_stdio_sim.c"
+        program = "#include <stdio.h>\n#include <unistd.h>\nint main(void) {"
+        program += 'printf("line\\npart"); fprintf(stderr, "bad\\n"); _exit(0); }'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            flags = ["-Wall", "-Wextra", "-Werror", "-o"]
+            subprocess.run(["cc", "-shared", "-fPIC", str(source), *flags, str(root / "stdio.so")], check=True)
+            subprocess.run(["cc", "-x", "c", "-", *flags, str(root / "app")], input=program, text=True, check=True)
+
+            def run(stdout: str, stderr: str, **env: str) -> list[str]:
+                paths = {"XSIM_SPAWN_STDOUT_PATH": str(root / stdout), "XSIM_SPAWN_STDERR_PATH": str(root / stderr)}
+                result = subprocess.run(
+                    [str(root / "app")],
+                    env={"LD_PRELOAD": str(root / "stdio.so"), **paths, **env},
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual((result.stdout, result.stderr), (b"", b""))
+                return [(root / name).read_text() for name in (stdout, stderr)]
+
+            self.assertEqual(run("out", "err"), ["", "bad\n"])
+            self.assertEqual(run("out", "err", XSIM_SPAWN_LINE_BUFFERED="1"), ["line\n", "bad\n"])
+            self.assertEqual(run("both", "both", XSIM_SPAWN_LINE_BUFFERED="1")[0], "line\nbad\n")
+
+    def test_spawn_stdio_adapter_reads_a_named_pipe(self) -> None:
+        source = REPO_ROOT / "adapters/display/spawn_stdio_sim.c"
+        with tempfile.TemporaryDirectory() as tmp:
+            library, pipe = Path(tmp) / "stdio.so", Path(tmp) / "in"
+            subprocess.run(["cc", "-shared", "-fPIC", str(source), "-Wall", "-Werror", "-o", str(library)], check=True)
+            os.mkfifo(pipe)
+            # `env` starts a second program: the variable must be gone there, and the input still open.
+            env = {"LD_PRELOAD": str(library), "XSIM_SPAWN_STDIN_PATH": str(pipe), "PATH": os.environ["PATH"]}
+            command = ["sh", "-c", 'echo "path=$XSIM_SPAWN_STDIN_PATH"; exec cat']
+            with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as child:
+                pipe.write_text("one\ntwo\n")
+                self.assertEqual(child.communicate(timeout=20)[0], b"path=\none\ntwo\n")
+
+    def test_apps_may_replace_the_home_directory(self) -> None:
+        """launchd_sim does not let a job replace a `Child` value, so an app would share the device's home."""
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = self._stage(Path(tmp), "home")
+            boot = plistlib.loads((staged / "config/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
+            spawn = json.loads((staged / "spawn-env.json").read_text())["env"]
+            for key in ("HOME", "CFFIXED_USER_HOME", "TMPDIR"):
+                with self.subTest(key=key):
+                    self.assertNotIn(key, boot["Child"])
+                    self.assertEqual(boot["ChildDefaults"][key], boot["Self"][key])
+                    self.assertEqual(spawn[key], boot["Self"][key])
+            self.assertIn("SIMULATOR_SHARED_RESOURCES_DIRECTORY", boot["Child"])
 
     def test_display_scale_overrides_resolution(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1078,6 +1405,35 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(phases["home_ready_ms"], 92000)
             self.assertTrue(marker.is_file())
 
+    def test_launch_services_store_times_are_scoped_to_the_boot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stores = root / "var/db/lsd"
+            start = 1_700_000_000_000_000_000
+
+            def times() -> dict[str, float]:
+                return in_container_boot_readiness.launch_services_store_times(root, start, 2000)
+
+            def store(name: str, elapsed_ns: int, data: bytes = b"data") -> None:
+                path = stores / name
+                path.write_bytes(data)
+                os.utime(path, ns=(start, start + elapsed_ns))
+
+            self.assertEqual(times(), {})
+            stores.mkdir(parents=True)
+            name = "com.apple.LaunchServices-20971544-v2.csstore"
+            store(name, -1)
+            store("SystemDataOnly-" + name, 2_000_000_001)
+            store("com.apple.LaunchServices-1-v1.csstore", 300_000_000, b"")
+            store("tmp-" + name, 500_000_000)
+            (stores / "com.apple.LaunchServices-2-v1.csstore").symlink_to("tmp-" + name)
+            (stores / "com.apple.LaunchServices-3-v1.csstore").mkdir()
+            self.assertEqual(times(), {})
+            store(name, 1_234_560_000)
+            store("com.apple.LaunchServices-4-v3.csstore", 400_000_000)
+            store("SystemDataOnly-" + name, 950_000_000)
+            self.assertEqual(times(), {"ls_store_mtime_ms": 1234.56, "ls_system_store_mtime_ms": 950})
+
     def test_existing_home_marker_and_deferred_timeout_persist_before_shutdown(self) -> None:
         boot = in_container_boot
         staged = {
@@ -1087,6 +1443,8 @@ class RuntimeUnitTests(unittest.TestCase):
             "session_darwin": "/session",
             "overlay_darwin": "/overlay",
             "deferred_jobs": ["job"],
+            "angels": ["ui"],
+            "first_frame_job": True,
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1098,6 +1456,16 @@ class RuntimeUnitTests(unittest.TestCase):
             ok = subprocess.CompletedProcess([], 0)
             initial = {"requested": True, "rc": 0, "errno": 0, "pid1_merge_any": True}
             counts = {"guest_procs_readable": 3, "guest_procs_merge_any": 2}
+
+            # The three groups after Home run at the same time: each waits until all have started.
+            together = threading.Barrier(3, timeout=10)
+
+            def run_darling(*args: str, **_options: object) -> subprocess.CompletedProcess:
+                if args[-1] != "shutdown" and "register-parent" not in args[4]:
+                    together.wait()
+                if "/session/deferred-config/jobs" in args:
+                    raise subprocess.TimeoutExpired("job", 3)
+                return ok
 
             def sample_ksm() -> dict[str, int]:
                 payload = json.loads((root / "boot-phases.json").read_text())
@@ -1112,6 +1480,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 ),
                 mock.patch.object(in_container_boot_readiness, "sample_guest_ksm_inheritance", side_effect=sample_ksm),
                 mock.patch.object(boot, "_raise_nofile_soft_limit"),
+                mock.patch.object(boot._readiness, "check_image_arch"),
                 mock.patch.object(boot, "start_mdns_bridge", return_value=None),
                 mock.patch.object(boot, "ensure_prefix_accounts", return_value=[]),
                 mock.patch.object(boot, "ensure_device_data"),
@@ -1122,9 +1491,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot, "_install_stop_handlers") as handlers,
                 mock.patch.object(boot, "_sync_dserver_log") as sync,
                 mock.patch.object(boot, "_sample_shm_ratios", return_value=(1, 1, 32)),
-                mock.patch.object(
-                    boot, "run_darling", side_effect=[ok, ok, subprocess.TimeoutExpired("job", 3), ok]
-                ) as run,
+                mock.patch.object(boot, "run_darling", side_effect=run_darling) as run,
                 mock.patch.dict(os.environ, {"XSIM_DEFERRED_TIMEOUT_SECS": "3"}),
                 mock.patch("sys.stderr", new_callable=StringIO) as err,
                 mock.patch("sys.stdout", new_callable=StringIO),
@@ -1133,7 +1500,26 @@ class RuntimeUnitTests(unittest.TestCase):
                 wait.side_effect = [False, False, True]
                 self.assertEqual(boot.main([]), 0)
                 self.assertEqual(wait.call_count, 3)
-                self.assertEqual(run.call_args_list[2].kwargs["timeout"], 3)
+                self.assertEqual(run.call_count, 5)
+                late = {
+                    group: call
+                    for call in run.call_args_list[1:4]
+                    for group in call.args
+                    if str(group).endswith("/jobs")
+                }
+                self.assertEqual(
+                    set(late),
+                    {f"/session/{group}/jobs" for group in ("config/first-frame", "config/angels", "deferred-config")},
+                )
+                self.assertNotIn("--angel", late["/session/config/first-frame/jobs"].args)
+                angels = late["/session/config/angels/jobs"].args
+                start = angels.index("bootstrap")
+                self.assertEqual(
+                    angels[start : start + 4], ("bootstrap", "--angel", "system", "/session/config/angels/jobs")
+                )
+                self.assertIn("register-parent", run.call_args_list[0].args[4])
+                self.assertNotIn("/session/ui-config/jobs", run.call_args_list[0].args)
+                self.assertEqual(run.call_args_list[1].kwargs["timeout"], 3)
                 self.assertEqual(run.call_args.args[1], "shutdown")
                 self.assertIn("deferred bootstrap timed out", err.getvalue())
                 self.assertEqual(sync.call_count, 3)
@@ -1141,9 +1527,94 @@ class RuntimeUnitTests(unittest.TestCase):
             self.assertEqual(payload["guest_ksm"], {**initial, **counts})
             phases = payload["phases_ms"]
             self.assertLessEqual(phases["first_frame_ms"], phases["home_ready_ms"])
-            self.assertEqual(phases["deferred_rc"], 124)
+            for key in (
+                "prepare_stage_ms",
+                "services_start_ms",
+                "darlingserver_ready_ms",
+                "load_parent_ms",
+                "service_wait_start_ms",
+                "host_services_ms",
+                "register_and_import_ui_ms",
+                "register_host_ms",
+                "import_ui_ms",
+                "total_in_container_launch_ms",
+            ):
+                self.assertIn(key, phases)
+            self.assertEqual((phases["chronod_rc"], phases["angels_rc"], phases["deferred_rc"]), (0, 0, 124))
             self.assertGreaterEqual(phases["deferred_jobs_ms"], 0)
             self.assertGreaterEqual(phases["deferred_done_ms"], phases["home_ready_ms"])
+
+    def test_end_of_the_server_ends_the_wait(self) -> None:
+        readiness = in_container_boot_readiness
+        if not hasattr(os, "pidfd_open"):  # the standalone builds of Python that uv installs lack it
+            patch = mock.patch.object(os, "pidfd_open", lambda pid: ctypes.CDLL(None).syscall(434, pid, 0), create=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+        with subprocess.Popen(["sleep", "30"]) as server, tempfile.TemporaryDirectory() as tmp:
+            for pid, comm, parent in ((1, "python3", 0), (server.pid, "darlingserver", 7)):
+                (Path(tmp) / str(pid)).mkdir()
+                (Path(tmp) / str(pid) / "stat").write_text(f"{pid} ({comm}) S {parent} 1 1 0\n")
+            (Path(tmp) / "self").mkdir()
+            self.assertIsNone(readiness.open_server_pidfd(Path(tmp)))  # not left to PID 1: some other container's
+            (Path(tmp) / str(server.pid) / "stat").write_text(f"{server.pid} (darlingserver) S 1 1 1 0\n")
+            pidfd = readiness.open_server_pidfd(Path(tmp))
+            assert pidfd is not None
+            try:
+                with readiness._install_stop_handlers(pidfd) as wait:
+                    self.assertFalse(wait(0.01))
+                    self.assertFalse(readiness.server_ended(pidfd))
+                    server.kill()
+                    self.assertTrue(wait(5))
+                    self.assertTrue(readiness.server_ended(pidfd))
+            finally:
+                os.close(pidfd)
+        self.assertFalse(readiness.server_ended(None))
+
+    def test_programs_stopped_for_lack_of_memory_are_logged_once(self) -> None:
+        readiness = in_container_boot_readiness
+        with tempfile.TemporaryDirectory() as tmp:
+            events, log = Path(tmp) / "memory.events", Path(tmp) / "memory.log"
+            events.write_text("low 0\nmax 9\noom 0\noom_kill 0\n")
+            steps = iter(
+                [
+                    "max 90\noom 0\noom_kill 0\n",
+                    "max 99\noom 1\noom_kill 2\n",
+                    "max 120\noom 1\noom_kill 2\n",
+                    "max 130\noom 2\noom_kill 3\n",
+                ]
+            )
+            logged = []
+
+            def changed(_fd: int) -> bool:
+                logged.append(len(log.read_text().splitlines()) if log.exists() else 0)
+                text = next(steps, None)
+                if text is not None:
+                    events.write_text(text)
+                return text is not None
+
+            readiness.watch_memory_kills(log, 4096 << 20, events, changed)
+            self.assertEqual(logged, [0, 0, 1, 1, 2])
+            first, second = log.read_text().splitlines()
+            self.assertRegex(first, r"^XSIM_MEMORY_KILL programs=2 limit_mib=4096 cause=limit at=\d+\.\d{3}$")
+            self.assertIn("programs=3 ", second)
+
+    def test_memory_kills_of_a_full_computer_and_a_missing_counter(self) -> None:
+        readiness = in_container_boot_readiness
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "memory.log"
+            self.assertEqual(readiness.record_memory_kills("oom 0\noom_kill 1\n", 0, None, log), 1)
+            self.assertIn("programs=1 limit_mib=0 cause=host ", log.read_text())
+            log.unlink()
+            # Seen with a limit of 2 GiB: five programs were stopped before `oom` rose.
+            self.assertEqual(readiness.record_memory_kills("max 7\noom 0\noom_kill 5\n", 0, 2048 << 20, log), 5)
+            self.assertIn("programs=5 limit_mib=2048 cause=limit ", log.read_text())
+            log.unlink()
+            for text in ("", "oom_kill\n", "low 0\n"):
+                self.assertEqual(readiness.record_memory_kills(text, 0, None, log), 0)
+            readiness.watch_memory_kills(log, None, Path(tmp) / "missing")
+            (Path(tmp) / "bad").write_text("oom_kill many\n")
+            readiness.watch_memory_kills(log, None, Path(tmp) / "bad")
+            self.assertFalse(log.exists())
 
     def test_stage_timezone_waits_for_prefix_accounts_initialization(self) -> None:
         boot = in_container_boot
@@ -1163,6 +1634,14 @@ class RuntimeUnitTests(unittest.TestCase):
                 "overlay_darwin": "/overlay",
                 "deferred_jobs": [],
             }
+
+            (root / ".boot-stage").touch()
+            (root / "device/data/Library/Preferences").mkdir(parents=True)
+            (root / "device/data/Library/Preferences/com.apple.migration.plist").touch()
+
+            def run(_prefix: Path, *args: str, **kwargs: object) -> subprocess.CompletedProcess:
+                self.assertNotEqual(args, ("shell", "/bin/sh", "-c", ":"))
+                return ok
 
             staged_event = threading.Event()
 
@@ -1184,6 +1663,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(in_container_boot_readiness, "enable_guest_ksm_if_requested", return_value={}),
                 mock.patch.object(in_container_boot_readiness, "sample_guest_ksm_inheritance", return_value={}),
                 mock.patch.object(boot, "_raise_nofile_soft_limit"),
+                mock.patch.object(boot._readiness, "check_image_arch"),
                 mock.patch.object(boot, "start_mdns_bridge", return_value=None),
                 mock.patch.object(boot, "ensure_prefix_accounts", side_effect=record_accounts),
                 mock.patch.object(boot, "ensure_device_data"),
@@ -1194,7 +1674,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot, "_install_stop_handlers") as handlers,
                 mock.patch.object(boot, "_sync_dserver_log") as sync,
                 mock.patch.object(boot, "_sample_shm_ratios", return_value=(1, 1, 32)),
-                mock.patch.object(boot, "run_darling", return_value=ok),
+                mock.patch.object(boot, "run_darling", side_effect=run),
                 mock.patch("sys.stderr", new_callable=StringIO),
                 mock.patch("sys.stdout", new_callable=StringIO),
             ):
@@ -1276,6 +1756,83 @@ class RuntimeUnitTests(unittest.TestCase):
             staged = self._assert_ondemand_job(self._stage(root, "present") / job)
             self.assertEqual(staged["MachServices"], services)
 
+    def test_springboard_finds_the_launch_screen_service_and_it_can_draw(self) -> None:
+        label = in_container_boot.LAUNCH_SCREEN_JOB
+        self.assertIn(label, in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime_root, _, _ = self._stage_fixture(root)
+            job = Path("config/jobs") / f"{label}.plist"
+            self.assertFalse((self._stage(root, "missing") / job).exists())
+            services = {label: True}
+            # iOS names this file after the program, not after the label.
+            (runtime_root / "System/Library/LaunchDaemons/com.apple.splashboardd.plist").write_bytes(
+                plistlib.dumps({"Label": label, "MachServices": services})
+            )
+            session = self._stage(root, "present")
+            staged = self._assert_ondemand_job(session / job)
+            self.assertEqual(staged["MachServices"], services)
+            drawing = plistlib.loads((session / "ui-config/jobs/com.apple.PosterBoard.plist").read_bytes())
+            self.assertEqual(staged["EnvironmentVariables"], drawing["EnvironmentVariables"])
+
+    def test_services_of_app_frameworks_are_optional_and_deferred_on_demand(self) -> None:
+        for label in in_container_boot.DEFERRED_OPTIONAL_ONDEMAND_JOBS:
+            with self.subTest(label):
+                self._assert_optional_and_deferred(label)
+
+    def test_interface_programs_of_ios_start_on_request_and_can_draw(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime_root, _, _ = self._stage_fixture(root)
+            angels = runtime_root / "System/Library/LaunchAngels"
+            poster = "com.apple.PosterBoard"
+            (angels / f"{poster}.plist").write_bytes(plistlib.dumps({"Label": poster}))
+            missing = self._stage(root, "missing")
+            self.assertEqual(list((missing / "config/angels/jobs").iterdir()), [])
+            label = "com.apple.sharinguiservice"
+            services = {f"{label}.services": True}
+            (angels / f"{label}.plist").write_bytes(
+                plistlib.dumps({"Label": label, "RunAtLoad": True, "KeepAlive": True, "MachServices": services})
+            )
+            for name, unmigrated in (("warm", False), ("cold", True)):
+                with self.subTest(name):
+                    session = self._stage(root, name, device_unmigrated=unmigrated)
+                    # SpringBoard needs PosterBoard at its start; it has its own place.
+                    jobs = session / "config/angels/jobs"
+                    self.assertEqual([p.name for p in jobs.iterdir()], [f"{label}.plist"])
+                    staged = self._assert_ondemand_job(jobs / f"{label}.plist")
+                    self.assertEqual(staged["MachServices"], services)
+                    drawing = plistlib.loads((session / f"ui-config/jobs/{poster}.plist").read_bytes())
+                    self.assertEqual(staged["EnvironmentVariables"], drawing["EnvironmentVariables"])
+                    self.assertFalse((session / "deferred-config/jobs" / f"{label}.plist").exists())
+
+    def test_background_downloads_go_through_the_network_proxy(self) -> None:
+        self.assertIn("com.apple.nsurlsessiond", in_container_boot._readiness.NET_PROXY_DAEMON_JOBS)
+
+    def _assert_optional_and_deferred(self, label: str) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime_root, _, _ = self._stage_fixture(root)
+            name = f"{label}.plist"
+            missing = self._stage(root, "missing")
+            self.assertFalse((missing / "config/jobs" / name).exists())
+            self.assertFalse((missing / "deferred-config/jobs" / name).exists())
+            file_name = "com.apple.midiserver-sim.plist" if label == "com.apple.midiserver.sim" else name
+            daemon = runtime_root / "System/Library/LaunchDaemons" / file_name
+            services = {f"{label}.service": True}
+            daemon.write_bytes(
+                plistlib.dumps({"Label": label, "RunAtLoad": True, "KeepAlive": True, "MachServices": services})
+            )
+            warm = self._stage(root, "warm")
+            self.assertFalse((warm / "config/jobs" / name).exists())
+            self.assertFalse((warm / "ui-config/jobs" / name).exists())
+            staged = self._assert_ondemand_job(warm / "deferred-config/jobs" / name)
+            self.assertEqual(staged["MachServices"], services)
+            cold = self._stage(root, "cold", device_unmigrated=True)
+            self.assertFalse((cold / "config/jobs" / name).exists())
+            cold_staged = self._assert_ondemand_job(cold / "deferred-config/jobs" / name)
+            self.assertEqual(cold_staged["MachServices"], services)
+
     def test_widget_locale_lookup_available_for_template_capture_and_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1337,6 +1894,49 @@ class RuntimeUnitTests(unittest.TestCase):
             with self.subTest(data_network=token):
                 self.assertIn(f'strcasecmp(s, "{token}") == 0', source)
                 self.assertIn(f"return {enum_val};", source)
+
+    def test_appctl_repeats_a_push_until_springboard_can_take_it(self) -> None:
+        # The notification service starts after `simctl boot` returns, and an early request gets lost.
+        source = (RUNTIME_DIR / "xsim_appctl.m").read_text()
+        body = source.split("static int cmd_push(", 1)[1].split("\n}\n", 1)[0]
+        before, loop = body.split("while (dispatch_time(DISPATCH_TIME_NOW, 0) < end) {", 1)
+        self.assertIn("NSString *reqId = ", before)  # The same identifier, so that one notification appears.
+        self.assertIn("addNotificationRequest:withCompletionHandler:", loop)
+        self.assertIn("if (!is_missing_service(sendErr)) {\n            break;", loop)
+
+    def test_appctl_keeps_an_app_awake_while_it_handles_a_silent_push(self) -> None:
+        # The notification center drops a push without an alert, so the app gets it from SpringBoard. iOS would pause
+        # the app again at once. A second process holds iOS's own assertion for this, so `simctl push` need not wait.
+        source = (RUNTIME_DIR / "xsim_appctl.m").read_text()
+        wake = source.split("static int cmd_push_wake(", 1)[1].split("\n}\n", 1)[0]
+        steps = ("setsid()", "wait_for_open(", "keep_awake(", "putchar('0')", "PUSH_WORK_SECS")
+        places = [wake.index(step) for step in steps]
+        self.assertEqual(places, sorted(places))
+        self.assertIs(prepare_runtime.APPCTL_ENTITLEMENTS["com.apple.das.bgassertions"], True)
+        deliver = source.split("static int deliver_silent_push(", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("!is_in_front(bid) && !wakes_for_push(bid)", deliver)
+        self.assertNotIn("waitpid(", deliver)
+
+    def test_appctl_waits_for_a_slow_app_and_replaces_only_an_exited_one(self) -> None:
+        # A slow machine can take a minute to start an app. Terminating it after a timeout restarts the slow work,
+        # so every request shares one long budget and a timeout never ends the app.
+        source = (RUNTIME_DIR / "xsim_appctl.m").read_text()
+        for name in ("cmd_open", "open_workspace_configured", "open_url_with_frontboard"):
+            with self.subTest(function=name):
+                body = source.split(f" {name}(", 1)[1].split("\n}\n", 1)[0]
+                self.assertIn("wait_for_open(", body)
+                self.assertNotIn("dispatch_semaphore_wait(", body)
+        for name in ("cmd_open", "cmd_openurl"):
+            with self.subTest(command=name):
+                body = source.split(f"static int {name}(", 1)[1].split("\n}\n", 1)[0]
+                self.assertIn("begin_open(", body)
+        # An app that FrontBoard reports as exited never recovers, so both commands replace it at once.
+        self.assertIn("if (is_reported_exited(openErr) && query_fbs_pid(sysSvc, bid) > 0) {", source)
+        self.assertIn("if (exited && runningPid > 0) {", source)
+        launcher = (REPO_ROOT / "adapters" / "kernel" / "bootstrap_launch_timeout.h").read_text()
+        (budget,) = re.findall(r"APP_START_SECS = (\d+);", source)
+        (watchdog,) = re.findall(r"#define XSIM_LAUNCH_TIMEOUT_DEFAULT (\d+)u", launcher)
+        self.assertLess(int(budget) + 30, int(watchdog))
 
     @unittest.skipUnless(shutil.which("clang"), "Clang with blocks support required")
     def test_bridge_constructors_skip_symbol_lookups_for_ineligible_processes(self) -> None:
@@ -1422,7 +2022,7 @@ int main(void) { return calls; }
         ):
             self.assertIn(token, appctl_src)
 
-    HOME_DEPENDENCIES = ("com.apple.chronod", "com.apple.iconservices.iconservicesagent", "com.apple.PosterBoard")
+    HOME_DEPENDENCIES = ("com.apple.iconservices.iconservicesagent", "com.apple.PosterBoard")
 
     def _assert_ondemand_job(self, path: Path, *, run_at_load: bool = False) -> dict:
         self.assertTrue(path.is_file(), path)
@@ -1434,6 +2034,19 @@ int main(void) { return calls; }
         return job
 
     @mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"})
+    def test_boot_refuses_an_image_of_another_architecture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            library = Path(tmp) / "libxsim_kernel.dylib"
+            for cpu, arch, other in ((0x01000007, "x86_64", "arm64"), (0x0100000C, "arm64", "x86_64")):
+                library.write_bytes(struct.pack("<2I", 0xFEEDFACF, cpu) + bytes(24))
+                in_container_boot._readiness.check_image_arch(arch, library)
+                with self.assertRaisesRegex(RuntimeError, f"prepared for {other} simulators.*runs {arch} ones"):
+                    in_container_boot._readiness.check_image_arch(other, library)
+            for damaged in (b"", b"\x7fELF" + bytes(28), struct.pack("<2I", 0xFEEDFACF, 7) + bytes(24)):
+                library.write_bytes(damaged)
+                with self.assertRaisesRegex(RuntimeError, "libxsim_kernel.dylib"):
+                    in_container_boot._readiness.check_image_arch("arm64", library)
+
     def test_stage_boot_configurations_and_oci_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1450,10 +2063,10 @@ int main(void) { return calls; }
                 *in_container_boot.FULL_ONLY_SYMLINK_JOBS,
                 "com.apple.logd",
             )
-            deferred_ondemand = ("com.apple.locationd",)
+            deferred_ondemand = in_container_boot.DEFERRED_ONDEMAND_JOBS
             for label in base_symlinks:
                 payload: dict[str, object] = {"Label": label, "Program": f"/usr/libexec/{label}"}
-                if label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS + deferred_ondemand:
+                if label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS + deferred_ondemand + ("com.apple.chronod",):
                     payload.update(
                         {
                             "RunAtLoad": True,
@@ -1529,10 +2142,20 @@ int main(void) { return calls; }
             diag_fast = plistlib.loads((sess_fast / "config/jobs/com.apple.diagnosticd.plist").read_bytes())
             self.assertIs(diag_fast["RunAtLoad"], False)
             bp = plistlib.loads((sess_fast / "config/launchd_bootstrap.plist").read_bytes())
-            self.assertEqual(
-                bp["Bootstrap"]["BinaryOrderPreference"],
-                "arm64" if os.uname().machine.lower() in ("aarch64", "arm64") else "x86_64",
+            # The guest's architecture decides, not the host's: arm64 simulators also run on x86_64 Linux.
+            self.assertEqual(bp["Bootstrap"]["BinaryOrderPreference"], "x86_64")
+            in_container_boot.stage_boot_configurations(
+                session_dir=sess_fast,
+                runtime_root=rr,
+                coresim_root=cs,
+                manifest={**manifest, "simulator_arch": "arm64"},
+                udid="43b7326b-fa62-45de-8bdf-7836e1d245ca",
+                boot_profile="fast",
+                dyld_cache_darwin="/Volumes/SystemRoot/var/lib/xsim/dyld-cache",
+                debug_logs=False,
             )
+            bp_arm64 = plistlib.loads((sess_fast / "config/launchd_bootstrap.plist").read_bytes())
+            self.assertEqual(bp_arm64["Bootstrap"]["BinaryOrderPreference"], "arm64")
             self.assertEqual(bp["Bootstrap"]["Self"]["XSIM_RUNTIME_HOST_INIT"], "0")
             self.assertNotIn("XSIM_RUNTIME_HOST_INIT", bp["Bootstrap"]["Child"])
             self.assertNotIn("DYLD_INSERT_LIBRARIES", bp["Bootstrap"]["Self"])
@@ -1560,13 +2183,20 @@ int main(void) { return calls; }
             sb = plistlib.loads((sess_fast / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
             self.assertEqual(sb["EnvironmentVariables"]["XSIM_RUNTIME_HOST_INIT"], "1")
             self.assertEqual(sb["EnvironmentVariables"]["OS_ACTIVITY_MODE"], "off")
-            self.assertEqual(bp["Bootstrap"]["Child"]["OS_ACTIVITY_MODE"], "off")
-            self.assertTrue((sess_fast / "config/jobs/com.apple.configd_sim.plist").is_symlink())
-            self.assertTrue((sess_fast / "config/jobs/com.apple.trustd.plist").is_symlink())
-            self.assertTrue((sess_fast / "config/jobs/com.apple.securityd.plist").is_symlink())
-            self.assertTrue((sess_fast / "config/jobs/com.apple.distnoted.xpc.daemon.plist").is_symlink())
+            # Apps and spawned programs write to the system log, daemons do not.
+            for section in ("Child", "ChildDefaults"):
+                self.assertNotIn("OS_ACTIVITY_MODE", bp["Bootstrap"][section])
+            spawn_env = json.loads((sess_fast / "spawn-env.json").read_text())["env"]
+            self.assertNotIn("OS_ACTIVITY_MODE", spawn_env)
+            for label in ("com.apple.configd_sim", "com.apple.trustd", "com.apple.notifyd"):
+                job = plistlib.loads((sess_fast / f"config/jobs/{label}.plist").read_bytes())
+                self.assertEqual(job["EnvironmentVariables"]["OS_ACTIVITY_MODE"], "off", label)
+            self.assertFalse((sess_fast / "config/jobs/com.apple.configd_sim.plist").is_symlink())
+            self.assertFalse((sess_fast / "config/jobs/com.apple.trustd.plist").is_symlink())
+            self.assertFalse((sess_fast / "config/jobs/com.apple.securityd.plist").is_symlink())
+            self.assertFalse((sess_fast / "config/jobs/com.apple.distnoted.xpc.daemon.plist").is_symlink())
             self.assertFalse((sess_fast / "config/jobs/com.apple.geod.plist").exists())
-            self.assertTrue((sess_fast / "deferred-config/jobs/com.apple.tccd.plist").is_symlink())
+            self.assertFalse((sess_fast / "deferred-config/jobs/com.apple.tccd.plist").is_symlink())
             self.assertFalse((sess_fast / "config/jobs/com.apple.tccd.plist").exists())
             self.assertFalse((sess_fast / "deferred-config/jobs/com.apple.FileProvider.plist").exists())
             self.assertFalse((sess_fast / "config/jobs/com.apple.FileProvider.plist").exists())
@@ -1615,11 +2245,10 @@ int main(void) { return calls; }
             logd_pl = plistlib.loads((sess_full / "config/jobs/com.apple.logd.plist").read_bytes())
             self.assertIs(logd_pl["RunAtLoad"], False)
             for ondemand_label in in_container_boot.FULL_ONDEMAND_EAGER_JOBS:
-                eager = ondemand_label == "com.apple.chronod"
-                directory = "ui-config/jobs" if eager else "config/jobs"
-                ondemand_dst = sess_full / directory / f"{ondemand_label}.plist"
+                ondemand_dst = sess_full / "config/jobs" / f"{ondemand_label}.plist"
+                self.assertFalse((sess_full / f"ui-config/jobs/{ondemand_label}.plist").exists())
                 self.assertFalse((sess_full / f"deferred-config/jobs/{ondemand_label}.plist").exists())
-                ondemand_pl = self._assert_ondemand_job(ondemand_dst, run_at_load=eager)
+                ondemand_pl = self._assert_ondemand_job(ondemand_dst)
                 self.assertEqual(ondemand_pl["MachServices"], {f"{ondemand_label}.service": True})
             self.assertFalse((sess_full / "config/jobs/com.apple.dmd.plist").exists())
             deferred_full = staged_full["deferred_jobs"]
@@ -1627,7 +2256,7 @@ int main(void) { return calls; }
             links = in_container_boot.DEFERRED_SYMLINK_JOBS + in_container_boot.FULL_DEFERRED_SYMLINK_JOBS
             self.assertCountEqual(deferred_full, links + deferred_ondemand)
             for label in links:
-                self.assertTrue((sess_full / f"deferred-config/jobs/{label}.plist").is_symlink(), label)
+                self.assertFalse((sess_full / f"deferred-config/jobs/{label}.plist").is_symlink(), label)
             self.assertFalse((sess_full / "config/jobs/com.apple.tccd.plist").exists())
             self.assertFalse((sess_full / "config/jobs/com.apple.FileProvider.plist").exists())
             self.assertTrue((sess_full / "config/jobs/org.xsim.configd-host.plist").is_file())
@@ -1645,19 +2274,27 @@ int main(void) { return calls; }
                 debug_logs=False,
                 device_unmigrated=True,
             )
-            for sess in (sess_cold, sess_fast):
-                for label in self.HOME_DEPENDENCIES:
-                    self.assertFalse((sess / f"ui-config/jobs/{label}.plist").exists(), label)
-                    if label != "com.apple.chronod":
-                        self.assertTrue((sess / f"config/jobs/{label}.plist").is_symlink(), label)
-            self._assert_ondemand_job(sess_cold / "config/jobs/com.apple.chronod.plist")
-            self.assertEqual(staged_cold["deferred_jobs"], [])
-            self.assertEqual(list((sess_cold / "deferred-config/jobs").iterdir()), [])
+            for label in self.HOME_DEPENDENCIES:
+                self._assert_ondemand_job(sess_cold / f"ui-config/jobs/{label}.plist", run_at_load=True)
+                self.assertTrue((sess_fast / f"config/jobs/{label}.plist").is_file())
+            for sess in (sess_full, sess_cold):
+                job = self._assert_ondemand_job(
+                    sess / "config/first-frame/jobs/com.apple.chronod.plist", run_at_load=sess == sess_full
+                )
+                self.assertEqual(job["MachServices"], {"com.apple.chronod.service": True})
+                self.assertFalse((sess / "deferred-config/jobs/com.apple.chronod.plist").exists())
+                self.assertFalse((sess / "config/jobs/com.apple.chronod.plist").exists())
+            migration = {"com.apple.tccd", "com.apple.managedconfiguration.profiled", "com.apple.accountsd"}
+            cold_deferred = staged_cold["deferred_jobs"]
+            assert isinstance(cold_deferred, list)
+            self.assertCountEqual(cold_deferred, set(deferred_full) - migration)
+            for label in migration:
+                self._assert_ondemand_job(sess_cold / f"config/jobs/{label}.plist")
             jobs = sess_full / "deferred-config/jobs"
             self.assertCountEqual((path.stem for path in jobs.iterdir()), deferred_full)
             for label in deferred_ondemand:
                 self.assertFalse((sess_full / f"config/jobs/{label}.plist").exists())
-                for directory in (jobs, sess_cold / "config/jobs"):
+                for directory in (jobs, sess_cold / "deferred-config/jobs"):
                     job = self._assert_ondemand_job(directory / f"{label}.plist")
                     self.assertEqual(job["MachServices"], {f"{label}.service": True})
             cold_diag = plistlib.loads((sess_cold / "config/jobs/com.apple.diagnosticd.plist").read_bytes())
@@ -1667,8 +2304,8 @@ int main(void) { return calls; }
             cold_tccd = plistlib.loads((sess_cold / "config/jobs/com.apple.tccd.plist").read_bytes())
             self.assertIs(cold_tccd["RunAtLoad"], False)
             self.assertNotIn("KeepAlive", cold_tccd)
-            cold_dmd = plistlib.loads((sess_cold / "config/jobs/com.apple.dmd.plist").read_bytes())
-            self.assertIs(cold_dmd["RunAtLoad"], False)
+            cold_dmd = plistlib.loads((sess_cold / "deferred-config/jobs/com.apple.dmd.plist").read_bytes())
+            self.assertNotIn("RunAtLoad", cold_dmd)
 
             self.assertFalse(
                 in_container_boot._should_trigger_deferred_jobs(
@@ -1685,7 +2322,7 @@ int main(void) { return calls; }
                     home_ready_exists=False,
                     home_seen_at=10.0,
                     wallpaper_seen_at=12.0,
-                    now_mono=12.0 + in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S - 0.1,
+                    now_mono=12.0 + in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S - 0.01,
                 )
             )
             self.assertFalse(
@@ -1840,6 +2477,16 @@ int main(void) { return calls; }
                 in_container_boot.METAL_SIM_BRIDGE_DYLIB,
                 bp_metal["Bootstrap"]["ChildDefaults"]["DYLD_INSERT_LIBRARIES"],
             )
+            # A launched app exits at startup without the display compatibility library.
+            spawn_metal = json.loads((sess_metal / "spawn-env.json").read_text())
+            sb_metal = plistlib.loads((sess_metal / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
+            for inserts in (
+                bp_metal["Bootstrap"]["ChildDefaults"]["DYLD_INSERT_LIBRARIES"],
+                spawn_metal["env"]["DYLD_INSERT_LIBRARIES"],
+                sb_metal["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"],
+            ):
+                names = [Path(item).name for item in inserts.split(":")]
+                self.assertEqual(names.count("XsimCASoftwareSim.dylib"), 1, names)
             manifest_stdio = {
                 **manifest,
                 "bridges": {"spawn_stdio_sim": {"path": str(root / "prepared/bridges/XsimSpawnStdioSim.dylib")}},
@@ -1866,14 +2513,72 @@ int main(void) { return calls; }
             self.assertNotIn("XSIM_CA_SOFTWARE_RENDERER", bp_metal["Bootstrap"]["Child"])
             self.assertNotIn("XSIM_CA_SOFTWARE_RENDERER", bp_metal["Bootstrap"]["Self"])
             bb_metal = plistlib.loads((sess_metal / "ui-config/jobs/com.apple.backboardd.plist").read_bytes())
+            bootstrap = bp_metal["Bootstrap"]
+            self.assertEqual([p.split("/")[-2] for p in bootstrap["Paths"]], ["config", "ui-config"])
+            self.assertIn("chronod", bootstrap["ChildDefaults"]["XSIM_BG_NICE_PROGS"].split(","))
+            child_libs = {Path(item).name for item in bootstrap["ChildDefaults"]["DYLD_INSERT_LIBRARIES"].split(":")}
+            iosurface_daemons = {
+                "com.apple.assetsd",
+                "com.apple.photos.ImageConversionService",
+                "com.apple.photos.VideoConversionService",
+                "com.apple.TextInput.kbd",
+            }
+            net_proxy_daemons = {
+                "com.apple.swcd",
+                "com.apple.accountsd",
+                "com.apple.Safari.SafeBrowsing.Service",
+                "com.apple.Safari.History",
+                "com.apple.webprivacyd",
+                "com.apple.AppSSODaemon",
+            }
+            for path in sess_metal.glob("**/jobs/*.plist"):
+                label = path.stem
+                if label in ("com.apple.SpringBoard", in_container_boot.CONFIGD_HOST_ADAPTER_LABEL):
+                    continue
+                env = plistlib.loads(path.read_bytes())["EnvironmentVariables"]
+                libs = {Path(item).name for item in env["DYLD_INSERT_LIBRARIES"].split(":")}
+                if label in (
+                    "com.apple.backboardd",
+                    "com.apple.PosterBoard",
+                    "com.apple.iconservices.iconservicesagent",
+                ):
+                    self.assertIn("XsimMetalHostSim.dylib", libs)
+                    self.assertEqual("XsimHIDHostSim.dylib" in libs, label == "com.apple.backboardd")
+                    self.assertNotIn("XsimSpawnStdioSim.dylib", libs)
+                elif label in iosurface_daemons:
+                    self.assertEqual(
+                        libs,
+                        child_libs
+                        & {
+                            "XsimRuntimeHostInitSim.dylib",
+                            "XsimIOSurfaceHostSim.dylib",
+                            "XsimXPCShmemSim.dylib",
+                            # Without it, the surface library does not find the host.
+                            "XsimMetalHostSim.dylib",
+                        },
+                        label,
+                    )
+                    self.assertEqual("XsimMetalHostSim.dylib" in libs, "XsimMetalHostSim.dylib" in child_libs, label)
+                    self.assertEqual(env["XSIM_RUNTIME_HOST_INIT"], "0")
+                elif label in net_proxy_daemons:
+                    self.assertEqual(
+                        libs,
+                        child_libs & {"XsimRuntimeHostInitSim.dylib", "XsimNetProxySim.dylib"},
+                        label,
+                    )
+                    self.assertEqual(env["XSIM_RUNTIME_HOST_INIT"], "0")
+                else:
+                    self.assertEqual(libs, {"XsimRuntimeHostInitSim.dylib"}, label)
+                    self.assertEqual(env["XSIM_RUNTIME_HOST_INIT"], "0")
             self.assertEqual(bb_metal["EnvironmentVariables"]["XSIM_CA_SOFTWARE_RENDERER"], "0")
-            for sw_job in (
-                sess_metal / "ui-config/jobs/com.apple.SpringBoard.plist",
+            sb_plist = plistlib.loads((sess_metal / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
+            self.assertEqual(sb_plist["EnvironmentVariables"]["XSIM_CA_SOFTWARE_RENDERER"], "1")
+            for minimal_job in (
                 sess_metal / "ui-config/jobs/com.apple.runningboardd.plist",
                 sess_metal / "config/jobs/com.apple.notifyd.plist",
             ):
-                job_plist = plistlib.loads(sw_job.read_bytes())
-                self.assertEqual(job_plist["EnvironmentVariables"]["XSIM_CA_SOFTWARE_RENDERER"], "1")
+                job_plist = plistlib.loads(minimal_job.read_bytes())
+                self.assertNotIn("XSIM_CA_SOFTWARE_RENDERER", job_plist["EnvironmentVariables"])
 
             manifest_audio = {
                 **manifest,
@@ -1898,19 +2603,12 @@ int main(void) { return calls; }
             bp_audio = plistlib.loads((sess_audio / "config/launchd_bootstrap.plist").read_bytes())
             self.assertNotIn("DYLD_INSERT_LIBRARIES", bp_audio["Bootstrap"]["Child"])
             audio_sim_inject = bp_audio["Bootstrap"]["ChildDefaults"]["DYLD_INSERT_LIBRARIES"]
-            self.assertNotIn("XsimAudioHostSim.dylib", audio_sim_inject)
+            audio_bridge = "/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimAudioHostSim.dylib"
+            self.assertEqual(audio_sim_inject.split(":").count(audio_bridge), 1)
             sb_audio = plistlib.loads((sess_audio / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
             sb_insert = sb_audio["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"]
-            self.assertTrue(sb_insert.startswith(f"{audio_sim_inject}:"))
-            self.assertTrue(
-                sb_insert.endswith("/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimAudioHostSim.dylib")
-            )
+            self.assertEqual(sb_insert, audio_sim_inject)
             spawn_env_audio = json.loads((sess_audio / "spawn-env.json").read_text())
-            self.assertTrue(
-                str(spawn_env_audio["audio_dylib_darwin"]).endswith(
-                    "/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/XsimAudioHostSim.dylib"
-                )
-            )
             self.assertEqual(spawn_env_audio["env"]["DYLD_INSERT_LIBRARIES"], audio_sim_inject)
 
             # Verify IconsCache ownership logic and gpud binary resolution
@@ -2073,6 +2771,41 @@ int main(void) { return calls; }
             info_rebuilt = prepare_runtime.build_runtime_ino_index(rr, idx_path, force=True)
             self.assertEqual(info_rebuilt["entry_count"], count + 1)
 
+    def test_dyld_cache_files_belong_to_one_architecture(self) -> None:
+        for arch, other in (("x86_64", "arm64"), ("arm64", "x86_64")):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                cache_dir = Path(tmp)
+                with self.assertRaisesRegex(FileNotFoundError, "dyld shared cache"):
+                    prepare_runtime.verify_dyld_cache_dir(cache_dir)
+                files = prepare_runtime.DYLD_CACHES[arch].files
+                for name in files:
+                    self.assertTrue(name.startswith(f"dyld_sim_shared_cache_{arch}"))
+                    (cache_dir / name).write_bytes(b"cache")
+                info = prepare_runtime.verify_dyld_cache_dir(cache_dir)
+                assert info is not None
+                sizes = info["files"]
+                assert isinstance(sizes, dict)
+                self.assertEqual((info["arch"], tuple(sizes)), (arch, files))
+                (cache_dir / files[-1]).unlink()
+                with self.assertRaisesRegex(FileNotFoundError, re.escape(files[-1])):
+                    prepare_runtime.verify_dyld_cache_dir(cache_dir)
+                (cache_dir / files[-1]).write_bytes(b"cache")
+                (cache_dir / prepare_runtime.DYLD_CACHES[other].files[0]).write_bytes(b"cache")
+                with self.assertRaisesRegex(ValueError, "x86_64 and arm64"):
+                    prepare_runtime.verify_dyld_cache_dir(cache_dir)
+
+    def test_dyld_cache_header_names_its_architecture(self) -> None:
+        self.assertEqual(prepare_runtime.DYLD_CACHES["x86_64"].magic, b"dyld_v1  x86_64")
+        self.assertEqual(prepare_runtime.DYLD_CACHES["arm64"].magic, b"dyld_v1   arm64")
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "dyld_sim_shared_cache_arm64"
+            cache.write_bytes(b"dyld_v1  x86_64".ljust(512, b"\0"))
+            with self.assertRaisesRegex(ValueError, "header magic"):
+                prepare_runtime.verify_dyld_cache_matches_runtime(cache.parent, Path(tmp), "arm64")
+            cache.write_bytes(b"dyld_v1   arm64".ljust(512, b"\0"))
+            with self.assertRaisesRegex(ValueError, "image table"):
+                prepare_runtime.verify_dyld_cache_matches_runtime(cache.parent, Path(tmp), "arm64")
+
     def test_verify_dyld_cache_matches_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2098,7 +2831,7 @@ int main(void) { return calls; }
             rec2 = struct.pack("<QQQII", 0, int(st_dyld.st_mtime), st_dyld.st_ino, str_base + len(p1), 0)
             (cache_dir / "dyld_sim_shared_cache_x86_64").write_bytes(bytes(hdr) + rec1 + rec2 + p1 + p2)
 
-            verified = prepare_runtime.verify_dyld_cache_matches_runtime(cache_dir, rr)
+            verified = prepare_runtime.verify_dyld_cache_matches_runtime(cache_dir, rr, "x86_64")
             self.assertEqual(verified["images_count"], 2)
 
             # Replacing libobjc.A.dylib changes its inode, so verification must reject the stale cache.
@@ -2106,7 +2839,7 @@ int main(void) { return calls; }
             objc2.write_bytes(b"objc2")
             objc2.replace(objc)
             with self.assertRaises(ValueError):
-                prepare_runtime.verify_dyld_cache_matches_runtime(cache_dir, rr)
+                prepare_runtime.verify_dyld_cache_matches_runtime(cache_dir, rr, "x86_64")
 
     def test_prepare_runtime_cli_dyld_cache_flags(self) -> None:
         args = prepare_runtime.parse_args(
@@ -2185,7 +2918,15 @@ int main(void) { return calls; }
         )
         return rr, cs, manifest
 
-    def _stage(self, root: Path, name: str, host_tz: str | None = None, *, device_unmigrated: bool = False) -> Path:
+    def _stage(
+        self,
+        root: Path,
+        name: str,
+        host_tz: str | None = None,
+        *,
+        device_unmigrated: bool = False,
+        boot_profile: str = "full",
+    ) -> Path:
         rr, cs, manifest = self._stage_fixture(root)
         sess = root / name
         sess.mkdir()
@@ -2195,7 +2936,7 @@ int main(void) { return calls; }
             coresim_root=cs,
             manifest=manifest,
             udid="43b7326b-fa62-45de-8bdf-7836e1d245ca",
-            boot_profile="full",
+            boot_profile=boot_profile,
             dyld_cache_darwin=None,
             debug_logs=False,
             host_tz=host_tz,
@@ -2229,11 +2970,11 @@ int main(void) { return calls; }
                 self.assertFalse((sess / f"deferred-config/jobs/{label}.plist").exists())
             self.assertEqual(plistlib.loads(source.read_bytes()), job)
 
-    def test_unmigrated_locationd_is_on_demand_in_initial_config(self) -> None:
+    def test_unmigrated_locationd_is_deferred(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sess = self._stage(Path(tmp), "cold", device_unmigrated=True)
-            self._assert_ondemand_job(sess / "config/jobs/com.apple.locationd.plist")
-            self.assertFalse((sess / "deferred-config/jobs/com.apple.locationd.plist").exists())
+            self._assert_ondemand_job(sess / "deferred-config/jobs/com.apple.locationd.plist")
+            self.assertFalse((sess / "config/jobs/com.apple.locationd.plist").exists())
 
     def test_locationd_deferred_and_navd_on_demand(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=False):
@@ -2241,9 +2982,9 @@ int main(void) { return calls; }
             sess = self._stage(Path(tmp), "full")
             self._assert_ondemand_job(sess / "deferred-config/jobs/com.apple.locationd.plist")
             self.assertFalse((sess / "config/jobs/com.apple.locationd.plist").exists())
-            self._assert_ondemand_job(sess / "config/jobs/com.apple.navd.plist")
-            self.assertFalse((sess / "deferred-config/jobs/com.apple.navd.plist").exists())
-            self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 0.25)
+            self._assert_ondemand_job(sess / "deferred-config/jobs/com.apple.navd.plist")
+            self.assertFalse((sess / "config/jobs/com.apple.navd.plist").exists())
+            self.assertEqual(in_container_boot.DEFERRED_WALLPAPER_SETTLE_DELAY_S, 0.05)
 
     def test_host_readiness_poll(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2287,31 +3028,63 @@ int main(void) { return calls; }
             self.assertEqual(staged["EnvironmentVariables"]["XSIM_AUDIO_HOST_BRIDGE"], "1")
             self.assertEqual(plistlib.loads(source.read_bytes()), job)
 
+    def test_initial_full_boot_overlaps_daemon_startup_with_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rr, _, _ = self._stage_fixture(root)
+            early = ("com.apple.mobile.installd", "com.apple.securityd")
+            jobs = {}
+            for label in (*early, "com.apple.trustd"):
+                source = rr / f"System/Library/LaunchDaemons/{label}.plist"
+                job = {"Label": label, "MachServices": {label: True}, "KeepAlive": {"SuccessfulExit": False}}
+                source.write_bytes(plistlib.dumps(job))
+                jobs[label] = (source, job)
+            for profile, cold in (("full", True), ("full", False), ("fast", True), ("fast", False)):
+                stage = self._stage(root, f"{profile}-{cold}", device_unmigrated=cold, boot_profile=profile)
+                for label, (source, job) in jobs.items():
+                    payload = plistlib.loads((stage / f"config/jobs/{label}.plist").read_bytes())
+                    if cold and profile == "full" and label in early:
+                        self.assertIs(payload.get("RunAtLoad"), True, label)
+                    else:
+                        self.assertNotIn("RunAtLoad", payload)
+                    self.assertEqual(payload["MachServices"], job["MachServices"])
+                    self.assertEqual(payload["KeepAlive"], job["KeepAlive"])
+                    self.assertEqual(plistlib.loads(source.read_bytes()), job)
+
     def test_launch_services_dependencies_start_with_bootstrap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             rr, _, _ = self._stage_fixture(root)
-            labels = (
-                "com.apple.cfprefsd.xpc.daemon",
-                "com.apple.containermanagerd",
-                "com.apple.containermanagerd.system",
-                "com.apple.lsd",
-            )
-            for label in labels:
+            labels = ("com.apple.cfprefsd.xpc.daemon", "com.apple.containermanagerd", "com.apple.lsd")
+            system_containers = "com.apple.containermanagerd.system"
+            for label in (*labels, system_containers):
                 source = rr / f"System/Library/LaunchDaemons/{label}.plist"
                 source.write_bytes(plistlib.dumps({"Label": label, "MachServices": {label: True}}))
             for cold in (True, False):
                 stage = self._stage(root, str(cold), device_unmigrated=cold)
+                boot = plistlib.loads((stage / "config/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
+                spawn = json.loads((stage / "spawn-env.json").read_text())["env"]
+                for env in (boot["Self"], boot["Child"], boot["ChildDefaults"], spawn):
+                    self.assertNotIn("LS_ENABLE_BUNDLE_LOCALIZATION_CACHING", env)
                 for label in labels:
                     job = plistlib.loads((stage / f"config/jobs/{label}.plist").read_bytes())
                     self.assertIs(job["RunAtLoad"], True)
                     self.assertEqual(job["MachServices"], {label: True})
                     self.assertNotIn("KeepAlive", job)
+                    policy = job["EnvironmentVariables"].get("LS_ENABLE_BUNDLE_LOCALIZATION_CACHING")
+                    self.assertEqual(policy, "0" if cold and label == "com.apple.lsd" else None)
                 self._assert_ondemand_job(stage / "config/jobs/com.apple.installcoordinationd.plist")
+                # It shares Containers/Staging with containermanagerd, which empties that folder as it starts.
+                job = plistlib.loads((stage / f"config/jobs/{system_containers}.plist").read_bytes())
+                self.assertNotIn("RunAtLoad", job)
+                self.assertEqual(job["MachServices"], {system_containers: True})
 
     def test_warm_full_starts_home_dependencies_with_ui(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "0"}):
             sess = self._stage(Path(tmp), "quiet")
+            self._assert_ondemand_job(sess / "config/first-frame/jobs/com.apple.chronod.plist", run_at_load=True)
+            self.assertFalse((sess / "config/jobs/com.apple.chronod.plist").exists())
+            self.assertFalse((sess / "ui-config/jobs/com.apple.chronod.plist").exists())
             for label in self.HOME_DEPENDENCIES:
                 self.assertFalse((sess / f"config/jobs/{label}.plist").exists(), label)
                 self.assertFalse((sess / f"deferred-config/jobs/{label}.plist").exists(), label)
@@ -2325,6 +3098,11 @@ int main(void) { return calls; }
             sess = self._stage(root, "capture")
             cold = self._stage(root, "cold", device_unmigrated=True)
             logs = "/Volumes/SystemRoot/var/lib/xsim/session/logs"
+            for stage in (sess, cold):
+                job = self._assert_ondemand_job(
+                    stage / "config/first-frame/jobs/com.apple.chronod.plist", run_at_load=stage == sess
+                )
+                self.assertEqual(job["StandardErrorPath"], f"{logs}/com.apple.chronod.stderr.log")
             for label in self.HOME_DEPENDENCIES:
                 self.assertFalse((sess / f"config/jobs/{label}.plist").exists(), label)
                 job = self._assert_ondemand_job(sess / f"ui-config/jobs/{label}.plist", run_at_load=True)
@@ -2333,10 +3111,10 @@ int main(void) { return calls; }
                 self.assertNotIn("OS_ACTIVITY_MODE", job["EnvironmentVariables"])
                 self.assertEqual(job["EnvironmentVariables"]["ACTIVITY_LOG_STDERR"], "1")
                 self.assertNotIn("OBJC_PRINT_EXCEPTION_THROW", job["EnvironmentVariables"])
-                cold_job = plistlib.loads((cold / f"config/jobs/{label}.plist").read_bytes())
+                cold_job = plistlib.loads((cold / f"ui-config/jobs/{label}.plist").read_bytes())
                 self.assertEqual(cold_job["StandardErrorPath"], f"{logs}/{label}.stderr.log")
-                self.assertIs(cold_job["RunAtLoad"], label != "com.apple.chronod")
-            self.assertTrue((sess / "config/jobs/com.apple.systemstatusd.plist").is_symlink())
+                self.assertIs(cold_job["RunAtLoad"], True)
+            self.assertFalse((sess / "config/jobs/com.apple.systemstatusd.plist").is_symlink())
 
     def test_host_tz_validation_positive_and_negative(self) -> None:
         for ok in ("UTC", "Europe/Paris", "Etc/GMT+5", "America/Argentina/Buenos_Aires"):
@@ -2377,9 +3155,54 @@ int main(void) { return calls; }
             self.assertEqual(copied.read_bytes(), b"TZif-Europe/Paris")
             self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o644)
             self.assertEqual(stat.S_IMODE((prefix / "private/var/db/timezone").stat().st_mode), 0o755)
+            with (
+                mock.patch("shutil.rmtree") as remove,
+                mock.patch("os.walk") as walk,
+                mock.patch("shutil.copyfile") as copy,
+            ):
+                in_container_boot.stage_timezone(prefix, "Europe/Paris", zi)
+                remove.assert_not_called()
+                walk.assert_not_called()
+                copy.assert_not_called()
+            (prefix / "private/etc/localtime").unlink()
+            (prefix / "usr/share/zoneinfo/Europe/Paris").write_bytes(b"stale")
+            in_container_boot.stage_timezone(prefix, "Europe/Paris", zi)
+            self.assertEqual(os.readlink(prefix / "private/etc/localtime"), target)
+            self.assertEqual((prefix / "usr/share/zoneinfo/Europe/Paris").read_bytes(), copied.read_bytes())
             in_container_boot.stage_timezone(prefix, "Asia/Tokyo", zi)
             self.assertFalse((prefix / "private/var/db/timezone/zoneinfo/Europe").exists())
             self.assertEqual(os.readlink(prefix / "private/etc/localtime"), "/var/db/timezone/zoneinfo/Asia/Tokyo")
+
+    def test_arm64_framebuffer_listener_loads_the_library_it_can_run(self) -> None:
+        """Apple's macOS SimFramebuffer has x86_64 and arm64e slices only, and the simulator's copy has arm64."""
+        framework = "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/"
+        macos = framework + "Frameworks/SimFramebuffer.framework/Versions/A/SimFramebuffer"
+        simulator = framework + (
+            "Resources/Platforms/iphoneos/Library/PrivateFrameworks/SimFramebuffer.framework/SimFramebuffer"
+        )
+        allow = "DARLING_ALLOW_SIMULATOR_DYLIBS=1"
+        with tempfile.TemporaryDirectory() as tmp:
+            listener = Path(tmp) / "bridges/sfb-listener"
+            listener.parent.mkdir()
+            for cpu, library, allowed in (
+                (None, macos, False),
+                (0x01000007, macos, False),
+                (0x0100000C, simulator, True),
+            ):
+                if cpu is not None:
+                    listener.write_bytes(struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, 0, 0, 0, 0))
+                with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", tmp):
+                    specs = in_container_boot.build_host_services_spec(
+                        width=1170, height=2532, scale=3, refresh_centihz=6000
+                    )
+                services = {name: (env, argv) for name, _, _, env, argv in specs}
+                env, argv = services["sfb-listener"]
+                self.assertTrue(argv[argv.index("--apple-library") + 1].endswith(library), cpu)
+                self.assertEqual(allow in env, allowed)
+                # Nothing else may load a library of another platform.
+                for name, (other_env, _) in services.items():
+                    if name != "sfb-listener":
+                        self.assertNotIn(allow, other_env)
 
     def test_host_tz_and_iosurface_diag_reach_guest_env(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2458,32 +3281,189 @@ int main(void) { return calls; }
             metal_socket_container="/run/xsim/gpud.sock",
             frame_trace=False,
         )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = root / "config/host-jobs"
+            in_container_boot.stage_host_jobs(jobs, "/logs", svcs)
+            self.assertEqual(len(list(jobs.iterdir())), 4)
+            for name, label, _, env, args in svcs:
+                job = plistlib.loads((jobs / f"{name}.plist").read_bytes())
+                self.assertEqual(job["Label"], label)
+                self.assertEqual(job["ProgramArguments"], args)
+                self.assertEqual(job["EnvironmentVariables"], dict(item.split("=", 1) for item in env))
+                self.assertEqual(job["StandardOutPath"], f"/logs/{name}.log")
+                self.assertEqual(job["StandardErrorPath"], f"/logs/{name}.log")
+                self.assertIs(job["RunAtLoad"], True)
+            with mock.patch.object(Path, "write_bytes") as write:
+                in_container_boot.stage_host_jobs(jobs, "/logs", svcs[:-1])
+                write.assert_not_called()
+            self.assertFalse((jobs / "metal-sim-server.plist").exists())
+        script = in_container_boot.build_host_and_parent_batch_script(session_darwin="/session")
+        self.assertEqual(script.count("launchctl-context load /session/config/host-jobs"), 1)
+        self.assertNotIn("submit", script)
+        self.assertNotIn("ln -sf", script)
+        self.assertIn("/bin/launchctl load /session/config/parent-job.plist", script)
+        self.assertIn("register-parent", script)
+        self.assertNotIn("exec /usr/bin/env", script)
+        subprocess.run(["/bin/sh", "-n", "-c", script], check=True)
+
+    def test_batch_script_links_the_mdns_socket_before_any_job_starts(self) -> None:
         script = in_container_boot.build_host_and_parent_batch_script(
-            services=svcs,
-            logs_darwin="/Volumes/SystemRoot/var/lib/xsim/session/logs",
-            launchctl_ctx_darwin="/Volumes/SystemRoot/usr/local/libexec/xsim/display/launchctl-context",
-            parent_plist_darwin="/Volumes/SystemRoot/var/lib/xsim/session/config/parent-job.plist",
-            mdns_sock_darwin="/Volumes/SystemRoot/run/xsim/mdns.sock",
+            session_darwin="/session", mdns_socket="/Volumes/SystemRoot/run/xsim/mdns.sock"
         )
-        self.assertIn(
-            "ln -sf /Volumes/SystemRoot/run/xsim/mdns.sock /private/var/run/mDNSResponder",
-            script,
-        )
-        self.assertIn(
-            "if [ -d /var/run ] && [ ! -L /var ]; then "
-            "ln -sf /Volumes/SystemRoot/run/xsim/mdns.sock /var/run/mDNSResponder; fi",
-            script,
-        )
-        self.assertLess(
-            script.index("ln -sf /Volumes/SystemRoot/run/xsim/mdns.sock /private/var/run/mDNSResponder"),
-            script.index("org.xsim.display.iosurface-remote-server"),
-        )
-        self.assertIn("org.xsim.display.iosurface-remote-server", script)
-        self.assertIn("org.xsim.display.sfb-listener", script)
-        self.assertIn("org.xsim.display.indigo-input-bridge", script)
-        self.assertIn("org.xsim.display.metal-sim-server", script)
-        self.assertIn("/bin/launchctl load /Volumes/SystemRoot/var/lib/xsim/session/config/parent-job.plist &", script)
-        self.assertIn('for pid in $pids; do wait "$pid" || rc=$?; done', script)
+        lines = script.splitlines()
+        self.assertEqual(lines[0], "set -e")
+        self.assertEqual(lines[1], "ln -sfn /Volumes/SystemRoot/run/xsim/mdns.sock /var/run/mDNSResponder || :")
+        self.assertIn("launchctl-context load", lines[2])
+        subprocess.run(["/bin/sh", "-n", "-c", script], check=True)
+
+    def test_stage_cache_invalidates_on_inputs_and_missing_outputs(self) -> None:
+        boot = in_container_boot
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            rr, cs, manifest = self._stage_fixture(root)
+            sess = root / "session"
+            args = dict(
+                session_dir=sess,
+                runtime_root=rr,
+                coresim_root=cs,
+                manifest=manifest,
+                udid="device",
+                boot_profile="full",
+                dyld_cache_darwin=None,
+                debug_logs=False,
+                metal_enabled=True,
+                metal_target_prog="",
+                device_unmigrated=False,
+                host_tz="UTC",
+            )
+            bridges = root / "prepared/bridges"
+            bridges.mkdir()
+            for lib in ("A11yHost", "WebInspector", "NetProxy", "SpawnStdio"):
+                (bridges / f"Xsim{lib}Sim.dylib").touch()
+            manifest_path = root / "prepared/prepared-manifest.json"
+            manifest_path.write_text(json.dumps(manifest))
+            with (
+                mock.patch.object(boot, "CONTAINER_PREPARED_MOUNT", str(root / "prepared")),
+                mock.patch.object(boot, "_ensure_owned_uid_gid") as own,
+            ):
+
+                def stage(**changes) -> dict:
+                    options: dict = {**args, **changes}
+                    return boot.stage_boot_configurations(**options)
+
+                original = stage()
+                for label in boot.REWRITTEN_BASE_JOBS:
+                    job = plistlib.loads((sess / f"config/jobs/{label}.plist").read_bytes())
+                    libs = job["EnvironmentVariables"]["DYLD_INSERT_LIBRARIES"].split(":")
+                    self.assertEqual(
+                        {Path(lib).name for lib in libs},
+                        {"XsimRuntimeHostInitSim.dylib"},
+                    )
+                bp = plistlib.loads((sess / "config/launchd_bootstrap.plist").read_bytes())
+                self.assertIn("XsimMetalHostSim", bp["Bootstrap"]["ChildDefaults"]["DYLD_INSERT_LIBRARIES"])
+                own.reset_mock()
+                with mock.patch.object(Path, "write_bytes") as write:
+                    self.assertEqual(stage(), original)
+                    write.assert_not_called()
+                    own.assert_not_called()
+                # Normal shutdown removes the session environment but retains the job inventory.
+                spawn = sess / "spawn-env.json"
+                expected = spawn.read_bytes()
+                for stale in (False, True):
+                    if stale:
+                        spawn.write_text("{}")
+                    else:
+                        spawn.unlink()
+                    self.assertEqual(stage(), original)
+                    self.assertEqual(spawn.read_bytes(), expected)
+                    own.assert_not_called()
+                target = root / "unrelated"
+                target.write_bytes(b"unchanged")
+                spawn.unlink()
+                spawn.symlink_to(target)
+                self.assertEqual(stage(), original)
+                self.assertFalse(spawn.is_symlink())
+                self.assertEqual(spawn.read_bytes(), expected)
+                self.assertEqual(target.read_bytes(), b"unchanged")
+                own.assert_not_called()
+                for key, value in (
+                    ("udid", "other"),
+                    ("boot_profile", "fast"),
+                    ("metal_enabled", False),
+                    ("metal_target_prog", "SpringBoard"),
+                    ("debug_logs", True),
+                    ("device_unmigrated", True),
+                    ("host_tz", "Europe/Paris"),
+                    ("dyld_cache_darwin", "/cache"),
+                ):
+                    with self.subTest(key=key):
+                        own.reset_mock()
+                        stage(**{key: value})
+                        self.assertEqual(own.call_count, 3)
+                        stage()
+                for key in (
+                    "XSIM_CAPTURE_UI_DAEMON_LOGS",
+                    "XSIM_DISPLAY_SCALE",
+                    "XSIM_IOSURFACE_DIAG",
+                    "XSIM_METAL_DIAG",
+                ):
+                    with mock.patch.dict(os.environ, {key: "1"}):
+                        own.reset_mock()
+                        stage()
+                        self.assertEqual(own.call_count, 3)
+                    stage()
+                with mock.patch.dict(os.environ, {"XSIM_DEVICE_TYPE_NAME": "invalid"}), self.assertRaises(ValueError):
+                    stage()
+                script = root / "boot.py"
+                script.write_text("# changed")
+                with mock.patch.object(boot, "__file__", str(script)):
+                    own.reset_mock()
+                    stage()
+                    self.assertEqual(own.call_count, 3)
+                stage()
+                manifest_path.write_text(json.dumps(manifest, indent=2))
+                own.reset_mock()
+                stage()
+                self.assertEqual(own.call_count, 3)
+                for rel in (
+                    "spawn-env.json",
+                    "config/parent-job.plist",
+                    "ui-config/jobs/com.apple.SpringBoard.plist",
+                    "config/jobs/com.apple.fontservicesd.plist",
+                    "config/first-frame/jobs/com.apple.chronod.plist",
+                    "deferred-config/jobs/com.apple.locationd.plist",
+                ):
+                    (sess / rel).unlink()
+                    stage()
+                    self.assertTrue((sess / rel).is_file())
+
+                shutil.rmtree(sess / "deferred-config")
+                self.assertEqual(stage(), original)
+                self.assertTrue((sess / "deferred-config/jobs/com.apple.locationd.plist").exists())
+                (sess / "config/jobs/stale.plist").touch()
+                stage()
+                self.assertFalse((sess / "config/jobs/stale.plist").exists())
+
+    def test_prefix_accounts_single_read_and_id_collisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            etc = prefix / "private/etc"
+            etc.mkdir(parents=True)
+            names = ("passwd", "master.passwd", "group")
+            for name in names:
+                (etc / name).write_text("occupied:*:1000:1000::/var/empty:/bin/zsh")
+            original = Path.read_text
+            with mock.patch.object(Path, "read_text", autospec=True, side_effect=original) as read:
+                in_container_boot.ensure_prefix_accounts(prefix)
+                self.assertCountEqual([c.args[0].name for c in read.call_args_list], names)
+            for name in names:
+                text = (etc / name).read_text()
+                self.assertNotIn("xsim:", text)
+                self.assertEqual(text.count("_locationd:"), 1)
+                if name != "group":
+                    self.assertIn(":/bin/sh\n", text)
+            self.assertEqual(in_container_boot.ensure_prefix_accounts(prefix), [])
 
     def test_non_root_icons_cache_skips_chown_and_warm_walk(self) -> None:
         with (
@@ -2499,7 +3479,7 @@ int main(void) { return calls; }
             self.assertTrue(in_container_boot.ensure_icons_cache_ownership(data_dir))
             self.assertTrue((cache.parent / ".xsim-icons-owned").is_file())
             self.assertFalse((cache / ".xsim-icons-owned").exists())
-            self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o775)
+            self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o700)
             real_stat = Path.stat
 
             def container_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
@@ -2511,7 +3491,7 @@ int main(void) { return calls; }
             with mock.patch.object(Path, "stat", container_stat), mock.patch("os.walk") as walk:
                 self.assertTrue(in_container_boot.ensure_icons_cache_ownership(data_dir))
                 walk.assert_not_called()
-                cache.chmod(0o700)
+                cache.chmod(0o775)
                 self.assertTrue(in_container_boot.ensure_icons_cache_ownership(data_dir))
                 walk.assert_called_once_with(cache, followlinks=False)
             run.assert_not_called()
@@ -2532,9 +3512,21 @@ int main(void) { return calls; }
                 existing = {"other.job": {"Disabled": False}}
                 path.write_bytes(plistlib.dumps(existing))
                 in_container_boot.ensure_prefix_accounts(prefix)
-                expected = existing | {"org.darlinghq.iokitd": {"Disabled": True}}
-                if euid != 0:
-                    expected["com.apple.securityd"] = {"Disabled": True}
+                disabled = (
+                    "org.darlinghq.iokitd",
+                    "com.apple.mediaremoted",
+                    "com.apple.usernoted",
+                    "com.apple.locationd",
+                    "com.apple.coreservices.launchservicesd",
+                    "com.apple.configd",
+                    "com.apple.securityd",
+                    "org.darlinghq.hostcerts",
+                    "com.darlinghq.settingsd",
+                    "org.darlinghq.eventmonitor",
+                    "com.apple.aslmanager",
+                    "com.apple.syslogd",
+                )
+                expected = existing | {label: {"Disabled": True} for label in disabled}
                 self.assertEqual(plistlib.loads(path.read_bytes()), expected)
                 with mock.patch.object(Path, "write_bytes") as write:
                     in_container_boot.ensure_prefix_accounts(prefix)
@@ -2638,6 +3630,21 @@ int main(void) { return calls; }
                     {Path(p) for p, u, g in calls if u == uid_now + 1 and g == gid_now + 1},
                     {root, sub, f, link},
                 )
+
+    def test_sparse_splash_keeps_black_samples_and_color_buckets(self) -> None:
+        # Width 33 samples even pixels including the final pixel. Alpha, odd
+        # pixels and row padding must not affect either fraction or the buckets.
+        row = bytes.fromhex("000000ff ffffffff") * 16 + bytes.fromhex("00000080")
+        padding = b"padding"
+        pitch = len(row) + len(padding)
+        for bgra in (True, False):
+            for channel in range(3):
+                last = bytearray(row)
+                last[-4 + channel] = 19
+                data = b"start" + row + padding + last
+                sample = in_container_boot_readiness._sample_rows
+                self.assertEqual(sample(BytesIO(data), 5, 33, 2, pitch, bgra), (1 / 34, 1 / 34, 2))
+                self.assertIsNone(sample(BytesIO(data[:-1]), 5, 33, 2, pitch, bgra))
 
     def test_sample_shm_ratios_row_sampled_and_cached_by_seq(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2882,11 +3889,86 @@ int main(void) { return calls; }
             in_container_boot.ensure_device_data(data)
             self.assertEqual(stat.S_IMODE(lsd.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE((data / "var/db").stat().st_mode) & 0o755, 0o755)
+
+    def test_application_accessibility_is_off_before_every_boot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            prepared = Path(tmp) / "prepared"
+            bridge = prepared / "bridges/XsimA11yHostSim.dylib"
+            bridge.parent.mkdir(parents=True)
+            marker = in_container_boot_readiness.ACCESSIBILITY_ON_DEMAND
+            self.assertIn(marker.decode(), (REPO_ROOT / "adapters/display/a11y_host_sim.c").read_text())
+            bridge.write_bytes(b"\xcf\xfa\xed\xfe" + marker + b"\0")
             ax_plist = data / "Library/Preferences/com.apple.Accessibility.plist"
-            self.assertTrue(ax_plist.is_file())
-            ax = plistlib.loads(ax_plist.read_bytes())
-            self.assertIs(ax["ApplicationAccessibilityEnabled"], True)
-            self.assertIs(ax["AccessibilityEnabled"], True)
+            setup = partial(in_container_boot.ensure_device_data, data)
+            with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(prepared)):
+                setup()
+                self.assertFalse(ax_plist.exists())
+
+                saved = {
+                    "ApplicationAccessibilityEnabled": True,
+                    "AccessibilityEnabled": True,
+                    "ReduceMotionEnabled": 1,
+                }
+                ax_plist.write_bytes(plistlib.dumps(saved, fmt=plistlib.FMT_BINARY))
+                os.chmod(ax_plist, 0o600)
+                setup()
+                off = {
+                    "ApplicationAccessibilityEnabled": False,
+                    "AccessibilityEnabled": False,
+                    "ReduceMotionEnabled": 1,
+                }
+                self.assertEqual(plistlib.loads(ax_plist.read_bytes()), off)
+                self.assertEqual(stat.S_IMODE(ax_plist.stat().st_mode), 0o600)
+
+                for untouched in (
+                    plistlib.dumps(
+                        {"ApplicationAccessibilityEnabled": False, "AccessibilityEnabled": 0, "Other": True}
+                    ),
+                    plistlib.dumps({"ReduceMotionEnabled": 1}, fmt=plistlib.FMT_BINARY),
+                    plistlib.dumps(["ApplicationAccessibilityEnabled"]),
+                    b"bplist00 truncated",
+                    b"<?xml version='1.0'?><plist><dict>",
+                    b"",
+                ):
+                    ax_plist.write_bytes(untouched)
+                    setup()
+                    self.assertEqual(ax_plist.read_bytes(), untouched)
+
+                # A runtime without the bridge has no use for accessibility.
+                ax_plist.write_bytes(plistlib.dumps(saved))
+                bridge.unlink()
+                setup()
+                self.assertEqual(plistlib.loads(ax_plist.read_bytes()), off)
+
+    def test_application_accessibility_stays_on_for_a_bridge_that_cannot_start_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            prepared = Path(tmp) / "prepared"
+            bridge = prepared / "bridges/XsimA11yHostSim.dylib"
+            bridge.parent.mkdir(parents=True)
+            bridge.write_bytes(b"\xcf\xfa\xed\xfe_AXSApplicationAccessibilityEnabled\0")
+            ax_plist = data / "Library/Preferences/com.apple.Accessibility.plist"
+            on = {"ApplicationAccessibilityEnabled": True, "AccessibilityEnabled": True}
+            with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(prepared)):
+                in_container_boot.ensure_device_data(data)
+                self.assertEqual(plistlib.loads(ax_plist.read_bytes()), on)
+                self.assertEqual(stat.S_IMODE(ax_plist.stat().st_mode), 0o644)
+                created = ax_plist.read_bytes()
+                in_container_boot.ensure_device_data(data)
+                self.assertEqual(ax_plist.read_bytes(), created)
+
+                # A device last booted with a newer bridge has it switched off.
+                ax_plist.write_bytes(plistlib.dumps({"ApplicationAccessibilityEnabled": False, "Other": 2}))
+                os.chmod(ax_plist, 0o600)
+                in_container_boot.ensure_device_data(data)
+                self.assertEqual(plistlib.loads(ax_plist.read_bytes()), on | {"Other": 2})
+                self.assertEqual(stat.S_IMODE(ax_plist.stat().st_mode), 0o600)
+
+                for untouched in (b"bplist00 truncated", b"", plistlib.dumps(["AccessibilityEnabled"])):
+                    ax_plist.write_bytes(untouched)
+                    in_container_boot.ensure_device_data(data)
+                    self.assertEqual(ax_plist.read_bytes(), untouched)
 
     def test_adhoc_codesign_emits_slot7_der_entitlements_and_hashes(self) -> None:
         # Minimal thin x86_64 Mach-O with __TEXT + __LINKEDIT and header room for LC_CODE_SIGNATURE
@@ -3006,6 +4088,94 @@ class AccessibilityBridgeTests(unittest.TestCase):
                 self.assertEqual(dependencies, [b"/usr/lib/libSystem.B.dylib"])
 
     @unittest.skipUnless(shutil.which("cc"), "native C compiler required")
+    def test_shared_image_path_uses_only_stable_exact_headers(self) -> None:
+        harness = r"""
+#define XSIM_TEST_IMAGE_LOOKUP 1
+#include "a11y_host_sim.c"
+#include <assert.h>
+const char *getprogname(void) { return ""; }
+int *__error(void) { static int err; return &err; }
+static char region[128];
+static unsigned probes, forwards, counts;
+static uint32_t loaded = 40, invalidate = 3;
+uint32_t _dyld_image_count(void) { ++counts; return loaded; }
+static bool changed, missing, uncached;
+const void *_dyld_get_shared_cache_range(size_t *length) {
+    *length = sizeof(region);
+    return uncached ? NULL : region;
+}
+const void *_dyld_get_image_header(uint32_t i) {
+    ++probes;
+    if (changed || i >= 40) return NULL;
+    return region + i * 2;
+}
+const char *_dyld_get_image_name(uint32_t i) {
+    if (i == invalidate) changed = true;
+    return missing ? NULL : region + i * 2 + 1;
+}
+const char *dyld_image_path_containing_address(const void *address) {
+    ++forwards;
+    return address;
+}
+int main(void) {
+    assert(!uses_image_path_hint(NULL));
+    assert(!uses_image_path_hint("PosterBoard"));
+    assert(!uses_image_path_hint("MyWeatherPoster"));
+    assert(!uses_image_path_hint("MercuryPosterExtensionHelper"));
+    assert(uses_image_path_hint("SpringBoard"));
+    assert(uses_image_path_hint("MercuryPosterExtension"));
+    assert(uses_image_path_hint("WeatherPoster"));
+    assert(uses_image_path_hint("WidgetRenderer_Default"));
+    assert(uses_image_path_hint("Spotlight"));
+    assert(!uses_image_path_hint("SpotlightHelper"));
+    assert(!uses_image_path_hint("MTLCompilerService"));
+    assert(uses_image_path_hint("PhotosPosterProvider"));
+    assert(image_path(region) == region && !probes);
+    image_path_enabled = uses_image_path_hint("ClockPosterExtension");
+    uncached = true;
+    assert(image_path(region) == region && !probes);
+    uncached = false;
+    assert(image_path(NULL) == NULL && !probes);
+    assert(image_path(region + sizeof(region)) == region + sizeof(region) && !probes);
+    assert(image_path(region) == region + 1);
+    assert(image_path(region + 2) == region + 3);
+    assert(probes == 4 && forwards == 4 && !counts);
+    missing = true;
+    assert(image_path(region + 4) == region + 4);
+    missing = false;
+    assert(image_path(region + 6) == region + 6 && changed);
+    changed = false;
+    probes = 0;
+    assert(image_path(region + 1) == region + 1 && probes <= 32);
+    /* Late notifications repeat the newest header or arrive out of order. */
+    assert(image_path(region + 78) == region + 79);
+    assert(image_path(region + 78) == region + 79);
+    assert(image_path(region + 48) == region + 49);
+    assert(image_path(region) == region + 1 && forwards == 7);
+    /* Never extend the search across the whole list or trust a stale count. */
+    assert(image_path(region + 40) == region + 40);
+    loaded = 0;
+    assert(image_path(region + 78) == region + 78);
+    loaded = 42;
+    assert(image_path(region + 78) == region + 79);
+    missing = true;
+    assert(image_path(region + 76) == region + 76);
+    missing = false;
+    invalidate = 38;
+    assert(image_path(region + 76) == region + 76 && changed);
+    assert(forwards == 11);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "image-path"
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-I", REPO_ROOT / "adapters/display", "-x", "c", "-", "-ldl", "-o", binary],
+                input=harness.encode(),
+                check=True,
+            )
+            subprocess.run([binary], env={}, check=True)
+
+    @unittest.skipUnless(shutil.which("cc"), "native C compiler required")
     def test_native_walk_and_ndjson(self) -> None:
         # Include the actual encoder in a native executable. No Darwin library or socket is needed.
         harness = r"""
@@ -3057,6 +4227,49 @@ static bool check_tree(bool web) {
     free(tree.reply.bytes);
     return !unexpected && tree.node_count == 17 && measurements == 17;
 }
+/* A screen with an alert view between two other elements. Only the alert's own button is marked. */
+static int screen, alert_view, screen_list, alert_list, view_type, alert_type;
+static unsigned char probe_alert(Id obj, Sel cmd, Sel key);
+static Id alert_children(Id obj, Sel cmd) { message = probe_alert; return obj == &screen ? &screen_list : &alert_list; }
+static Size alert_length(Id obj, Sel cmd) { message = probe_alert; return obj == &screen_list ? 3 : 1; }
+static Id alert_element(Id obj, Sel cmd, Size index)
+{
+    message = probe_alert;
+    if (obj == &alert_list) return &leaves[3];
+    return index == 1 ? (Id)&alert_view : (Id)&leaves[index];
+}
+static unsigned char alert_leaf(Id obj, Sel cmd) { message = probe_alert; return obj != &screen && obj != &alert_view; }
+static unsigned char alert_kind(Id obj, Sel cmd, Id type) { message = probe_alert; return obj == &alert_view; }
+static CGRect alert_frame(Id obj, Sel cmd) { message = probe_alert; return (CGRect){1, 2, 3, 4}; }
+#if defined(__x86_64__)
+static void indirect_alert_frame(CGRect *out, Id obj, Sel cmd) { *out = alert_frame(obj, cmd); }
+#endif
+static unsigned char probe_alert(Id obj, Sel cmd, Sel key)
+{
+    bool list_object = obj == &screen_list || obj == &alert_list;
+    if (list_object && key == selectors.count) message = alert_length;
+    else if (list_object && key == selectors.objectAtIndex) message = alert_element;
+    else if (key == selectors.isAccessibilityElement) message = alert_leaf;
+    else if (key == selectors.isKindOfClass) message = alert_kind;
+    else if (key == selectors.accessibilityElements) message = alert_children;
+    else if (key == selectors.accessibilityFrame) message = alert_frame;
+    else return 0;
+    return 1;
+}
+static bool print_alert(void)
+{
+    classes.UIView = &view_type;
+    classes._UIAlertControllerView = &alert_type;
+    message = probe_alert;
+#if defined(__x86_64__)
+    stret = indirect_alert_frame;
+#endif
+    Tree tree = {.kind = SpringBoard};
+    LITERAL(&tree.reply, "{\"nodes\":[");
+    walk(&tree, &screen, 0);
+    LITERAL(&tree.reply, "]");
+    return send_packet(1, finish(&tree.reply));
+}
 int main(void) {
 #define SET_SELECTOR(field, name) selectors.field = &selectors.field;
     SELECTORS(SET_SELECTOR)
@@ -3078,7 +4291,7 @@ int main(void) {
     json_real(&out, __builtin_nan(""));
     LITERAL(&out, "],\"nodes\":[");
     for (int i = 0; i < 40; i++)
-        if (!collect_node(NULL, NULL, &out, (CGRect){1,2,3,4}, true, false, i != 0)) return 2;
+        if (!collect_node(NULL, NULL, &out, (CGRect){1,2,3,4}, true, false, i == 1, i != 0)) return 2;
     LITERAL(&out, "]");
     if (out.length <= 4096 || !send_packet(1, finish(&out))) return 3;
 
@@ -3087,6 +4300,7 @@ int main(void) {
     write_bytes(&overflow, "", MaxReply);
     if (!overflow.failed || finish(&overflow).bytes) return 4;
     if (!check_tree(false) || !check_tree(true)) return 5;
+    if (!print_alert()) return 6;
     return 0;
 }
 """
@@ -3098,8 +4312,9 @@ int main(void) {
                 check=True,
             )
             data = subprocess.check_output([binary], env={})
-        self.assertEqual(data.count(b"\n"), 2)
-        snapshot, encoded = map(json.loads, data.splitlines())
+        self.assertEqual(data.count(b"\n"), 3)
+        snapshot, encoded, dialog = map(json.loads, data.splitlines())
+        self.assertEqual([node.get("alert") for node in dialog["nodes"]], [None, True, None])
         self.assertEqual(snapshot.pop("op"), "snapshot_reply")
         self.assertEqual(snapshot.pop("req_id"), 2**64 - 1)
         self.assertGreater(snapshot.pop("pid"), 0)
@@ -3125,6 +4340,8 @@ int main(void) {
         self.assertEqual(encoded["text"], '\x00\t\r\n\x1f"\\é🧭��')
         self.assertEqual(encoded["numbers"], [-3.125, 0, 0])
         self.assertEqual(len(encoded["nodes"]), 40)
+        self.assertEqual([i for i, node in enumerate(encoded["nodes"]) if "alert" in node], [1])
+        self.assertIs(encoded["nodes"][1]["alert"], True)
         self.assertEqual(
             encoded["nodes"][0],
             dict(
@@ -3141,6 +4358,146 @@ int main(void) {
                 traits=0,
             ),
         )
+
+    @unittest.skipUnless(shutil.which("cc"), "native C compiler required")
+    def test_first_snapshot_starts_application_accessibility(self) -> None:
+        harness = r"""
+#include "a11y_host_sim.c"
+extern void *memset(void *, int, Size);
+const char *getprogname(void) { return ""; }
+int *__error(void) { static int err; return &err; }
+static unsigned char on;
+static int enables;
+static unsigned images;
+static bool loaded;
+static unsigned char is_enabled(void) { return on; }
+static void set_enabled(unsigned char value) { enables += value == 1; }
+static unsigned image_count(void) { return images; }
+static Id find_class(const char *name)
+{
+    return loaded && !strcmp(name, "UIApplicationAccessibility") ? (Id)&loaded : NULL;
+}
+static const char *node_name(Id obj) { (void)obj; return "AccessibilityNode"; }
+static void run_now(void *queue, void *context, Callback callback) { (void)queue; callback(context); }
+static void run_never(void *queue, void *context, Callback callback) { (void)queue, (void)context, (void)callback; }
+static void *push_pool(void) { return NULL; }
+static void pop_pool(void *pool) { (void)pool; }
+static void reset(void)
+{
+    memset(&accessibility, 0, sizeof(accessibility));
+    accessibility.resolved = true;
+    accessibility.enabled = is_enabled;
+    accessibility.enable = set_enabled;
+    accessibility.image_count = image_count;
+    on = 0, enables = 0, images = 100, loaded = false;
+}
+int main(void) {
+#define SET_SELECTOR(field, name) selectors.field = &selectors.field;
+    SELECTORS(SET_SELECTOR)
+    program = "Preferences";
+    cls = find_class;
+    object_name = node_name;
+    pool_push = push_pool;
+    pool_pop = pop_pool;
+
+    /* The preference is requested once and nothing is reported until UIKit loads. */
+    reset();
+    if (accessibility_started(false, 1000) || accessibility_started(false, 1100) || enables != 1) return 1;
+    on = 1;
+    if (accessibility_started(false, 1200)) return 2;
+    /* Framework bundles follow UIKit's. Wait until the image count is quiet. */
+    loaded = true, images = 103;
+    if (accessibility_started(false, 1300) || accessibility_started(false, 2200)) return 3;
+    images = 110;
+    if (accessibility_started(false, 2300) || accessibility_started(false, 3099)) return 4;
+    if (!accessibility_started(false, 3100)) return 5;
+    on = 0, loaded = false;
+    if (!accessibility_started(false, 3200) || enables != 1) return 6;
+
+    /* Without later bundles, a longer quiet period ends the wait. */
+    reset();
+    on = 1, loaded = true;
+    if (accessibility_started(false, 1000) || accessibility_started(false, 3999)) return 7;
+    if (!accessibility_started(false, 4000)) return 8;
+
+    /* Bundles loaded between two requests count as growth from the first one. */
+    reset();
+    if (accessibility_started(false, 1000)) return 18;
+    on = 1, loaded = true, images = 250;
+    if (accessibility_started(false, 5000) || accessibility_started(false, 5799)) return 19;
+    if (!accessibility_started(false, 5800)) return 20;
+
+    /* WebContent has no UIKit application bundle. */
+    reset();
+    on = 1;
+    if (accessibility_started(false, 1000) || accessibility_started(false, 9000)) return 9;
+    if (accessibility_started(true, 9100) || !accessibility_started(true, 12100)) return 10;
+
+    /* A preference that never takes effect stops delaying snapshots. */
+    reset();
+    if (accessibility_started(false, 1000) || accessibility_started(false, 46000)) return 11;
+    if (!accessibility_started(false, 46001) || enables != 1) return 12;
+
+    /* Runtimes without the preference keep their previous behavior. */
+    reset();
+    accessibility.enable = NULL;
+    if (!accessibility_started(false, 1000) || enables) return 13;
+
+    /* A process launched with accessibility on has its bundles already. */
+    reset();
+    note_launch_accessibility();
+    if (accessibility.started) return 14;
+    on = 1;
+    note_launch_accessibility();
+    if (!accessibility_started(false, 1000) || enables) return 15;
+
+    /* The host sees a distinct retryable error, then the tree. */
+    reset();
+    main_thread.queue = &main_thread;
+    main_thread.async = run_now;
+    Request request = {.req_id = 7};
+    if (!serve_request(1, &request) || enables != 1 || !slot.settling) return 16;
+
+    /* Loading bundles keeps the main thread busy. That is still starting, for a while. */
+    if (strcmp(unfinished(true, 5000, "main_thread_timeout"), "accessibility_starting")) return 21;
+    if (strcmp(unfinished(true, 49999, "main_thread_busy"), "accessibility_starting")) return 22;
+    if (strcmp(unfinished(true, 50000, "main_thread_timeout"), "main_thread_timeout")) return 23;
+    if (strcmp(unfinished(false, 5000, "main_thread_busy"), "main_thread_busy")) return 24;
+    starting_until = 0;
+    slot.running = true;
+    request.req_id = 9;
+    if (!serve_request(1, &request)) return 25;
+    slot.running = false;
+    main_thread.async = run_never;
+    request.req_id = 10;
+    if (!serve_request(1, &request)) return 26;
+    main_thread.async = run_now;
+
+    accessibility.started = true;
+    request.req_id = 8;
+    if (!serve_request(1, &request) || slot.settling) return 17;
+    slot.running = true;
+    request.req_id = 11;
+    if (!serve_request(1, &request)) return 27;
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "start"
+            subprocess.run(
+                ["cc", "-std=c11", "-O2", "-I", REPO_ROOT / "adapters/display", "-x", "c", "-", "-ldl", "-o", binary],
+                input=harness.encode(),
+                check=True,
+            )
+            data = subprocess.check_output([binary], env={})
+        starting, busy, late, snapshot, hung = map(json.loads, data.splitlines())
+        self.assertEqual(starting.pop("pid"), snapshot["pid"])
+        self.assertEqual(starting, {"op": "snapshot_reply", "req_id": 7, "error": "accessibility_starting"})
+        self.assertEqual((busy["req_id"], busy["error"]), (9, "accessibility_starting"))
+        self.assertEqual((late["req_id"], late["error"]), (10, "accessibility_starting"))
+        self.assertEqual((snapshot["req_id"], snapshot["nodes"]), (8, []))
+        self.assertNotIn("error", snapshot)
+        self.assertEqual((hung["req_id"], hung["error"]), (11, "main_thread_busy"))
 
     @unittest.skipUnless(shutil.which("cc"), "native C compiler required")
     def test_wb_sync_proxy_hook_locks_and_retains_connection(self) -> None:
@@ -3290,6 +4647,69 @@ int main(void)
 
 
 class BootTimelineTests(unittest.TestCase):
+    def test_migration_durations_are_separate_from_rendering_phases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefs = root / "device/data/Library/Preferences/com.apple.migration.plist"
+            prefs.parent.mkdir(parents=True)
+            phases = {"migration_seen_ms": 100, "first_frame_ms": 200, "home_ready_ms": 2000}
+            data = {"boot_start_unix_ms": 10000, "phases_ms": phases}
+            (root / "boot-phases.json").write_text(json.dumps(data))
+            duration = "kDMMigrationPluginResultsDuration"
+            results = {
+                "com.apple.small": {duration: 0.01234},
+                "com.apple.large": {duration: 1.25, "kDMMigrationPluginResultsBundlePathKey": "/private/example"},
+                "bad": {duration: True},
+                "nan": {duration: float("nan")},
+                "bad/name": {duration: 1},
+                "unrelated": "not a record",
+            }
+            payload = {"DMLastMigrationResults": {"success": True}, "DMMigrationPluginResults": results}
+            prefs.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
+            os.utime(prefs, (11.5, 11.5))
+            report = profile_boot_timeline.profile_session(root)
+            self.assertEqual(
+                report["migration_plugins"],
+                [{"name": "com.apple.large", "duration_ms": 1250}, {"name": "com.apple.small", "duration_ms": 12.34}],
+            )
+            self.assertNotIn("/private/example", json.dumps(report))
+            self.assertIn("com.apple.large 1250.00 ms", profile_boot_timeline.format_table(report))
+            self.assertEqual(report["largest_phases"][0], {"name": "home_ready", "duration_ms": 1800})
+            by_name = {event["name"]: event["elapsed_ms"] for event in report["milestones"]}
+            self.assertEqual(by_name["migration_results_mtime"], 1500)
+            for timestamp in (9, 12.1):
+                os.utime(prefs, (timestamp, timestamp))
+                self.assertEqual(profile_boot_timeline.profile_session(root)["migration_plugins"], [])
+            os.utime(prefs, (11, 11))
+            target = root / "other.plist"
+            prefs.rename(target)
+            prefs.symlink_to(target)
+            self.assertEqual(profile_boot_timeline.profile_session(root)["migration_plugins"], [])
+            prefs.unlink()
+            target.rename(prefs)
+            del phases["migration_seen_ms"]
+            (root / "boot-phases.json").write_text(json.dumps(data))
+            self.assertEqual(profile_boot_timeline.profile_session(root)["migration_plugins"], [])
+
+    def test_migration_report_skips_incomplete_or_invalid_preferences(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefs = root / "device/data/Library/Preferences/com.apple.migration.plist"
+            prefs.parent.mkdir(parents=True)
+            data = {"boot_start_unix_ms": 10000, "phases_ms": {"migration_seen_ms": 100, "home_ready_ms": 2000}}
+            (root / "boot-phases.json").write_text(json.dumps(data))
+            for contents in (
+                b"bplist00",
+                b"<?xml version='1.0'?><plist><dict>",
+                plistlib.dumps({"DMUserDataDisposition": {}}),
+                plistlib.dumps([]),
+            ):
+                prefs.write_bytes(contents)
+                os.utime(prefs, (11, 11))
+                report = profile_boot_timeline.profile_session(root)
+                self.assertEqual(report["migration_plugins"], [])
+                self.assertNotIn("migration_results_mtime", profile_boot_timeline.format_table(report))
+
     def test_local_guest_timestamps_and_ui_import_duration(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -3449,6 +4869,9 @@ class BootTimelineTests(unittest.TestCase):
                     "register_and_import_ui_ms": 15,
                     "import_ui_ms": 15,
                     "total_in_container_launch_ms": 200,
+                    "migration_seen_ms": 650,
+                    "ls_store_mtime_ms": 884,
+                    "ls_system_store_mtime_ms": 813,
                     "first_frame_ms": 810,
                     "home_ui_seen_ms": 890,
                     "wallpaper_seen_ms": 900,
@@ -3483,6 +4906,9 @@ class BootTimelineTests(unittest.TestCase):
             self.assertEqual(times, sorted(times))
             by_name = {row["name"]: row["elapsed_ms"] for row in rows}
             self.assertEqual(len(rows), len(by_name))
+            self.assertEqual(by_name["migration_seen"], 650)
+            self.assertEqual(by_name["ls_store_mtime"], 884)
+            self.assertEqual(by_name["ls_system_store_mtime"], 813)
             self.assertEqual(by_name["display ready"], 176)
             self.assertEqual(by_name["host_services"], 185)
             self.assertEqual(by_name["launch com.apple.backboardd"], 150)
@@ -4187,6 +5613,43 @@ class DeviceProfileTests(unittest.TestCase):
                     [str(width), str(height), str(scale)],
                 )
                 self.assertEqual(manifest["coresim"]["device_type_name"], "iPhone 17e")
+                self.assertEqual(env["SIMULATOR_ARCHS"], "x86_64")
+
+    def test_own_description_comes_before_the_one_from_xcode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prepared, xcode = Path(tmp) / "prepared", Path(tmp) / "xcode"
+            write_device_types(prepared / "devices")
+            write_device_types(xcode)
+            resources = PROFILES / "iPhone 13.simdevicetype/Contents/Resources"
+            manifest = {"coresim": {"device_profile_rel": str(resources / "profile.plist")}}
+
+            def environment() -> dict[str, str]:
+                with (
+                    mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", str(prepared)),
+                    mock.patch.dict(os.environ, {"XSIM_DEVICE_TYPE_NAME": "", "XSIM_DISPLAY_SCALE": ""}),
+                ):
+                    return in_container_boot.build_base_environment(
+                        runtime_root=xcode,
+                        coresim_root=xcode,
+                        manifest=manifest,
+                        data_darwin="/data",
+                        host_home_darwin="/home",
+                        udid="sample",
+                        dyld_cache_darwin=None,
+                    )
+
+            own = environment()
+            self.assertEqual(own["SIMULATOR_PRODUCT_CLASS"], "D17")
+            self.assertEqual(
+                own["SIMULATOR_CAPABILITIES"],
+                f"{in_container_boot.darwin_path(str(prepared))}/devices/{resources}/capabilities.plist",
+            )
+            self.assertIn("SIMULATOR_EXTENDED_DISPLAY_PROPERTIES", own)
+            self.assertNotIn("SIMULATOR_VERSION_INFO", own)
+
+            shutil.rmtree(prepared / "devices")
+            coresim = in_container_boot.darwin_path(in_container_boot.CONTAINER_CORESIM_MOUNT)
+            self.assertEqual(environment()["SIMULATOR_CAPABILITIES"], f"{coresim}/{resources}/capabilities.plist")
 
 
 class HomeSamplingTests(unittest.TestCase):
@@ -4199,6 +5662,90 @@ class HomeSamplingTests(unittest.TestCase):
                 stopped, {}, lambda: None, 0, root / "marker", root / "frame", "full", None, sample_ratios=sample
             )
             sample.assert_called_once()
+
+
+class HostPortBridgeTests(unittest.TestCase):
+    def test_forwards_loopback_tcp_to_authorized_unix_socket(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_dir = Path(tmp)
+            # Pick a free TCP port, then release it for the guest bridge to bind.
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            probe.close()
+
+            unix_path = sock_dir / f"host-port-{port}.sock"
+            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            upstream.bind(str(unix_path))
+            upstream.listen(4)
+
+            def serve_twice() -> None:
+                for _ in range(2):
+                    conn, _ = upstream.accept()
+                    data = conn.recv(64)
+                    conn.sendall(b"echo:" + data)
+                    conn.close()
+
+            t = threading.Thread(target=serve_twice, daemon=True)
+            t.start()
+            with mock.patch.object(in_container_boot_readiness, "own_ipv4_address", return_value="127.0.0.2"):
+                bridge = in_container_boot_readiness.start_host_port_bridges(
+                    sock_dir, f"{port},{port}", host_address=True
+                )
+            self.assertIsNotNone(bridge)
+            assert bridge is not None
+            try:
+                for address in ("127.0.0.1", "127.0.0.2"):
+                    with socket.create_connection((address, port), timeout=2.0) as client:
+                        client.sendall(b"metro")
+                        client.shutdown(socket.SHUT_WR)
+                        reply = client.recv(64)
+                    self.assertEqual(reply, b"echo:metro", address)
+            finally:
+                bridge.close()
+                upstream.close()
+                t.join(timeout=2.0)
+
+    def test_stays_on_loopback_unless_the_container_has_the_host_address(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(in_container_boot_readiness, "own_ipv4_address") as own_address,
+            mock.patch.object(in_container_boot_readiness, "_bind_host_port_listeners", return_value=[]) as bind,
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream,
+        ):
+            target = Path(tmp) / "host-port-8081.sock"
+            upstream.bind(str(target))
+            self.assertIsNone(in_container_boot_readiness.start_host_port_bridges(Path(tmp), "8081"))
+            own_address.assert_not_called()
+            bind.assert_called_once_with(8081, target, None)
+
+
+class PowerBridgeTests(unittest.TestCase):
+    def test_serves_the_simulator_on_computers_without_logind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary, path, log = root / "bridge", root / "power.sock", root / "log"
+            try:
+                prepare_runtime.compile_iokit_power_bridge(binary)
+            except (FileNotFoundError, RuntimeError) as exc:
+                self.skipTest(str(exc))
+            bus = f"unix:path={root}/missing"
+            bridge = subprocess.Popen([binary, "--socket", path, "--log", log, "--owner", "test", "--bus", bus])
+            self.addCleanup(bridge.kill)
+            deadline = time.monotonic() + 10
+            while not path.exists() and bridge.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as server:
+                server.settimeout(10)
+                server.connect(str(path))
+                _, _, kind, flags, status, sequence, delay = struct.unpack("=IHHIiQQ", server.recv(32))
+                self.assertEqual((kind, flags, status, sequence, delay), (1, 0, 0, 0, 0))
+                # The connection stays open: the simulator would treat its end as an error.
+                server.settimeout(0.2)
+                with self.assertRaises(TimeoutError):
+                    server.recv(32)
+            bridge.terminate()
+            self.assertEqual(bridge.wait(10), 0, log.read_text())
 
 
 if __name__ == "__main__":

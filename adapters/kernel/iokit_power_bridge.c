@@ -28,8 +28,11 @@
  * --bus ADDRESS uses another bus instead of the system bus; tests use it with
  * a private bus.
  *
- * Exit codes: 0 stopped by SIGTERM or SIGINT, 2 setup failed (logind, sockets
- * or log), 3 the bus connection ended.
+ * A computer without logind, such as a container or WSL without systemd, has no
+ * sleep to announce. The bridge then serves its sockets and holds no inhibitor.
+ *
+ * Exit codes: 0 stopped by SIGTERM or SIGINT, 2 setup failed (sockets or log),
+ * 3 the bus connection ended.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -96,6 +99,9 @@ static int send_record(uint16_t type, uint32_t flags, int32_t status, uint64_t r
 
 static int take_inhibitor(void)
 {
+    if (!bus) {
+        return 0;
+    }
     sd_bus_error error = SD_BUS_ERROR_NULL;
     sd_bus_message *reply = NULL;
     int fd = -1;
@@ -367,7 +373,7 @@ int main(int argc, char **argv)
               (unsigned long long)delay_max_usec, preparing ? "true" : "false");
     sd_bus_error_free(&error);
     if (result < 0) {
-        return 2;
+        bus = sd_bus_close_unref(bus);
     }
     asleep = preparing;
 
@@ -388,7 +394,7 @@ int main(int argc, char **argv)
     while (!stop_requested) {
         struct pollfd fds[4 + CONTROL_CLIENTS];
         int count = 0;
-        fds[count++] = (struct pollfd){sd_bus_get_fd(bus), sd_bus_get_events(bus), 0};
+        fds[count++] = (struct pollfd){bus ? sd_bus_get_fd(bus) : -1, bus ? sd_bus_get_events(bus) : 0, 0};
         fds[count++] = (struct pollfd){listen_fd, POLLIN, 0};
         fds[count++] = (struct pollfd){server_fd, POLLIN, 0};
         fds[count++] = (struct pollfd){control_fd, POLLIN, 0};
@@ -396,7 +402,7 @@ int main(int argc, char **argv)
             fds[count++] = (struct pollfd){control_clients[index], POLLIN, 0};
         }
         uint64_t timeout_usec = UINT64_MAX;
-        sd_bus_get_timeout(bus, &timeout_usec);
+        if (bus) sd_bus_get_timeout(bus, &timeout_usec);
         int timeout = -1;
         if (timeout_usec != UINT64_MAX) {
             struct timespec now;
@@ -410,7 +416,7 @@ int main(int argc, char **argv)
             break;
         }
         do {
-            result = sd_bus_process(bus, NULL);
+            result = bus ? sd_bus_process(bus, NULL) : 0;
         } while (result > 0);
         if (result < 0) {
             log_event("bus-lost", "\"result\":%d", result);

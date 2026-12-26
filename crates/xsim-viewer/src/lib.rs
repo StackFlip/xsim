@@ -5,8 +5,6 @@
 #[forbid(unsafe_code)]
 pub mod app;
 #[forbid(unsafe_code)]
-pub mod clipboard;
-#[forbid(unsafe_code)]
 pub mod config;
 #[expect(
     unsafe_code,

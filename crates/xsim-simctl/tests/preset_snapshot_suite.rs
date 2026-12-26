@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 //! Offline device state, guest command and input socket coverage.
 
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -341,6 +344,14 @@ fn check_missing_bridge(ctx: &SimctlContext) {
             format!("simctl {label}: in-guest appctl bridge is unavailable\n")
         );
     }
+    // Starting the program without SpringBoard would report success for an app that never shows.
+    let launched = run(ctx, "launch Phone com.apple.Preferences");
+    assert_eq!(launched.exit_code, EXIT_UNSUPPORTED);
+    assert_eq!(launched.stdout, "");
+    assert_eq!(
+        launched.stderr,
+        "simctl launch com.apple.Preferences: in-guest appctl bridge is unavailable\n"
+    );
     let data = device_layout(&ctx.paths, ID).data_dir;
     assert!(
         !data
@@ -555,7 +566,7 @@ esac
 "#,
     )
     .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    test_support::make_executable(&script).unwrap();
     symlink(&script, root.join("podman")).unwrap();
     let mut podman = ctx.clone();
     podman.engine = ContainerEngine::Podman;

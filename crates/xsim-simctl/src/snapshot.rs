@@ -11,7 +11,7 @@ use xsim_runtime::ContainerEngine;
 use crate::dev_ops::nonce_tag;
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, resolve_device_and_session};
 use crate::session::{SessionState, ensure_device_dir, remove_dir_tree};
-use crate::store::{StoredDevice, device_layout, now_epoch_secs, read_bundle_plist};
+use crate::store::{FileLock, StoredDevice, device_layout, now_epoch_secs, read_bundle_plist};
 use crate::template::{clean_logs, clone_data_tree};
 use crate::{EXIT_INVALID_STATE, SimctlCommand, SimctlParseError};
 
@@ -118,7 +118,7 @@ pub(crate) fn device_guard(
     ctx: &SimctlContext,
     dev: &StoredDevice,
     access: DeviceAccess,
-) -> Result<File, String> {
+) -> Result<FileLock, String> {
     let path = device_layout(&ctx.paths, &dev.udid).device_dir;
     ensure_device_directory(ctx, dev, &path)?;
     let lock = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -127,6 +127,7 @@ pub(crate) fn device_guard(
         DeviceAccess::Offline => lock.lock(),
     }
     .map_err(|e| format!("device lock: {e}"))?;
+    let lock = FileLock::from_locked(lock);
     // A concurrent delete can unlink the directory while we wait for its lock.
     if lock.metadata().map_err(|e| e.to_string())?.nlink() == 0 {
         return Err(format!("device {} was deleted", dev.udid));

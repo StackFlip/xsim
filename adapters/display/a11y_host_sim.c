@@ -51,6 +51,8 @@ enum {
     MaxDepth = 64, MaxVisited = 4096, MaxNodes = 2048, MaxCandidates = 256,
     MaxPages = 64, MaxLine = 16384, MaxText = 4096, MaxReply = 8 * 1024 * 1024,
     MaxEdges = 16384, MainTimeout = 2, ConnectAttempts = 5,
+    AccessibilityGraceMs = 45000, AccessibilitySettleMs = 800, AccessibilityIdleMs = 3000,
+    AccessibilityGrowth = 4,
     DarwinEintr = 4, DarwinSocketLevel = 0xffff, DarwinNoSigpipe = 0x1022
 };
 
@@ -192,6 +194,7 @@ static void (*pool_pop)(void *);
     X(UIView) \
     X(UIWindow) \
     X(WKWebView) \
+    X(_UIAlertControllerView) \
     X(_UIStatusBarStringView)
 
 #define SELECTOR_FIELD(field, name) Sel field;
@@ -634,7 +637,7 @@ static const char *role(Id obj, Id view, uint64_t traits, const char *name)
     return "other";
 }
 
-static bool collect_node(Id obj, Id view, Json *out, CGRect frame, bool leaf, bool status, bool comma)
+static bool collect_node(Id obj, Id view, Json *out, CGRect frame, bool leaf, bool status, bool alert, bool comma)
 {
     uint64_t traits = has(obj, selectors.accessibilityTraits) ? SEND(uint64_t)(obj, selectors.accessibilityTraits) : 0;
     Id label = text(obj, selectors.accessibilityLabel);
@@ -673,6 +676,7 @@ static bool collect_node(Id obj, Id view, Json *out, CGRect frame, bool leaf, bo
     json_bool(out, enabled);
     LITERAL(out, ",\"traits\":");
     json_uint(out, traits);
+    if (alert) LITERAL(out, ",\"alert\":true");
     LITERAL(out, "}");
     return true;
 }
@@ -684,6 +688,7 @@ typedef struct {
     Id visited[MaxVisited * 2];
     Size used, edges;
     Kind kind;
+    bool alert; /* the walk is inside an alert or action sheet */
 } Tree;
 
 static bool seen(Tree *tree, Id obj)
@@ -744,6 +749,8 @@ static bool simple_view(Id obj)
            isa(obj, classes.UITextField) || isa(obj, classes.UISwitch);
 }
 
+static void walk_visible(Tree *tree, Id obj, bool view, unsigned depth);
+
 static void walk(Tree *tree, Id obj, unsigned depth)
 {
     if (depth > MaxDepth || full(tree)) return;
@@ -751,6 +758,14 @@ static void walk(Tree *tree, Id obj, unsigned depth)
     if (!obj || seen(tree, obj)) return;
     bool view = isa(obj, classes.UIView);
     if ((view && hidden(obj)) || flag(obj, selectors.accessibilityElementsHidden)) return;
+    bool outer = tree->alert;
+    tree->alert = outer || (view && isa(obj, classes._UIAlertControllerView));
+    walk_visible(tree, obj, view, depth);
+    tree->alert = outer;
+}
+
+static void walk_visible(Tree *tree, Id obj, bool view, unsigned depth)
+{
     bool web = tree->kind == App && view && isa(obj, classes.WKWebView);
     bool leaf = flag(obj, selectors.isAccessibilityElement);
     bool status = view && status_view(obj);
@@ -766,7 +781,8 @@ static void walk(Tree *tree, Id obj, unsigned depth)
             LITERAL(out, "}");
         }
         if ((leaf || status) && valid(frame) &&
-            collect_node(obj, view ? obj : NULL, &tree->reply, frame, leaf, status, tree->node_count > 0))
+            collect_node(obj, view ? obj : NULL, &tree->reply, frame, leaf, status, tree->alert,
+                         tree->node_count > 0))
             tree->node_count++;
         if (leaf) return;
     }
@@ -1096,7 +1112,9 @@ static bool wb_hook_excluded(const char *name)
         "launchd_sim", "xpcproxy", "xpcproxy_sim", "SpringBoard", "backboardd", "runningboardd",
         "lsd", "installd", "containermanagerd", "cfprefsd", "notifyd",
         "syslogd", "aslmanager", "trustd", "securityd", "PosterBoard",
-        "iconservicesagent", "xsim-appctl", "simctl"
+        "WidgetRenderer_Default", "MercuryPosterExtension", "MTLCompilerService",
+        "geod", "navd", "assetsd", "searchd", "contactsd",
+        "chronod", "sleepd", "iconservicesagent", "xsim-appctl", "simctl"
     };
     for (Size i = 0; i < sizeof(skip) / sizeof(skip[0]); i++)
         if (!strcmp(skip[i], name)) return true;
@@ -1289,7 +1307,7 @@ static struct {
     uint64_t generation;
     Request request;
     Packet reply;
-    bool pending, running, complete;
+    bool pending, running, complete, starting, settling;
 } slot;
 
 typedef struct {
@@ -1340,6 +1358,74 @@ static void perform_deferred_web(void *context)
     publish_reply(generation, result);
 }
 
+/* Application accessibility starts with the first snapshot, not at boot.
+ * While the preference is set, every UIKit process loads its accessibility
+ * bundles during launch. The setter notifies running processes, which then
+ * load one bundle per matching image. The tree is complete once the image
+ * count, compared with the first request, stops growing. A process that never
+ * settles answers with whatever tree it has when the grace period ends. */
+static struct {
+    unsigned char (*enabled)(void);
+    void (*enable)(unsigned char);
+    unsigned (*image_count)(void);
+    bool resolved, requested, started;
+    unsigned images, first_images;
+    int64_t give_up, changed;
+} accessibility;
+
+static int64_t milliseconds(const Timespec *time)
+{
+    return (int64_t)time->sec * 1000 + time->nsec / 1000000;
+}
+
+static void resolve_accessibility(void)
+{
+    if (accessibility.resolved) return;
+    accessibility.enabled = SYMBOL("_AXSApplicationAccessibilityEnabled");
+    accessibility.enable = SYMBOL("_AXSApplicationAccessibilitySetEnabled");
+    accessibility.image_count = SYMBOL("_dyld_image_count");
+    accessibility.resolved = true;
+}
+
+/* A process launched with accessibility on has loaded its bundles already. */
+static void note_launch_accessibility(void)
+{
+    resolve_accessibility();
+    if (accessibility.enabled && accessibility.enabled()) accessibility.started = true;
+}
+
+static bool accessibility_started(bool web, int64_t now)
+{
+    if (accessibility.started) return true;
+    resolve_accessibility();
+    if (!accessibility.enabled || !accessibility.enable || !accessibility.image_count)
+        return accessibility.started = true;
+    if (!accessibility.give_up) {
+        accessibility.give_up = now + AccessibilityGraceMs;
+        accessibility.first_images = accessibility.image_count();
+    }
+    if (now > accessibility.give_up) return accessibility.started = true;
+    if (!accessibility.enabled()) {
+        if (!accessibility.requested) {
+            accessibility.requested = true;
+            accessibility.enable(1);
+        }
+        return false;
+    }
+    if (!web && !cls("UIApplicationAccessibility")) return false;
+    unsigned images = accessibility.image_count();
+    if (images != accessibility.images) {
+        accessibility.images = images;
+        accessibility.changed = now;
+        return false;
+    }
+    /* The framework bundles follow UIKit's after a pause. */
+    bool growing = images >= accessibility.first_images + AccessibilityGrowth;
+    if (now - accessibility.changed >= (growing ? AccessibilitySettleMs : AccessibilityIdleMs))
+        accessibility.started = true;
+    return accessibility.started;
+}
+
 static void perform(void *context)
 {
     (void)context;
@@ -1353,6 +1439,22 @@ static void perform(void *context)
     uint64_t generation = slot.generation;
     Request request = slot.request;
     pthread_mutex_unlock(&slot.lock);
+
+    Timespec now;
+    bool web = program && strstr(program, "WebContent");
+    bool started = clock_gettime(0, &now) || accessibility_started(web, milliseconds(&now));
+    pthread_mutex_lock(&slot.lock);
+    slot.settling = !started;
+    if (!started) {
+        slot.running = false;
+        if (slot.generation == generation) {
+            slot.starting = true;
+            slot.complete = true;
+            pthread_cond_signal(&slot.changed);
+        }
+    }
+    pthread_mutex_unlock(&slot.lock);
+    if (!started) return;
 
     bool can_defer = main_thread.after && main_thread.dispatch_time_fn && main_thread.queue;
     bool deferred = false;
@@ -1443,19 +1545,33 @@ static bool send_error(int fd, uint64_t req_id, const char *reason)
     return n > 0 && (Size)n < sizeof(line) && send_all(fd, line, (Size)n);
 }
 
+/* Loading the bundles can keep the main thread busy for seconds. Until the
+ * grace period ends, a request it cannot take is still accessibility starting. */
+static int64_t starting_until;
+
+static const char *unfinished(bool settling, int64_t now, const char *error)
+{
+    if (!settling) return error;
+    if (!starting_until) starting_until = now + AccessibilityGraceMs;
+    return now < starting_until ? "accessibility_starting" : error;
+}
+
 static bool serve_request(int fd, const Request *request)
 {
     Timespec deadline;
     if (clock_gettime(0, &deadline)) return send_error(fd, request->req_id, "clock_unavailable");
+    int64_t now = milliseconds(&deadline);
     deadline.sec += MainTimeout;
     pthread_mutex_lock(&slot.lock);
     if (slot.running) {
+        bool settling = slot.settling;
         pthread_mutex_unlock(&slot.lock);
-        return send_error(fd, request->req_id, "main_thread_busy");
+        return send_error(fd, request->req_id, unfinished(settling, now, "main_thread_busy"));
     }
     slot.request = *request;
     slot.pending = true;
     slot.complete = false;
+    slot.starting = false;
     slot.reply = (Packet){0};
     pthread_mutex_unlock(&slot.lock);
     bool queued = schedule();
@@ -1465,11 +1581,14 @@ static bool serve_request(int fd, const Request *request)
     }
     Packet reply = slot.reply;
     bool complete = slot.complete;
+    bool starting = slot.starting, settling = slot.settling;
     slot.pending = false;
     slot.generation++;
     pthread_mutex_unlock(&slot.lock);
     if (!queued) return send_error(fd, request->req_id, "main_thread_unavailable");
-    if (!complete) return send_error(fd, request->req_id, "main_thread_timeout");
+    if (!complete)
+        return send_error(fd, request->req_id, unfinished(settling, now, "main_thread_timeout"));
+    if (starting) return send_error(fd, request->req_id, "accessibility_starting");
     if (!reply.bytes) return send_error(fd, request->req_id, "snapshot_encoding_failed");
     return send_packet(fd, reply);
 }
@@ -1527,6 +1646,7 @@ static void *worker(void *arg)
     if (fd < 0) return NULL;
     void *pool = pool_push();
     load_foundation_classes();
+    note_launch_accessibility();
     Json hello = {0};
     LITERAL(&hello, "{\"op\":\"hello\"");
     identify(&hello);
@@ -1576,6 +1696,93 @@ static bool should_attach_process(const char *name)
     return false;
 }
 
+#if (defined(__APPLE__) && defined(__x86_64__)) || defined(XSIM_TEST_IMAGE_LOOKUP)
+extern const void *_dyld_get_shared_cache_range(size_t *);
+extern uint32_t _dyld_image_count(void);
+extern const void *_dyld_get_image_header(uint32_t);
+extern const char *_dyld_get_image_name(uint32_t);
+extern const char *dyld_image_path_containing_address(const void *);
+
+/* Home and its wallpaper providers enumerate loaded images during
+ * startup. Keep the shortcut independent of UI hooks and app attachment. */
+static bool uses_image_path_hint(const char *name)
+{
+    if (!name || !*name) return false;
+    static const char *const programs[] = {
+        "SpringBoard", "Spotlight", "WidgetRenderer_Default",
+        "AegirPoster", "AmbientPhotoFramePosterProvider",
+        "ClockPosterExtension", "CollectionsPoster", "EmojiPosterExtension",
+        "ExtragalacticPoster", "GradientPosterExtension", "InfographPoster",
+        "MercuryPosterExtension", "PhotosPosterProvider", "PridePosterExtension",
+        "Unity2025Poster", "UnityPoster", "WeatherPoster"
+    };
+    for (Size i = 0; i < sizeof(programs) / sizeof(*programs); ++i)
+        if (!strcmp(programs[i], name)) return true;
+    return false;
+}
+
+static bool image_path_enabled;
+static const char *image_path(const void *address);
+#if defined(__APPLE__) && !defined(XSIM_TEST_IMAGE_LOOKUP)
+__attribute__((used, section("__DATA,__interpose")))
+#endif
+static const struct {
+    const void *replacement;
+    const char *(*original)(const void *);
+} image_path_api = { image_path, dyld_image_path_containing_address };
+
+static const char *verified_image_name(uint32_t index, const void *address)
+{
+    const char *name = _dyld_get_image_name(index);
+    return name && _dyld_get_image_header(index) == address ? name : NULL;
+}
+
+/* Accessibility enumerates images in load order. Looking up
+ * each header by scanning every segment makes that pass quadratic. Keep
+ * only an index hint, never a path or a pointer into an unloadable image.
+ * Concurrent lookups may spoil the hint without changing the result. */
+static const char *shared_header_path(const void *address)
+{
+    static uint32_t next;
+    size_t length = 0;
+    const void *base = _dyld_get_shared_cache_range(&length);
+    if (!base || (uintptr_t)address - (uintptr_t)base >= length) return NULL;
+
+    uint32_t first = __atomic_load_n(&next, __ATOMIC_RELAXED);
+    for (uint32_t offset = 0; offset < 16; ++offset) {
+        uint32_t index = first + offset;
+        const void *header = _dyld_get_image_header(index);
+        if (!header) break;
+        if (header != address) continue;
+        const char *name = verified_image_name(index, address);
+        __atomic_store_n(&next, name ? index + 1 : 0, __ATOMIC_RELAXED);
+        return name;
+    }
+    __atomic_store_n(&next, 0, __ATOMIC_RELAXED);
+
+    /* Later load notifications repeat recent headers out of order. The count
+     * is a hint too: an unload can already have shortened the list. */
+    uint32_t count = _dyld_image_count();
+    for (uint32_t offset = 0; offset < 16 && offset < count; ++offset) {
+        uint32_t index = count - 1 - offset;
+        if (_dyld_get_image_header(index) == address)
+            return verified_image_name(index, address);
+    }
+    return NULL;
+}
+
+static const char *image_path(const void *address)
+{
+    if (address && __atomic_load_n(&image_path_enabled, __ATOMIC_RELAXED)) {
+        const char *name = shared_header_path(address);
+        if (name) return name;
+    }
+    const char *(*original)(const void *) =
+        ((volatile __typeof__(image_path_api) *)&image_path_api)->original;
+    return original(address);
+}
+#endif
+
 static void on_image_added(const void *mh, long slide)
 {
     (void)mh;
@@ -1602,6 +1809,9 @@ static void start_accessibility(void)
 {
     program = getprogname();
     bool runtime_loaded = false;
+#if (defined(__APPLE__) && defined(__x86_64__)) || defined(XSIM_TEST_IMAGE_LOOKUP)
+    __atomic_store_n(&image_path_enabled, uses_image_path_hint(program), __ATOMIC_RELAXED);
+#endif
     if (program && !strcmp(program, "SpringBoard")) {
         runtime_loaded = load_runtime();
         if (runtime_loaded && !track_springboard_orientation()) {

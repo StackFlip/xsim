@@ -1,19 +1,28 @@
-//! Host onboarding and persisted engine setup (`xsim setup [--json] [--persist] [--pull] [--mode cli|pkexec] [--apply]`).
+//! Host onboarding and persisted engine setup (`xsim setup [--json] [--persist] [--pull] [--refresh-runtimes] [--mode cli|pkexec] [--apply]`).
 
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 
 use serde::Serialize;
 use xsim_core::config::{XsimConfig, resolve_config_path};
+use xsim_core::env::XsimPaths;
 use xsim_core::oci_pin::OciImagePin;
+use xsim_runtime::host_check::{check_image_platform, current_host_arch};
 use xsim_runtime::{
     ContainerEngine, EngineInstallPlan, EngineProbe, EngineSelection, detect_host_distro,
-    ensure_oci_image_present, install_plan_for_distro, probe_host_engines_with_env, resolve_engine,
+    discover_prepared_runtimes, ensure_oci_image_present, install_plan_for_distro,
+    probe_host_engines_with_env, resolve_engine,
 };
+
+use xsim_simctl::execute::SimctlContext;
+use xsim_simctl::runtime_cmd::refresh_outdated_runtimes;
 
 use crate::{CliOutcome, EXIT_USAGE, json_ok};
 
-const SETUP_USAGE: &str = "usage: xsim setup [--json] [--persist] [--pull] [--mode cli|pkexec] [--apply] [--engine podman|docker]";
+const SETUP_USAGE: &str = "usage: xsim setup [--json] [--persist] [--pull] [--refresh-runtimes] [--mode cli|pkexec] [--apply] [--engine podman|docker]";
+
+/// Shown when an installed runtime still boots with the image of another `xsim` version.
+pub(crate) const OUTDATED_RUNTIME_HINT: &str = "A runtime was prepared for another version of xsim. Update it with `xsim setup --pull --refresh-runtimes`. This does not need the DMG.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InstallMode {
@@ -36,11 +45,19 @@ enum OutputFormat {
     Json,
 }
 
+/// What setup does with runtimes that were prepared for another image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutdatedRuntimes {
+    Keep,
+    Refresh,
+}
+
 #[derive(Debug)]
 struct SetupOptions {
     output: OutputFormat,
     persist: bool,
     pull: bool,
+    outdated: OutdatedRuntimes,
     apply: bool,
     mode: InstallMode,
 }
@@ -49,6 +66,7 @@ struct SetupOptions {
 struct SetupActions {
     persisted: bool,
     pulled: bool,
+    refreshed_runtimes: Vec<String>,
     applied: bool,
 }
 
@@ -158,16 +176,16 @@ fn run_setup(
             Ok(saved) => saved,
             Err(msg) => return runtime_err(&msg),
         };
-    let pulled = match maybe_pull_oci_image(
-        opts,
-        env_vars,
-        selected_engine.or(cli_engine_override).or(configured),
-        &oci_pin.pinned_ref(),
-        on_progress,
-    ) {
+    let engine = selected_engine.or(cli_engine_override).or(configured);
+    let pulled = match maybe_pull_oci_image(opts, env_vars, engine, oci_pin, on_progress) {
         Ok(did_pull) => did_pull,
         Err(msg) => return runtime_err(&msg),
     };
+    let refreshed_runtimes =
+        match maybe_refresh_runtimes(opts, env_vars, engine, oci_pin, on_progress) {
+            Ok(refreshed) => refreshed,
+            Err(msg) => return runtime_err(&msg),
+        };
 
     let report = SetupReport {
         ok: true,
@@ -176,6 +194,7 @@ fn run_setup(
         actions: SetupActions {
             persisted,
             pulled,
+            refreshed_runtimes,
             applied,
         },
         mode: opts.mode.as_str(),
@@ -222,6 +241,7 @@ fn parse_setup_args(args: &[String]) -> Result<SetupOptions, String> {
     let mut output = OutputFormat::Text;
     let mut persist = false;
     let mut pull = false;
+    let mut outdated = OutdatedRuntimes::Keep;
     let mut apply = false;
     let mut mode = InstallMode::Cli;
     let mut idx = 0_usize;
@@ -230,6 +250,7 @@ fn parse_setup_args(args: &[String]) -> Result<SetupOptions, String> {
             "--json" => output = OutputFormat::Json,
             "--persist" => persist = true,
             "--pull" => pull = true,
+            "--refresh-runtimes" => outdated = OutdatedRuntimes::Refresh,
             "--apply" => apply = true,
             "--mode" => {
                 let next_idx = idx.saturating_add(1);
@@ -253,6 +274,7 @@ fn parse_setup_args(args: &[String]) -> Result<SetupOptions, String> {
         output,
         persist,
         pull,
+        outdated,
         apply,
         mode,
     })
@@ -262,25 +284,63 @@ fn maybe_pull_oci_image(
     opts: &SetupOptions,
     env_vars: &BTreeMap<String, String>,
     engine: Option<ContainerEngine>,
-    image_ref: &str,
+    oci_pin: &OciImagePin,
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<bool, String> {
     if !opts.pull {
         return Ok(false);
     }
+    check_image_platform(current_host_arch(), &oci_pin.platform).map_err(|p| p.advice())?;
     let Some(engine) = engine else {
         return Err(
             "no container engine available to pull the xsim runtime image; pass --apply or --engine docker"
                 .to_owned(),
         );
     };
-    let pulled = ensure_oci_image_present(engine, image_ref, env_vars, on_progress)?;
+    let image_ref = oci_pin.pinned_ref();
+    let pulled = ensure_oci_image_present(engine, &image_ref, env_vars, on_progress)?;
     if !pulled {
         on_progress(&format!(
             "xsim runtime image already cached locally ({image_ref})"
         ));
     }
     Ok(pulled)
+}
+
+/// Prepare installed runtimes for the image this `xsim` uses. The Apple files are reused.
+fn maybe_refresh_runtimes(
+    opts: &SetupOptions,
+    env_vars: &BTreeMap<String, String>,
+    engine: Option<ContainerEngine>,
+    oci_pin: &OciImagePin,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<Vec<String>, String> {
+    let image = xsim_simctl::session::active_image(env_vars, &oci_pin.pinned_ref());
+    if opts.outdated == OutdatedRuntimes::Keep {
+        if opts.pull && has_outdated_runtime(env_vars, &image) {
+            on_progress(OUTDATED_RUNTIME_HINT);
+        }
+        return Ok(Vec::new());
+    }
+    let engine = engine.ok_or("no container engine available to refresh installed runtimes")?;
+    let ctx = SimctlContext {
+        paths: XsimPaths::from_env_map(env_vars).map_err(|err| err.to_string())?,
+        engine,
+        env_vars: env_vars.clone(),
+        stdin_bytes: None,
+    };
+    let refreshed = refresh_outdated_runtimes(&ctx, &image, on_progress)?;
+    if refreshed.is_empty() {
+        on_progress("Every installed runtime is already prepared for this version of xsim");
+    }
+    Ok(refreshed)
+}
+
+fn has_outdated_runtime(env_vars: &BTreeMap<String, String>, image: &str) -> bool {
+    XsimPaths::from_env_map(env_vars)
+        .ok()
+        .and_then(|paths| discover_prepared_runtimes(&paths.runtimes_dir).ok())
+        .is_some_and(|runtimes| runtimes.iter().any(|rt| rt.manifest.image != image))
 }
 
 fn parse_mode(raw: &str) -> Result<InstallMode, String> {
@@ -364,11 +424,12 @@ fn format_setup_output(output: OutputFormat, report: &SetupReport) -> CliOutcome
     let engine_text = report.selected_engine.unwrap_or("none");
     let config_text = report.config_path.as_deref().unwrap_or("<none>");
     let stdout = format!(
-        "selection: {}\nselected_engine: {engine_text}\npinned_oci_ref: {}\nconfig_path: {config_text}\npersisted: {}\npulled: {}\napplied: {}\n",
+        "selection: {}\nselected_engine: {engine_text}\npinned_oci_ref: {}\nconfig_path: {config_text}\npersisted: {}\npulled: {}\nrefreshed_runtimes: {}\napplied: {}\n",
         report.selection,
         report.pinned_oci_ref,
         report.actions.persisted,
         report.actions.pulled,
+        report.actions.refreshed_runtimes.join(" "),
         report.actions.applied
     );
     CliOutcome {
@@ -402,7 +463,6 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
     use xsim_runtime::DistroFamily;
@@ -448,8 +508,7 @@ mod tests {
             marker.display()
         );
         fs::write(&podman, script).map_err(|e| e.to_string())?;
-        fs::set_permissions(&podman, fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
+        crate::test_support::make_executable(&podman).map_err(|e| e.to_string())?;
 
         let mut env = BTreeMap::new();
         env.insert("PATH".to_owned(), bin_dir.display().to_string());
@@ -483,6 +542,24 @@ mod tests {
         let second_json: serde_json::Value =
             serde_json::from_str(&second.stdout).map_err(|e| e.to_string())?;
         assert_eq!(second_json["pulled"], false);
+
+        // An image for another architecture is refused before the engine is asked for it.
+        let mut foreign = oci_pin;
+        foreign.platform = "linux/s390x".to_owned();
+        let refused = handle_setup(
+            &["--json".to_owned(), "--pull".to_owned()],
+            &env,
+            Some(ContainerEngine::Podman),
+            &foreign,
+        );
+        assert_ne!(refused.exit_code, 0);
+        assert_eq!(refused.stdout, "");
+        assert!(
+            refused.stderr.contains("linux/s390x only"),
+            "{}",
+            refused.stderr
+        );
+        assert!(!refused.stderr.contains("Pulling"), "{}", refused.stderr);
         Ok(())
     }
 }

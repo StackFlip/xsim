@@ -8,13 +8,16 @@ import argparse
 import json
 import math
 import os
+import plistlib
 import re
+import stat
 import struct
 import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from xml.parsers.expat import ExpatError
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 LOAD = re.compile(r"\bXSIM_(?:SPRINGBOARD|LSD|INSTALLD)_LOAD_VALID\b")
@@ -107,6 +110,10 @@ def phase_events(data: dict[str, Any], warnings: list[str]) -> list[Milestone]:
     if launch is None and duration is not None:
         launch = previous + duration
     phase("total_in_container_launch", launch)
+    # Migration and database writes overlap rendering and do not partition its duration.
+    for name in ("migration_seen", "ls_store_mtime", "ls_system_store_mtime"):
+        if name + "_ms" in phases:
+            events.append(Milestone(name, "boot-phases.json", phases[name + "_ms"]))
     for name in HOME_MILESTONES:
         phase(name, phases.get(name + "_ms"))
     if raw.get("deferred_rc", 0) != 0:
@@ -267,12 +274,55 @@ def frame_event(session: Path, data: dict[str, Any], warnings: list[str]) -> Mil
     return None
 
 
+def migration_plugins(session: Path, data: dict[str, Any], events: list[Milestone]) -> list[dict[str, Any]]:
+    """Read cold-boot guest timings. Plugin work can overlap the rendering phases."""
+    phases = data.get("phases_ms")
+    if not isinstance(phases, dict) or number(phases.get("migration_seen_ms")) is None:
+        return []
+    start = number(data.get("boot_start_unix_ms"))
+    home = number(phases.get("home_ready_ms"))
+    if start is None or home is None:
+        return []
+    path = session / "device/data/Library/Preferences/com.apple.migration.plist"
+    limit = 1024 * 1024
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            elapsed = info.st_mtime_ns / 1_000_000 - start
+            if not stat.S_ISREG(info.st_mode) or not 0 <= elapsed <= home or not 0 < info.st_size <= limit:
+                return []
+            contents = stream.read(limit + 1)
+            if len(contents) != info.st_size:
+                return []
+            payload = plistlib.loads(contents)
+    except (OSError, ValueError, OverflowError, ExpatError, plistlib.InvalidFileException):
+        return []
+    # The first version of this file can contain only the initial data disposition.
+    if not isinstance(payload, dict) or not isinstance(payload.get("DMLastMigrationResults"), dict):
+        return []
+    results = payload.get("DMMigrationPluginResults")
+    if not isinstance(results, dict):
+        return []
+    plugins = []
+    for name, record in results.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,256}", name):
+            continue
+        if not isinstance(record, dict):
+            continue
+        seconds = number(record.get("kDMMigrationPluginResultsDuration"))
+        if seconds is not None and seconds * 1000 <= home:
+            plugins.append({"name": name, "duration_ms": round(seconds * 1000, 2)})
+    events.append(Milestone("migration_results_mtime", path.name, round(elapsed, 2)))
+    return sorted(plugins, key=lambda item: (-item["duration_ms"], item["name"]))
+
+
 def profile_session(session_dir: Path, *, boot_cli_ms: float | None = None) -> dict[str, Any]:
     if not session_dir.is_dir():
         raise ValueError(f"Missing session directory {session_dir}")
     warnings: list[str] = []
     data = read_object(session_dir / "boot-phases.json", warnings)
     events = phase_events(data, warnings)
+    plugins = migration_plugins(session_dir, data, events)
     dserver = session_dir / "prefix/private/var/log/dserver.log"
     # Rootless containers can restrict traversal of prefix/. Let log_events report the failure.
     try:
@@ -305,6 +355,7 @@ def profile_session(session_dir: Path, *, boot_cli_ms: float | None = None) -> d
         "import_ui_ms": number(phases_ms.get("register_and_import_ui_ms", phases_ms.get("import_ui_ms"))),
         **{name + "_ms": elapsed.get(name) for name in HOME_MILESTONES},
         "milestones": [asdict(e) for e in events],
+        "migration_plugins": plugins,
         "repeated_markers": [{"name": e.name, "source": e.source, "count": e.occurrences} for e in repeated],
         "largest_phases": [{"name": e.name, "duration_ms": e.duration_ms} for e in largest],
         "warnings": warnings,
@@ -327,6 +378,9 @@ def format_table(report: dict[str, Any]) -> str:
     if report["largest_phases"]:
         parts = [f"{p['name']} {p['duration_ms']:.2f} ms" for p in report["largest_phases"]]
         lines.append("Largest phases  " + ", ".join(parts))
+    if plugins := report.get("migration_plugins"):
+        parts = [f"{p['name']} {p['duration_ms']:.2f} ms" for p in plugins[:3]]
+        lines.append("Longest migration plugins  " + ", ".join(parts))
     if repeated := report.get("repeated_markers"):
         lines.append("Repeated markers")
         lines.extend(f"  {e['count']}x  {e['source']}  {e['name']}" for e in repeated)

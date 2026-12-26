@@ -15,3 +15,5 @@ Each ADR locks one set of foundational choices for clean-product `xsim`:
 - [0004](0004-two-tier-boot-and-three-tier-compatibility-contract.md): two-tier
   boot target (`<= 20 s` real `launchd_sim` boot + `<= 5 s` standby resume) and
   3-Tier compatibility contract / 5-Part release guarantee.
+- [0005](0005-simulator-without-xcode.md): replace the six parts that come from
+  Xcode with our own code, one at a time (proposed).
