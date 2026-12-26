@@ -1018,11 +1018,12 @@ fn exec_wait(
     let (tx, rx) = std::sync::mpsc::sync_channel(0);
     let (poll, requests) = std::sync::mpsc::channel();
     let worker = thread::Builder::new().spawn(move || {
+        let mut previous = None;
         while requests.recv().is_ok() && Instant::now() < deadline {
             let result = if ocr {
-                fetch_ocr_snapshot(&rec, 3.0)
+                poll_ocr(&rec.udid, fetch_live_screenshot(&rec), &mut previous)
             } else {
-                fetch_live_snapshot(&rec)
+                fetch_live_snapshot(&rec).map(Some)
             };
             if tx.send(result).is_err() {
                 break;
@@ -1041,7 +1042,8 @@ fn exec_wait(
             break;
         }
         last_error = match result {
-            Ok(snap) => {
+            Ok(None) => None,
+            Ok(Some(snap)) => {
                 if let Some(out) = wait_match(&snap, text, &needle, started, json) {
                     return out;
                 }
@@ -1088,6 +1090,26 @@ fn wait_match(
         &serde_json::json!({"ok":true, "found":true, "text":text,
         "elapsed_ms":started.elapsed().as_millis(), "matched_node":node, "snapshot":snapshot}),
     ))
+}
+
+// Another poll means the previous snapshot did not match this wait's fixed text.
+// The PNG includes dimensions and already reflects display orientation. Device
+// and scale are fixed for this worker, so identical bytes imply the same miss.
+fn poll_ocr(
+    udid: &str,
+    capture: Result<Option<Vec<u8>>, String>,
+    previous: &mut Option<Vec<u8>>,
+) -> Result<Option<A11ySnapshot>, String> {
+    let last = previous.take();
+    let png = capture?.ok_or("live screenshot unavailable from serve.sock")?;
+    if last.as_ref() == Some(&png) {
+        *previous = last;
+        return Ok(None);
+    }
+    drop(last);
+    let snapshot = build_snapshot_from_inputs(udid, None, Some(&png), 3.0, true)?;
+    *previous = Some(png);
+    Ok(Some(snapshot))
 }
 
 fn fetch_ocr_snapshot(rec: &SessionRecord, scale: f64) -> Result<A11ySnapshot, String> {
@@ -1879,5 +1901,50 @@ mod geometry_tests {
         frame.width = 400;
         frame.ok = false;
         assert_eq!(frame.viewport(), None);
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::poll_ocr;
+
+    fn png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, png::EncodingError> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(pixels)?;
+        Ok(bytes)
+    }
+
+    #[test]
+    fn only_consecutive_identical_ocr_inputs_skip_recognition()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let portrait = png(1, 2, &[0, 255])?;
+        let changed = png(1, 2, &[0, 254])?;
+        let landscape = png(2, 1, &[0, 254])?;
+        let mut previous = None;
+        let mut poll = |frame| poll_ocr("device", Ok(Some(frame)), &mut previous);
+        assert!(poll(portrait.clone())?.is_some());
+        assert!(poll(portrait.clone())?.is_none());
+        assert!(poll(portrait.clone())?.is_none());
+        assert!(poll(changed)?.is_some());
+        assert!(poll(landscape)?.is_some());
+        assert!(poll(portrait)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_captures_and_decodes_invalidate_the_previous_miss()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let frame = png(1, 2, &[0, 255])?;
+        let mut previous = None;
+        let mut poll = |capture| poll_ocr("device", capture, &mut previous);
+        assert!(poll(Ok(Some(frame.clone())))?.is_some());
+        for failure in [Err("disconnected".to_owned()), Ok(None), Ok(Some(vec![0]))] {
+            assert!(poll(failure).is_err());
+            assert!(poll(Ok(Some(frame.clone())))?.is_some());
+        }
+        Ok(())
     }
 }
