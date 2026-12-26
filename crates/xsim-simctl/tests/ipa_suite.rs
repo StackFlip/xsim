@@ -310,6 +310,85 @@ fn conversion_keeps_the_seal_of_the_resources() {
     assert_eq!(special_slots(&read("Helper")), (Vec::new(), 0x20002));
 }
 
+/// A signature with nothing but the two forms of an app's rights.
+fn signature_with_rights(text: &[u8], binary: &[u8]) -> Vec<u8> {
+    let words = [0xfade_0cc0, 28 + text.len() + binary.len(), 2, 5, 28, 7];
+    let words = words.map(|word| u32::try_from(word).unwrap());
+    let mut blob = words.map(u32::to_be_bytes).as_flattened().to_vec();
+    blob.extend(u32::try_from(28 + text.len()).unwrap().to_be_bytes());
+    [&blob, text, binary].concat()
+}
+
+#[test]
+fn conversion_keeps_the_rights_of_the_app() {
+    let blob = |magic: u32, body: &[u8]| {
+        let len = u32::try_from(body.len() + 8).unwrap();
+        [&magic.to_be_bytes()[..], &len.to_be_bytes(), body].concat()
+    };
+    let text = blob(
+        0xfade_7171,
+        b"<plist><dict><key>own</key><true/></dict></plist>",
+    );
+    let binary = blob(0xfade_7172, b"binary form");
+    let mut program = macho(X86, 2, true);
+    program.truncate(CODE_SIZE);
+    program.extend(signature_with_rights(&text, &binary));
+    let size = u32::try_from(program.len() - CODE_SIZE).unwrap();
+    write32(&mut program, SIGN + 12, size);
+    let fixture = Fixture::new();
+    let app = fixture.app(&program, "iPhoneOS");
+    let prepared = prepare_install_app(&app, TargetArch::X86_64, &fixture.0).unwrap();
+    let signed = fs::read(prepared.app_path().join("Sample")).unwrap();
+    let signature = &signed[CODE_SIZE..];
+    assert_eq!(be(signature, 8), 3);
+    for (entry, slot, expected) in [(1, 5, &text), (2, 7, &binary)] {
+        assert_eq!(be(signature, 12 + entry * 8), slot);
+        let kept = &signature[be(signature, 16 + entry * 8) as usize..];
+        assert!(kept.starts_with(expected));
+    }
+    let directory = &signature[be(signature, 16) as usize..];
+    let hashes = be(directory, 16) as usize;
+    let special = |slot: usize| &directory[hashes - slot * 32..][..32];
+    assert_eq!((be(directory, 12), be(directory, 24)), (2, 7));
+    assert_eq!(special(5), &Sha256::digest(&text)[..]);
+    assert_eq!(special(7), &Sha256::digest(&binary)[..]);
+    for unused in [1, 2, 3, 4, 6] {
+        assert_eq!(special(unused), [0; 32]);
+    }
+    assert_eq!(
+        &directory[hashes..hashes + 32],
+        &Sha256::digest(&signed[..4096])[..]
+    );
+}
+
+#[test]
+fn a_damaged_signature_has_no_rights() {
+    // Offsets and lengths that lead outside the signature, or to something else than rights.
+    for (at, word) in [
+        (12, 9),
+        (16, 0xffff_fff0),
+        (28, 0xfade_0c02),
+        (32, 0xffff_ffff),
+        (32, 4),
+    ] {
+        let text = [0xfa, 0xde, 0x71, 0x71, 0, 0, 0, 12, 1, 2, 3, 4];
+        let mut signature = signature_with_rights(&text, &[]);
+        signature[at..at + 4].copy_from_slice(&u32::to_be_bytes(word));
+        let mut program = macho(X86, 2, true);
+        program.truncate(CODE_SIZE);
+        write32(
+            &mut program,
+            SIGN + 12,
+            u32::try_from(signature.len()).unwrap(),
+        );
+        program.extend(signature);
+        let fixture = Fixture::new();
+        let app = fixture.app(&program, "iPhoneOS");
+        let prepared = prepare_install_app(&app, TargetArch::X86_64, &fixture.0).unwrap();
+        verify_signature(&fs::read(prepared.app_path().join("Sample")).unwrap(), X86);
+    }
+}
+
 #[test]
 fn xcarchive_stages_only_the_top_level_app_on_both_cpus() {
     for (arch, cpu) in [(TargetArch::Arm64, ARM), (TargetArch::X86_64, X86)] {

@@ -426,8 +426,11 @@ fn prepare_file(path: &Path, arch: TargetArch) -> io::Result<Option<Vec<u8>>> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("app");
-    let seal = bundle_seal(path)?;
-    sign(&mut bytes, &info, name, seal.as_deref(), arch)?;
+    let extras = Extras {
+        seal: bundle_seal(path)?,
+        rights: rights(&bytes, &info),
+    };
+    sign(&mut bytes, &info, name, &extras, arch)?;
     Ok(Some(bytes))
 }
 
@@ -461,6 +464,59 @@ fn bundle_seal(program: &Path) -> io::Result<Option<Vec<u8>>> {
     slots.extend_from_slice(&[0; 32]);
     slots.extend_from_slice(&Sha256::digest(info));
     Ok(Some(slots))
+}
+
+/// What a new signature keeps from before: the seal of the resources and the app's rights (entitlements).
+struct Extras {
+    /// The hashes of slots 3, 2 and 1.
+    seal: Option<Vec<u8>>,
+    /// Whole blobs with their slot, in ascending order.
+    rights: Vec<(u32, Vec<u8>)>,
+}
+
+impl Extras {
+    /// The hashes in front of those of the code, from the highest slot in use down to slot 1.
+    fn special_hashes(&self) -> Vec<u8> {
+        let highest = self.rights.iter().map(|(slot, _)| *slot).max();
+        let highest = highest.unwrap_or_else(|| if self.seal.is_some() { 3 } else { 0 });
+        let mut hashes = Vec::new();
+        for slot in (4..=highest).rev() {
+            let blob = self.rights.iter().find(|(own, _)| *own == slot);
+            hashes.extend(blob.map_or([0; 32], |(_, blob)| Sha256::digest(blob).into()));
+        }
+        match &self.seal {
+            Some(seal) => hashes.extend_from_slice(seal),
+            None if highest > 0 => hashes.extend_from_slice(&[0; 96]),
+            None => {}
+        }
+        hashes
+    }
+}
+
+/// The rights in the signature that `image` has now, as text and in the binary form that newer systems read.
+fn rights(bytes: &[u8], image: &Image) -> Vec<(u32, Vec<u8>)> {
+    const KINDS: [(u32, u32); 2] = [(5, 0xfade_7171), (7, 0xfade_7172)];
+    const MAX_BLOBS: u32 = 32;
+    let signature = || {
+        let at = plus(image.signature?, 8).ok()?;
+        bytes.get(le32(bytes, at).ok()? as usize..)
+    };
+    let Some(signature) = signature() else {
+        return Vec::new();
+    };
+    let blob = |slot: u32, magic: u32| {
+        if be32(signature, 0).ok()? != 0xfade_0cc0 {
+            return None;
+        }
+        let count = be32(signature, 8).ok()?.min(MAX_BLOBS) as usize;
+        let mut entries = (0..count).map(|entry| 12 + entry * 8);
+        let entry = entries.find(|at| be32(signature, *at).is_ok_and(|kind| kind == slot))?;
+        let blob = signature.get(be32(signature, entry + 4).ok()? as usize..)?;
+        let blob = blob.get(..be32(blob, 4).ok()? as usize)?;
+        (blob.len() >= 8 && be32(blob, 0).ok()? == magic).then(|| (slot, blob.to_vec()))
+    };
+    let found = KINDS.iter().filter_map(|&(slot, magic)| blob(slot, magic));
+    found.collect()
 }
 
 fn wrong_cpu(found: &str, arch: TargetArch) -> io::Error {
@@ -657,7 +713,7 @@ fn sign(
     bytes: &mut Vec<u8>,
     image: &Image,
     name: &str,
-    seal: Option<&[u8]>,
+    extras: &Extras,
     arch: TargetArch,
 ) -> io::Result<()> {
     const ALIGN: usize = 16;
@@ -669,7 +725,7 @@ fn sign(
         .len()
         .checked_next_multiple_of(ALIGN)
         .ok_or_else(|| invalid("code limit overflow"))?;
-    let mut blob = signature_header(image, name, seal, limit, le32(bytes, 12)? == 2)?;
+    let mut blob = signature_header(image, name, extras, limit, le32(bytes, 12)? == 2)?;
     let size = (be32(&blob, 4)? as usize)
         .checked_next_multiple_of(ALIGN)
         .ok_or_else(|| invalid("signature size overflow"))?;
@@ -696,6 +752,9 @@ fn sign(
     for page in bytes.chunks(HASH_PAGE_SIZE) {
         blob.extend_from_slice(&Sha256::digest(page));
     }
+    for (_, kept) in &extras.rights {
+        blob.extend_from_slice(kept);
+    }
     bytes.extend_from_slice(&blob);
     bytes.resize(end, 0);
     Ok(())
@@ -704,31 +763,40 @@ fn sign(
 fn signature_header(
     image: &Image,
     name: &str,
-    seal: Option<&[u8]>,
+    extras: &Extras,
     limit: usize,
     main: bool,
 ) -> io::Result<Vec<u8>> {
     // Single CodeDirectory slot, matching the runtime signer's v0x20400 layout.
-    const SUPER_HEADER: usize = 20;
     const CD_HEADER: usize = 112;
     const CS_ADHOC: u32 = 2;
     const CS_LINKER_SIGNED: u32 = 0x0002_0000;
     let code_limit = size32(limit)?;
     let slots = limit.div_ceil(HASH_PAGE_SIZE);
-    // The hashes of the seal stand in front of those of the code.
-    let (special, flags) = match seal {
-        Some(seal) => (seal, CS_ADHOC),
-        None => (&[][..], CS_ADHOC | CS_LINKER_SIGNED),
+    let special = extras.special_hashes();
+    let flags = if special.is_empty() {
+        CS_ADHOC | CS_LINKER_SIGNED
+    } else {
+        CS_ADHOC
     };
+    let blobs = 1 + extras.rights.len();
+    let super_header = 12 + 8 * blobs;
     let hashes = plus(plus(plus(CD_HEADER, name.len())?, 1)?, special.len())?;
     let length = plus(hashes, slots * 32)?;
-    let total = plus(SUPER_HEADER, length)?;
+    let mut index = vec![0, size32(super_header)?];
+    let mut total = plus(super_header, length)?;
+    for (slot, kept) in &extras.rights {
+        index.extend([*slot, size32(total)?]);
+        total = plus(total, kept.len())?;
+    }
+    let mut blob = Vec::with_capacity(total);
+    for word in [0xfade_0cc0, size32(total)?, size32(blobs)?]
+        .into_iter()
+        .chain(index)
+    {
+        blob.extend_from_slice(&word.to_be_bytes());
+    }
     let header = [
-        0xfade_0cc0,
-        size32(total)?,
-        1,
-        0,
-        size32(SUPER_HEADER)?,
         0xfade_0c02,
         size32(length)?,
         0x0002_0400,
@@ -739,10 +807,9 @@ fn signature_header(
         size32(slots)?,
         code_limit,
     ];
-    let mut blob = Vec::with_capacity(total);
     blob.extend_from_slice(header.map(u32::to_be_bytes).as_flattened());
     blob.extend_from_slice(&[32, 2, 0, 12]); // SHA-256, platform-independent, 4 KiB pages
-    blob.resize(SUPER_HEADER + 56, 0);
+    blob.resize(super_header + 56, 0);
     for field in [
         u64::from(code_limit),
         image.text_offset,
@@ -751,10 +818,10 @@ fn signature_header(
     ] {
         blob.extend_from_slice(&field.to_be_bytes());
     }
-    blob.resize(SUPER_HEADER + CD_HEADER, 0);
+    blob.resize(super_header + CD_HEADER, 0);
     blob.extend_from_slice(name.as_bytes());
     blob.push(0);
-    blob.extend_from_slice(special);
+    blob.extend_from_slice(&special);
     Ok(blob)
 }
 
