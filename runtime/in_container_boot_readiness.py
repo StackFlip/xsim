@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import BinaryIO
 from xml.parsers.expat import ExpatError
@@ -846,6 +846,43 @@ def check_image_arch(simulator_arch: str, library: Path = IMAGE_KERNEL_LIBRARY) 
         raise RuntimeError(
             f"This runtime is prepared for {simulator_arch} simulators, and the image runs {image_arch} ones"
         )
+
+
+HOST_LIBRARIES = Path("/usr/libexec/darling/usr/lib/system")
+
+
+def stage_host_libraries(
+    prefix: Path, sim_kernel: Path, cached: Mapping[str, Mapping[str, object]], libraries: Path = HOST_LIBRARIES
+) -> bool:
+    """Tell dyld whether the shared cache holds the kernel, platform and pthread libraries of this image.
+
+    Without its record, dyld takes the libraries from the image and patches every use of them in every process.
+    """
+    copy = prefix / "usr/lib/system/libsystem_kernel.dylib"
+    records = prefix / "private/var/db/dyld/sim-cache"
+    copy.unlink(missing_ok=True)
+    shutil.rmtree(records, ignore_errors=True)
+    if b"_xsim_libc_functions_install" not in sim_kernel.read_bytes():
+        # An older xsim prepared this runtime. The kernel library itself must then get the fork handlers of libSystem,
+        # and dyld does that only for this section name. Apple's cache builder refuses a library that has it.
+        kernel = (libraries / copy.name).read_bytes()
+        renamed = kernel.replace(b"__libc_record\0\0\0", b"__interpose\0\0\0\0\0", 1)
+        if renamed != kernel:
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes(renamed)
+        return False
+    for library, identity in cached.items():
+        # LC_UUID and its size, then the UUID itself.
+        command = struct.pack("<2I", 0x1B, 24) + bytes.fromhex(str(identity["uuid"]))
+        with (libraries / Path(library).name).open("rb") as handle:
+            if command not in handle.read(32 * 1024):
+                return False
+    if cached:
+        records.mkdir(parents=True)
+    for library, identity in cached.items():
+        inode, mtime = int(str(identity["inode"])), int(str(identity["mtime"]))
+        (records / Path(library).name).symlink_to(f"{inode:#x},{mtime:#x}")
+    return bool(cached)
 
 
 def host_framebuffer(listener: Path) -> tuple[str, list[str]]:

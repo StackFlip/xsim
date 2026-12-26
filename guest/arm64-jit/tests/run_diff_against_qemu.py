@@ -2,7 +2,7 @@
 """Differential validation harness: mldr-arm64-jit vs QEMU v11.1.0 TCG oracle.
 
 Compiles clean-room freestanding ELF64 AArch64 probes (ARMv8.1-v8.4: LSE, RCpc,
-FJCVTZS, scalar & vector FP16, TPIDRRO_EL0/mixed) with clang-19 + lld-19,
+FJCVTZS, scalar & vector FP16, TPIDRRO_EL0/mixed) with clang-21 + lld-21,
 executes the exact same ELF bytes on BOTH QEMU v11.1.0 TCG and mldr-arm64-jit,
 and asserts 100% bit-for-bit equality of register/memory/flag outputs.
 SPDX-License-Identifier: 0BSD
@@ -25,10 +25,10 @@ def _compile_elf(asm_source: str, march: str, out_elf: Path) -> None:
     src_path.write_text(asm_source, encoding="utf-8")
     proc = subprocess.run(
         [
-            "clang-19",
+            "clang-21",
             "--target=aarch64-linux-gnu",
             f"-march={march}",
-            "-fuse-ld=lld-19",
+            "-fuse-ld=lld-21",
             "-nostdlib",
             "-static",
             str(src_path),
@@ -39,7 +39,7 @@ def _compile_elf(asm_source: str, march: str, out_elf: Path) -> None:
         text=True,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"clang-19 failed for {src_path.name}:\n{proc.stderr}")
+        raise RuntimeError(f"clang-21 failed for {src_path.name}:\n{proc.stderr}")
 
 
 def _run_qemu(qemu_bin: Path, elf_path: Path) -> bytes:

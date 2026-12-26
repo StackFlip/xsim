@@ -207,8 +207,8 @@ def write_fixtures(out_dir: Path) -> NativePhoneFixtures:
 
 
 def _compile(bundle: Path, sdk: Path, arch: str, runtime_version: str) -> None:
-    clang = shutil.which("clang-19") or "/usr/lib/llvm-19/bin/clang-19"
-    linker = shutil.which("ld64.lld") or "/usr/lib/llvm-19/bin/ld64.lld"
+    clang = shutil.which("clang-21") or "/usr/lib/llvm-21/bin/clang-21"
+    linker = shutil.which("ld64.lld-21") or shutil.which("ld64.lld") or "/usr/lib/llvm-21/bin/ld64.lld"
     developer = sdk.parent.parent / "Library"
     source = bundle.parent / f"{bundle.stem}.m"
     obj = source.with_suffix(".o")
