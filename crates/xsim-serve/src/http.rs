@@ -260,6 +260,13 @@ pub struct ServeCtx {
     pub http_addr: Option<SocketAddr>,
 }
 
+fn configure_tcp_stream(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    // Headers and bodies are separate writes. Waiting for the header ACK can
+    // delay a small keep-alive response by the peer's delayed ACK timer.
+    stream.set_nodelay(true)
+}
+
 /// Accept `TCP` HTTP/WebSocket clients until `shutdown`.
 pub fn run_tcp_accept_loop(listener: &TcpListener, ctx: &ServeCtx) {
     while !ctx.shutdown.load(Ordering::Relaxed) {
@@ -268,9 +275,11 @@ pub fn run_tcp_accept_loop(listener: &TcpListener, ctx: &ServeCtx) {
                 if ctx.shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                if stream.set_nonblocking(false).is_ok() {
-                    spawn_connection(Box::new(stream), ctx);
+                if let Err(err) = configure_tcp_stream(&stream) {
+                    drop(writeln!(io::stderr(), "xsim-serve TCP setup failed: {err}"));
+                    continue;
                 }
+                spawn_connection(Box::new(stream), ctx);
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1));
@@ -2573,6 +2582,16 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn tcp_responses_do_not_wait_for_header_ack() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let _client = TcpStream::connect(listener.local_addr()?)?;
+        let (stream, _) = listener.accept()?;
+        configure_tcp_stream(&stream)?;
+        assert!(stream.nodelay()?);
+        Ok(())
+    }
 
     struct PumpFile(PathBuf);
 
