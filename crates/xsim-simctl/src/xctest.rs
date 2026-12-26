@@ -1897,11 +1897,31 @@ fn swift_args(cmd: &mut Command, output: &Path, target: &XctestTargetPlan, ident
     }
 }
 
+#[derive(Clone, Copy)]
+struct Selection<'a> {
+    first: &'a str,
+    additional: &'a [TestCaseSpec],
+}
+
+impl Selection<'_> {
+    fn identifiers(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.first).chain(self.additional.iter().map(|s| s.identifier.as_str()))
+    }
+
+    fn selectors(&self, target: &str) -> Vec<String> {
+        let prefix = format!("{target}/");
+        self.identifiers()
+            .filter(|&id| id != target && id != format!("{prefix}AllTests/run"))
+            .map(|id| xctest_selector(&prefix, id))
+            .collect()
+    }
+}
+
 fn guest_command(
     cmd: &mut Command,
     stage: &mut Stage,
     target: &XctestTargetPlan,
-    ident: &str,
+    selection: Selection<'_>,
     standalone: bool,
 ) -> Result<(), String> {
     let bundle = &target.test_bundle_path;
@@ -1911,10 +1931,7 @@ fn guest_command(
     }
     let prefix = format!("{}/", target.target_name);
     let filter = |id: &str| xctest_selector(&prefix, id);
-    let mut only = Vec::new();
-    if ident != target.target_name && ident != format!("{prefix}AllTests/run") {
-        only.push(filter(ident));
-    }
+    let only = selection.selectors(&target.target_name);
     let skip: Vec<_> = target.skip_identifiers.iter().map(|s| filter(s)).collect();
     let hosted = host.extension().is_some_and(|v| v == "app");
     let ui = stage_ui(cmd, stage, target)?;
@@ -1934,8 +1951,8 @@ fn guest_command(
         let runner = format!("{GUEST_TMP}/xsim-devtools/xctest");
         cmd.arg(&runner).args(&target.command_line_args);
         if target.framework != TestFramework::SwiftTesting {
-            if let Some(id) = only.first() {
-                cmd.args(["-XCTest", id]);
+            if !only.is_empty() {
+                cmd.arg("-XCTest").arg(only.join(","));
             }
             if !skip.is_empty() {
                 cmd.arg("-XCTestSkip").arg(skip.join(","));
@@ -1948,7 +1965,7 @@ fn guest_command(
             cmd,
             &Path::new(GUEST_TMP).join("xsim-tests/output"),
             target,
-            ident,
+            selection.first,
         );
     }
     if !hosted && !standalone {
@@ -2012,7 +2029,7 @@ struct LiveRun<'a> {
 fn stub_command(
     cmd: &mut Command,
     target: &XctestTargetPlan,
-    ident: &str,
+    selection: Selection<'_>,
     output: &Path,
     root: &Path,
 ) {
@@ -2025,9 +2042,11 @@ fn stub_command(
         cmd.env(format!("SIMCTL_CHILD_{k}"), value);
     }
     if target.framework == TestFramework::SwiftTesting {
-        swift_args(cmd, output, target, ident);
+        swift_args(cmd, output, target, selection.first);
     } else {
-        cmd.arg(format!("--only-testing:{ident}"));
+        for ident in selection.identifiers() {
+            cmd.arg(format!("--only-testing:{ident}"));
+        }
     }
 }
 
@@ -2375,7 +2394,7 @@ impl LiveRun<'_> {
     fn invoke_hosted_app(
         &self,
         shard: &TestShardPlan,
-        case: &TestCaseSpec,
+        selection: Selection<'_>,
         target: &XctestTargetPlan,
         bundle_id: &str,
         stage: &mut Stage,
@@ -2394,15 +2413,9 @@ impl LiveRun<'_> {
                 "SIMCTL_CHILD_XSIM_SHARD_INDEX",
                 shard.shard_index.to_string(),
             )
-            .env("SIMCTL_CHILD_XSIM_SHARD_TEST_ID", &case.identifier);
+            .env("SIMCTL_CHILD_XSIM_SHARD_TEST_ID", selection.first);
         let prefix = format!("{}/", target.target_name);
-        let only = if case.identifier != target.target_name
-            && case.identifier != format!("{prefix}AllTests/run")
-        {
-            vec![xctest_selector(&prefix, &case.identifier)]
-        } else {
-            Vec::new()
-        };
+        let only = selection.selectors(&target.target_name);
         let skip: Vec<_> = target
             .skip_identifiers
             .iter()
@@ -2457,7 +2470,12 @@ impl LiveRun<'_> {
         &self,
         shard: &TestShardPlan,
         case: &TestCaseSpec,
+        additional: &[TestCaseSpec],
     ) -> Result<(bool, String), RunFailure> {
+        let selection = Selection {
+            first: &case.identifier,
+            additional,
+        };
         let target = self
             .plan
             .targets
@@ -2469,7 +2487,7 @@ impl LiveRun<'_> {
         let stub = self.stub.is_some()
             && (self.sdk.is_none() || !stage.tmp.parent().is_some_and(Path::is_dir));
         if let Some(bundle_id) = Self::hosted_bundle_id(stub, target)? {
-            return self.invoke_hosted_app(shard, case, target, &bundle_id, &mut stage);
+            return self.invoke_hosted_app(shard, selection, target, &bundle_id, &mut stage);
         }
         let mut cmd = self.simctl()?;
         cmd.args(["spawn", udid])
@@ -2477,13 +2495,13 @@ impl LiveRun<'_> {
                 "SIMCTL_CHILD_XSIM_SHARD_INDEX",
                 shard.shard_index.to_string(),
             )
-            .env("SIMCTL_CHILD_XSIM_SHARD_TEST_ID", &case.identifier);
+            .env("SIMCTL_CHILD_XSIM_SHARD_TEST_ID", selection.first);
         // A caller-supplied runner can also be used without device state for offline replay.
         let output = if stub {
             stub_command(
                 &mut cmd,
                 target,
-                &case.identifier,
+                selection,
                 &stage.work,
                 &self.plan.test_root,
             );
@@ -2495,7 +2513,7 @@ impl LiveRun<'_> {
                 stage.engine =
                     ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
             }
-            guest_command(&mut cmd, &mut stage, target, &case.identifier, standalone)?;
+            guest_command(&mut cmd, &mut stage, target, selection, standalone)?;
             if target.framework == TestFramework::Xcuitest
                 && let Some(path) = ui_bridge(&self.ctx.paths, udid)?
             {
@@ -2669,27 +2687,108 @@ fn cleanup_faulted_device(paths: &XsimPaths, udid: &str) {
     drop(supervisor.release_session_lease(udid, LeaseOwnerKind::Simctl));
 }
 
+// Batch only concrete XCTest methods. Suite filters, parameterized tests and
+// repeated selectors must retain their separate invocations.
+fn method_selector(spec: &TestCaseSpec) -> Option<String> {
+    if spec.framework != TestFramework::Xctest {
+        return None;
+    }
+    let id = xctest_selector(&format!("{}/", spec.target), &spec.identifier);
+    let (suite, method) = id.split_once('/')?;
+    let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+    (plain(suite) && plain(method) && method.starts_with("test")).then_some(id)
+}
+
+fn batch_len(first: &TestCaseSpec, rest: &[TestCaseSpec]) -> usize {
+    // The logic runner receives one comma-delimited argument. Leave room
+    // below Linux's per-argument limit even for large generated test plans.
+    const MAX_FILTER_BYTES: usize = 64 * 1024;
+    let Some(id) = method_selector(first) else {
+        return 0;
+    };
+    let mut bytes = first.identifier.len();
+    let mut seen = BTreeSet::from([id]);
+    rest.iter()
+        .take_while(|case| {
+            bytes = bytes.saturating_add(case.identifier.len() + 1);
+            bytes <= MAX_FILTER_BYTES
+                && case.target == first.target
+                && method_selector(case).is_some_and(|id| seen.insert(id))
+        })
+        .count()
+}
+
 impl ShardWorker<'_> {
     fn work(mut self) -> Result<ShardResult, String> {
-        for spec in std::mem::take(&mut self.shard.cases) {
+        let cases = std::mem::take(&mut self.shard.cases);
+        let mut pending = cases.as_slice();
+        while let Some((spec, rest)) = pending.split_first() {
+            pending = rest;
             if self.lease.is_none() {
                 self.result.cases.push(runner_failure(
                     &self.shard,
-                    &spec,
+                    spec,
                     "__runner_error__",
                     "no healthy replacement available",
                 ));
                 continue;
             }
-            let items = self.attempt(&spec, 1)?;
-            for mut item in items {
-                if item.status == TestStatus::Failed && !item.name.starts_with("__") {
-                    self.retry(&spec, &mut item)?;
-                }
-                self.result.cases.push(item);
+            // A command deadline or watchdog belongs to one selector.
+            let count = if self.run.command_timeout.is_some() || self.run.recovery.is_some() {
+                0
+            } else {
+                batch_len(spec, rest)
+            };
+            let (additional, remaining) = rest.split_at(count);
+            pending = remaining;
+            let items = self.attempt(spec, additional, 1)?;
+            if additional.is_empty() {
+                self.record(spec, items)?;
+            } else {
+                self.record_batch(spec, additional, items)?;
             }
         }
         Ok(self.result)
+    }
+
+    fn record_batch(
+        &mut self,
+        first: &TestCaseSpec,
+        additional: &[TestCaseSpec],
+        items: Vec<TestCaseOutcome>,
+    ) -> Result<(), String> {
+        let mut by_method = BTreeMap::<String, Vec<TestCaseOutcome>>::new();
+        for item in items {
+            let key = item
+                .identifier
+                .strip_prefix(&format!("{}.", first.target))
+                .unwrap_or(&item.identifier);
+            by_method.entry(key.to_owned()).or_default().push(item);
+        }
+        // XCTest may execute in a different order. Only terminal events count:
+        // isolate absent selectors after a crash or a partial filter match.
+        for spec in std::iter::once(first).chain(additional) {
+            let key = xctest_selector(&format!("{}/", spec.target), &spec.identifier);
+            let outcomes = match by_method.remove(&key) {
+                Some(found) => found,
+                None => self.attempt(spec, &[], 1)?,
+            };
+            self.record(spec, outcomes)?;
+        }
+        for other in by_method.into_values() {
+            self.record(first, other)?;
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, spec: &TestCaseSpec, items: Vec<TestCaseOutcome>) -> Result<(), String> {
+        for mut item in items {
+            if item.status == TestStatus::Failed && !item.name.starts_with("__") {
+                self.retry(spec, &mut item)?;
+            }
+            self.result.cases.push(item);
+        }
+        Ok(())
     }
 
     fn retry(&mut self, spec: &TestCaseSpec, item: &mut TestCaseOutcome) -> Result<(), String> {
@@ -2699,7 +2798,7 @@ impl ShardWorker<'_> {
             if self.lease.is_none() {
                 break;
             }
-            let results = self.attempt(&retry, item.attempts + 1)?;
+            let results = self.attempt(&retry, &[], item.attempts + 1)?;
             let mut matching = None;
             for result in results {
                 if result.identifier == item.identifier && matching.is_none() {
@@ -2810,13 +2909,14 @@ impl ShardWorker<'_> {
     fn attempt(
         &mut self,
         spec: &TestCaseSpec,
+        additional: &[TestCaseSpec],
         mut number: usize,
     ) -> Result<Vec<TestCaseOutcome>, String> {
         let mut artifacts = Vec::new();
         let mut prepared = self.prepare();
         let mut completed = Vec::new();
         loop {
-            let out = prepared.and_then(|()| self.run.invoke(&self.shard, spec));
+            let out = prepared.and_then(|()| self.run.invoke(&self.shard, spec, additional));
             let (success, raw, kind) = match out {
                 Ok((ok, text)) => (ok, text, FailureKind::Test),
                 Err(RunFailure(kind, text)) => (false, text, kind),
@@ -2845,7 +2945,7 @@ impl ShardWorker<'_> {
                 }
                 failed.artifacts.clone_from(&artifacts);
                 completed.push(failed);
-            } else if parsed.is_empty() {
+            } else if parsed.is_empty() && additional.is_empty() {
                 writeln!(self.result.diagnostics, "{}: {}", spec.target, raw.trim()).ok();
                 parsed.push(runner_failure(
                     &self.shard,
@@ -4675,9 +4775,11 @@ mod tests {
             deref(&id_arr["$class"]).as_dictionary().unwrap()["$classname"].as_string(),
             Some("NSArray")
         );
-        let first_id = deref(&id_arr["NS.objects"].as_array().unwrap()[0])
-            .as_dictionary()
-            .unwrap();
+        let identifiers = id_arr["NS.objects"].as_array().unwrap();
+        assert_eq!(identifiers.len(), 2);
+        let second_id = deref(&identifiers[1]).as_dictionary().unwrap();
+        assert_eq!(deref(&second_id["methodName"]).as_string(), Some("testTwo"));
+        let first_id = deref(&identifiers[0]).as_dictionary().unwrap();
         assert_eq!(
             deref(&first_id["$class"]).as_dictionary().unwrap()["$classname"].as_string(),
             Some("XCTTestIdentifier")
@@ -4730,7 +4832,17 @@ mod tests {
         fs::create_dir_all(&data).unwrap();
         let mut stage = Stage::new(&ctx, "D").unwrap();
         let mut cmd = Command::new("xsim");
-        guest_command(&mut cmd, &mut stage, &target, "T/Suite/test", false).unwrap();
+        guest_command(
+            &mut cmd,
+            &mut stage,
+            &target,
+            Selection {
+                first: "T/Suite/test",
+                additional: &[second_method()],
+            },
+            false,
+        )
+        .unwrap();
         stage.install(&tools).unwrap();
         assert_configuration(&stage.tmp.join("xsim-tests/session.xctestconfiguration"));
         assert!(
@@ -4739,6 +4851,14 @@ mod tests {
                 .join("xsim-devtools/Frameworks/_Testing_Optional.framework")
                 .is_dir()
         );
+        assert_hosted_environment(&cmd);
+        stage.cleanup().unwrap();
+        assert_eq!(stage.tmp.read_dir().unwrap().count(), 0);
+        assert_logic_command(&ctx, &bundle);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn assert_hosted_environment(cmd: &Command) {
         let env: BTreeMap<_, _> = cmd
             .get_envs()
             .map(|(k, v)| {
@@ -4756,10 +4876,17 @@ mod tests {
             env["SIMCTL_CHILD_XCInjectBundleInto"],
             format!("{GUEST_TMP}/xsim-tests/Host.app/Runner")
         );
-        stage.cleanup().unwrap();
-        assert_eq!(stage.tmp.read_dir().unwrap().count(), 0);
-        assert_logic_command(&ctx, &bundle);
-        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn second_method() -> TestCaseSpec {
+        TestCaseSpec {
+            identifier: "T/Suite/testTwo".to_owned(),
+            target: "T".to_owned(),
+            suite: "Suite".to_owned(),
+            name: "testTwo".to_owned(),
+            framework: TestFramework::Xctest,
+            estimated_duration_ms: 100,
+        }
     }
 
     fn assert_logic_command(ctx: &SimctlContext, bundle: &Path) {
@@ -4770,7 +4897,10 @@ mod tests {
             &mut cmd,
             &mut logic,
             &plan.targets[0],
-            "My Tests/AllTests/run",
+            Selection {
+                first: "My Tests/AllTests/run",
+                additional: &[],
+            },
             false,
         )
         .unwrap();
@@ -4783,6 +4913,21 @@ mod tests {
                 format!("{GUEST_TMP}/xsim-tests/My Tests.xctest")
             ]
         );
+        let mut cmd = Command::new("xsim");
+        let mut second = second_method();
+        second.identifier = "My Tests/Suite/testTwo".to_owned();
+        guest_command(
+            &mut cmd,
+            &mut logic,
+            &plan.targets[0],
+            Selection {
+                first: "My Tests/Suite/test",
+                additional: &[second],
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(cmd.get_args().nth(2).unwrap(), "Suite/test,Suite/testTwo");
         assert_eq!(
             xctest_selector("SameTests/", "SameTests/testPassMath"),
             "SameTests/testPassMath"
