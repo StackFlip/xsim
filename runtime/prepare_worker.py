@@ -1,6 +1,7 @@
 """Offline entry point inside the preparation-capable runtime image."""
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -90,7 +91,7 @@ def build_shared_cache(runtime: Path, cache: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=["unpack", "dyld-cache", "prepare"])
+    parser.add_argument("phase", choices=["unpack", "host-libraries", "dyld-cache", "prepare"])
     parser.add_argument("engine", choices=["podman", "docker"])
     parser.add_argument("image")
     parser.add_argument("image_id")
@@ -100,6 +101,9 @@ def main() -> None:
         prep.check_disk_floor(UNPACK, UNPACK_FREE_GIB)
         subprocess.run(["bash", "-c", prep.UNPACK_SCRIPT], check=True)
         prep.make_tree_readonly(UNPACK)
+        return
+    if args.phase == "host-libraries":
+        print(json.dumps(prep.image_host_libraries(DARLING, prep.sysroot_arch(DARLING))))
         return
     if args.phase == "dyld-cache":
         build_shared_cache(RUNTIME, CACHE)

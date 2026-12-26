@@ -4,7 +4,7 @@
  * CoreServices (`LSApplicationWorkspace`), and FrontBoardServices
  * (`FBSOpenApplicationService` / `FBSSystemService`) frameworks inside the
  * booted `launchd_sim` domain. Requires valid ad-hoc `LC_CODE_SIGNATURE`
- * with matching simulator tool entitlements (`dev.stackflip.xsim-appctl`).
+ * with matching simulator tool entitlements (`APPCTL_IDENTIFIER` in prepare_runtime.py).
  */
 #import <Foundation/Foundation.h>
 #import <Security/SecCertificate.h>
@@ -2297,8 +2297,10 @@ static BOOL is_video_path(NSString *path) {
 }
 
 static int cmd_addmedia(int argc, const char *argv[], int start_idx) {
-    (void)cmd_privacy("grant", "photos", "dev.stackflip.xsim-appctl");
-    (void)cmd_privacy("grant", "photos-add", "dev.stackflip.xsim-appctl");
+    // APPCTL_IDENTIFIER in prepare_runtime.py
+    static const char own_name[] = "com.apple.CoreSimulator.CoreSimulatorBridge";
+    (void)cmd_privacy("grant", "photos", own_name);
+    (void)cmd_privacy("grant", "photos-add", own_name);
     if (!load_fw("/System/Library/Frameworks/Photos.framework/Photos")) {
         return 2;
     }

@@ -544,6 +544,14 @@ class ParallelPreparationTests(unittest.TestCase):
             self.assertIsNone(prepare_runtime.compile_appctl_bridge(self.bridges / "xsim-appctl"))
         self.assertIn("XSIM_IOS_SDK", err.getvalue())
 
+    def test_appctl_has_the_name_that_approvals_of_links_are_stored_under(self) -> None:
+        name = "com.apple.CoreSimulator.CoreSimulatorBridge"
+        self.assertEqual(prepare_runtime.APPCTL_IDENTIFIER, name)
+        for key in ("application-identifier", "com.apple.application-identifier"):
+            self.assertEqual(prepare_runtime.APPCTL_ENTITLEMENTS[key], name)
+        source = (prepare_runtime.REPO_ROOT / "runtime/xsim_appctl.m").read_text()
+        self.assertIn(f'own_name[] = "{name}"', source)
+
     def test_appctl_is_compiled_for_the_requested_architecture(self) -> None:
         def run(cmd: list[str], **_kwargs: object) -> None:
             Path(cmd[cmd.index("-o") + 1]).write_bytes(b"x")
@@ -649,6 +657,7 @@ class ParallelPreparationTests(unittest.TestCase):
             mock.patch.object(prepare_runtime, "verify_coresim_root", return_value={}),
             mock.patch.object(prepare_runtime, "extract_toolchain_from_image", side_effect=extract),
             mock.patch.object(prepare_runtime, "build_dyld_sim_shared_cache", side_effect=cache),
+            mock.patch.object(prepare_runtime, "image_host_libraries", return_value={}),
             mock.patch.object(prepare_runtime, "_build_bridges", return_value={}),
             mock.patch.object(prepare_runtime, "verify_and_install_catalog_v2", return_value={"catalog_path": "tsv"}),
             mock.patch.object(prepare_runtime, "build_runtime_indexes", side_effect=indexes),
@@ -662,7 +671,7 @@ class ParallelPreparationTests(unittest.TestCase):
                 catalog_dir=self.base,
             )
             prepare(build_dyld_cache=True)
-            self.assertEqual(json.loads(manifest.read_text())["dyld_cache"], {"path": "cache"})
+            self.assertEqual(json.loads(manifest.read_text())["dyld_cache"], {"path": "cache", "host_libraries": {}})
             manifest.unlink()
             for event in (started, extracted, host_done, indexing):
                 event.clear()
@@ -695,6 +704,18 @@ def _stress_stop_wait() -> None:
 
 
 class RuntimeUnitTests(unittest.TestCase):
+    def test_bridge_tool_prefers_versioned_llvm_and_respects_explicit_bin_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ("ld64.lld", "ld64.lld-21", "llvm-objdump"):
+                tool = directory / name
+                tool.touch(mode=0o755)
+            with mock.patch.dict(os.environ, {"PATH": tmp, "XSIM_LLVM_BIN_DIR": tmp}):
+                self.assertEqual(prepare_runtime.bridge_tool("ld64.lld"), str(directory / "ld64.lld-21"))
+                self.assertEqual(prepare_runtime.bridge_tool("llvm-objdump"), str(directory / "llvm-objdump"))
+                with self.assertRaises(FileNotFoundError):
+                    prepare_runtime.bridge_tool("clang")
+
     """Offline tests covering preparation, frame protocol, boot staging, and hygiene."""
 
     def test_macho_trampoline_and_platform_rewrite(self) -> None:
@@ -1069,7 +1090,7 @@ class RuntimeUnitTests(unittest.TestCase):
         def tool(args: list[str], *, check: bool) -> None:
             self.assertTrue(check)
             target = Path(args[args.index("-o") + 1])
-            if args[0] == "clang-19":
+            if args[0] == "clang-21":
                 self.assertIn(f"--target={arch}-apple-ios26.4-simulator", args)
                 self.assertIn(str(REPO_ROOT / "adapters/display/a11y_host_sim.c"), args)
                 for flag in (
@@ -1121,7 +1142,7 @@ class RuntimeUnitTests(unittest.TestCase):
             target.write_bytes(b"fixture")
 
         with (
-            mock.patch.object(prepare_runtime, "find_llvm_tool", side_effect=["clang-19", "ld64.lld"]),
+            mock.patch.object(prepare_runtime, "find_llvm_tool", side_effect=["clang-21", "ld64.lld"]),
             mock.patch.object(prepare_runtime.subprocess, "run", side_effect=tool) as run,
         ):
             info = prepare_runtime.compile_a11y_host_bridge(output, "26.4", arch=arch)
@@ -1489,8 +1510,8 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot._readiness, "check_image_arch"),
                 mock.patch.object(boot, "start_mdns_bridge", return_value=None),
                 mock.patch.object(boot, "ensure_prefix_accounts", return_value=[]),
-                mock.patch.object(boot, "ensure_device_data"),
-                mock.patch.object(boot, "stage_timezone"),
+                mock.patch.multiple(boot, ensure_device_data=mock.DEFAULT, stage_timezone=mock.DEFAULT),
+                mock.patch.object(in_container_boot_readiness, "stage_host_libraries"),
                 mock.patch.object(boot, "_ensure_owned_uid_gid"),
                 mock.patch.object(boot, "stage_boot_configurations", return_value=staged),
                 mock.patch.object(boot, "wait_for_host_services_ready", return_value={}),
@@ -1674,6 +1695,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot, "ensure_prefix_accounts", side_effect=record_accounts),
                 mock.patch.object(boot, "ensure_device_data"),
                 mock.patch.object(boot, "stage_timezone", side_effect=record_timezone),
+                mock.patch.object(in_container_boot_readiness, "stage_host_libraries"),
                 mock.patch.object(boot, "_ensure_owned_uid_gid"),
                 mock.patch.object(boot, "stage_boot_configurations", side_effect=stage),
                 mock.patch.object(boot, "wait_for_host_services_ready", return_value={}),

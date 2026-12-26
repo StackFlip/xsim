@@ -12,7 +12,7 @@ for the distinction between universal and Arm-only runtimes.
 The preparation image built from this tree can generate a **signature catalog**
 from the DMG's signed executables. It needs no third download or previous runtime.
 The currently pinned preview image lacks this capability. It requires a trusted
-catalog for the exact runtime, host Python 3 and LLVM 19.
+catalog for the exact runtime, host Python 3 and LLVM 21.
 
 For an existing prepared directory, use `xsim simctl runtime add /path/to/prepared`.
 The directory must have a `prepared-manifest.json` and a valid runtime root.
@@ -108,6 +108,18 @@ result (4.4 GiB) under `dyld-cache` in the prepared runtime. The builder's
 container has the access of a simulator boot, no network, and can write only
 to the new cache directory.
 
+Three system libraries of a simulator come from the host: the kernel,
+platform and pthread libraries, here from Darling in the runtime image. On
+`x86_64` the cache holds them too. Otherwise the loader patches every use of
+them in every library, in every process: 60 percent of the work of a program
+start. The manifest records the UUID of each, and how the cache names it. Each
+boot compares the UUIDs with the image it runs in, and tells the loader about
+the cached libraries only if all three are the same. With another image the
+simulator works, but its programs start slower. A refresh therefore builds a
+new cache when the image has other libraries. That takes some minutes and 5 GB
+of free space; the old cache stays if the build fails. On `arm64` the cache is
+still built with empty stand-ins for the three libraries.
+
 After the build, `xsim` puts two lists of the cache in the order in which
 Apple's loader searches them ([cache_order.rs](../crates/xsim-runtime/src/cache_order.rs)).
 An empty program loads about 500 libraries, and the loader compares names and
@@ -146,7 +158,7 @@ invoking user, holds no capabilities itself and can mount the DMG only
 through the image's setuid `fusermount3`, which that option disables.
 The second generates the catalog when requested,
 extracts CoreSimulator and runs the compiler without FUSE, using
-the image's own Darling libraries and LLVM 19, the packaged Linux power bridge,
+the image's own Darling libraries and LLVM 21, the packaged Linux power bridge,
 and read-only inputs. Neither receives an engine socket. Only the new staging
 directory is writable on the host. The worker never relabels original inputs.
 On SELinux systems the container must already have read access to those files.
@@ -168,7 +180,7 @@ profile, capability limits and user mapping still apply. Preparation workers
 keep their normal SELinux confinement.
 
 Older images, including the unchanged preview pin, still require host Python 3
-and LLVM 19. The compatibility helper and adapter sources ship under
+and LLVM 21. The compatibility helper and adapter sources ship under
 `share/xsim`. The CLI runs the helper automatically. Building the host packages
 requires a C compiler, pkg-config and libsystemd development headers.
 The host power bridge uses libsystemd at runtime.

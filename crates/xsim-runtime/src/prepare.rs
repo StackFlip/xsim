@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{ContainerEngine, PreparedRuntimeManifest, dyld_cache, runtime_identifier_for_version};
 
-const REQUIRED_LLVM_TOOLS: &[&str] = &["clang-19", "ld64.lld", "llvm-objdump-19"];
+const REQUIRED_LLVM_TOOLS: &[&str] = &["clang", "ld64.lld", "llvm-objdump"];
 const RUNTIME_ROOT: &str = "RuntimeRoot";
 const DEFAULT_DEV_FUSE_PATH: &str = "/dev/fuse";
 
@@ -766,7 +766,7 @@ fn with_shared_cache(
     let kept = staging.join(dyld_cache::RESOURCES_DIR);
     let builder = plan.cache_builder.as_deref().unwrap_or(&kept);
     if let Some(builder) = dyld_cache::complete_resources(builder) {
-        plan.dyld_cache_dir = dyld_cache::build_shared_cache(
+        let built = dyld_cache::build_shared_cache(
             &plan,
             input,
             runtime_files,
@@ -774,6 +774,12 @@ fn with_shared_cache(
             staging,
             progress,
         );
+        match built {
+            Ok(cache) => plan.dyld_cache_dir = Some(cache),
+            Err(error) => progress(&format!(
+                "Continuing without a shared library cache, so starting simulators and apps takes longer: {error}"
+            )),
+        }
     } else {
         progress(dyld_cache::NO_CACHE_HINT);
     }
@@ -1063,7 +1069,11 @@ fn resolve_llvm_preflight(
         let missing: Vec<&str> = REQUIRED_LLVM_TOOLS
             .iter()
             .copied()
-            .filter(|tool| trimmed.is_empty() || !is_executable(&dir.join(tool)))
+            .filter(|tool| {
+                trimmed.is_empty()
+                    || !(is_executable(&dir.join(format!("{tool}-21")))
+                        || is_executable(&dir.join(tool)))
+            })
             .collect();
         if missing.is_empty() {
             return Some(dir.to_path_buf());
@@ -1077,19 +1087,21 @@ fn resolve_llvm_preflight(
     let mut missing = Vec::new();
     let mut found_dir = None;
     for tool in REQUIRED_LLVM_TOOLS {
-        if find_on_path(env_vars, tool).is_some() {
+        if find_on_path(env_vars, &format!("{tool}-21")).is_some()
+            || (*tool == "ld64.lld" && find_on_path(env_vars, tool).is_some())
+        {
             continue;
         }
-        let sys_cand = Path::new("/usr/lib/llvm-19/bin").join(tool);
+        let sys_cand = Path::new("/usr/lib/llvm-21/bin").join(tool);
         if is_executable(&sys_cand) {
-            found_dir.get_or_insert_with(|| PathBuf::from("/usr/lib/llvm-19/bin"));
+            found_dir.get_or_insert_with(|| PathBuf::from("/usr/lib/llvm-21/bin"));
         } else {
             missing.push(*tool);
         }
     }
     if !missing.is_empty() {
         issues.push(format!(
-            "missing LLVM 19 bridge toolchain binaries on PATH or `/usr/lib/llvm-19/bin`: {}",
+            "missing LLVM 21 bridge toolchain binaries on PATH or `/usr/lib/llvm-21/bin`: {}",
             missing.join(", ")
         ));
         return None;
@@ -1131,7 +1143,7 @@ pub(crate) fn format_dmg_preflight_failure(issues: &[String]) -> String {
         msg.push('\n');
     }
     msg.push_str(
-        "Images without catalog generation require --catalog-dir. Legacy host preparation needs Python 3 and LLVM 19.",
+        "Images without catalog generation require --catalog-dir. Legacy host preparation needs Python 3 and LLVM 21.",
     );
     msg
 }
@@ -1673,6 +1685,28 @@ pub(crate) mod tests {
         assert_eq!(resolve_coresim_source(&package).unwrap(), package);
         assert!(validate_coresim_root(&package).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn llvm_preflight_accepts_both_ubuntu_tool_layouts() {
+        let dir = fresh_dir("llvm-bin");
+        let env = BTreeMap::from([("XSIM_LLVM_BIN_DIR".to_owned(), dir.display().to_string())]);
+        for tool in ["clang", "ld64.lld", "llvm-objdump"] {
+            seed_exec(&dir, tool, "#!/bin/sh\nexit 0\n");
+        }
+        let mut issues = Vec::new();
+        assert_eq!(resolve_llvm_preflight(&env, &mut issues), Some(dir.clone()));
+        assert_eq!(issues, Vec::<String>::new());
+        fs::remove_file(dir.join("ld64.lld")).unwrap();
+        assert_eq!(resolve_llvm_preflight(&env, &mut issues), None);
+        assert!(issues[0].contains("ld64.lld"));
+        for tool in ["clang-21", "ld64.lld-21", "llvm-objdump-21"] {
+            seed_exec(&dir, tool, "#!/bin/sh\nexit 0\n");
+        }
+        issues.clear();
+        assert_eq!(resolve_llvm_preflight(&env, &mut issues), Some(dir.clone()));
+        assert_eq!(issues, Vec::<String>::new());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
