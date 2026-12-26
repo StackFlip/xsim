@@ -3,21 +3,25 @@ FROM ubuntu:24.04
 ARG DEBIAN_FRONTEND=noninteractive
 ARG TARGETARCH
 
+COPY llvm21.sources /tmp/llvm21.sources
+
 # Ubuntu 24.04 normally ships an ubuntu account at 1000:1000.
 # After pruning, cache only the boot supervisor's standard library imports.
 # The runtime user cannot populate /usr/lib on the first launch.
 RUN set -eu; \
     [ -z "${TARGETARCH:-}" ] || [ "${TARGETARCH}" = "$(dpkg --print-architecture)" ]; \
     apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    mv /tmp/llvm21.sources /etc/apt/sources.list.d/llvm21.sources; \
+    apt-get update; \
     apt-get install -y --no-install-recommends \
-        clang-19 llvm-19 lld-19 \
+        clang-21 llvm-21 lld-21 \
         python3 python3-cryptography \
         fuse3 \
         libfuse3-3 \
         libbz2-1.0 \
         libstdc++6 \
         libxml2 \
-        ca-certificates \
         libssl3t64 \
         tzdata; \
     if getent group 1000 >/dev/null; then \
@@ -49,7 +53,7 @@ COPY --chown=0:0 apfs-fuse /usr/local/bin/apfs-fuse
 COPY --chown=0:0 xsim-adapters/ /usr/local/libexec/xsim/
 
 COPY --chown=0:0 preparation/ /opt/xsim/
-ENV PATH="/usr/lib/llvm-19/bin:${PATH}"
+ENV PATH="/usr/lib/llvm-21/bin:${PATH}"
 LABEL io.stackflip.xsim.prepare="1" io.stackflip.xsim.catalog="2" io.stackflip.xsim.xcode="optional"
 
 USER 1000:1000

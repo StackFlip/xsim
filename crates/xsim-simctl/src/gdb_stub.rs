@@ -478,8 +478,10 @@ pub fn render_lldb_attach_script(port: u16, binary: Option<&Path>, arch: DebugAr
     if let Some(bin) = binary {
         lines.push(format!("target create \"{}\"", bin.display()));
     }
-    // The names of Apple's libraries come from the memory of the program. This makes LLDB read them faster.
+    // The names of Apple's libraries come from the memory of the program. With large reads LLDB gets them faster, and
+    // with its index cache only once.
     lines.push("settings set target.process.memory-cache-line-size 65536".to_owned());
+    lines.push("settings set symbols.enable-lldb-index-cache true".to_owned());
     lines.push(format!("gdb-remote 127.0.0.1:{port}"));
     format!("{}\n", lines.join("\n"))
 }
@@ -671,6 +673,31 @@ impl PtraceBackend {
     }
 
     fn call<T: serde::de::DeserializeOwned>(&mut self, request: &Value) -> Result<T, String> {
+        let mut response = self.answer(request)?;
+        let value = response
+            .get_mut("result")
+            .ok_or("missing ptrace result")?
+            .take();
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
+    /// The bytes come after the answer, without any encoding.
+    fn read(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        let response = self.answer(&json!({"op":"read","addr":addr,"length":len}))?;
+        let count = response
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| *count <= len)
+            .ok_or("missing ptrace memory")?;
+        let mut data = vec![0; count];
+        self.reader
+            .read_exact(&mut data)
+            .map_err(|e| format!("read ptrace memory: {e}"))?;
+        Ok(data)
+    }
+
+    fn answer(&mut self, request: &Value) -> Result<Value, String> {
         self.send(&request.to_string())?;
         let mut line = String::new();
         self.reader
@@ -685,15 +712,11 @@ impl PtraceBackend {
             }
             return Err(format!("ptrace helper disconnected: {err}"));
         }
-        let mut response: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        if let Some(err) = response.get("error") {
-            return Err(format!("ptrace: {err}"));
+        let response: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        match response.get("error") {
+            Some(err) => Err(format!("ptrace: {err}")),
+            None => Ok(response),
         }
-        let value = response
-            .get_mut("result")
-            .ok_or("missing ptrace result")?
-            .take();
-        serde_json::from_value(value).map_err(|e| e.to_string())
     }
 }
 
@@ -1153,9 +1176,7 @@ impl<'a> RspSession<'a> {
     }
 
     fn fetch_memory(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
-        let backend = self.backend.as_mut().ok_or("no program")?;
-        let hex: String = backend.call(&json!({"op":"read","addr":addr,"length":len}))?;
-        decode_hex(&hex)
+        self.backend.as_mut().ok_or("no program")?.read(addr, len)
     }
 
     /// `None` when the range is not within one readable block.
@@ -1536,9 +1557,9 @@ fn only_files_of_the_simulator_get_a_host_path() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-/// A program that sleeps, and the helper that can debug it.
+/// A program that sleeps, and the helper that can debug it. A single step ends with the sleep.
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
-fn sleeping_program() -> Result<(u32, PtraceBackend), Box<dyn std::error::Error>> {
+fn sleeping_program(seconds: u32) -> Result<(u32, PtraceBackend), Box<dyn std::error::Error>> {
     let mut child = Command::new("python3")
         .args(["-I", "-q", "-i", "-u", "-"])
         .stdin(Stdio::piped())
@@ -1547,7 +1568,7 @@ fn sleeping_program() -> Result<(u32, PtraceBackend), Box<dyn std::error::Error>
     let reader = BufReader::new(child.stdout.take().ok_or("stdout")?);
     let mut backend = PtraceBackend { child, reader };
     let source = format!(
-        "import subprocess\nchild=subprocess.Popen(['sleep','30'])\nprint(child.pid,flush=True)\ntry:\n exec({})\nfinally:\n child.kill()\n child.wait()",
+        "import subprocess\nchild=subprocess.Popen(['sleep','{seconds}'])\nprint(child.pid,flush=True)\ntry:\n exec({})\nfinally:\n child.kill()\n child.wait()",
         json!(HELPER)
     );
     backend.send(&format!("exec({}); raise SystemExit", json!(source)))?;
@@ -1560,7 +1581,7 @@ fn sleeping_program() -> Result<(u32, PtraceBackend), Box<dyn std::error::Error>
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn memory_read_ahead_shows_what_the_debugger_changed() -> Result<(), Box<dyn std::error::Error>> {
-    let (pid, backend) = sleeping_program()?;
+    let (pid, backend) = sleeping_program(5)?;
     let mut state = RspTargetState::new(pid, DebugArch::X86_64);
     let mut session = RspSession::attach(&mut state, backend, (Some(pid), None))?;
     let stack = u64::from_str_radix(&session.command("p7", None)?, 16)?.swap_bytes();
@@ -1590,7 +1611,7 @@ fn memory_read_ahead_shows_what_the_debugger_changed() -> Result<(), Box<dyn std
 #[test]
 #[ignore = "requires a local LLDB executable and Linux ptrace"]
 fn attach_local_lldb() -> Result<(), Box<dyn std::error::Error>> {
-    let (pid, backend) = sleeping_program()?;
+    let (pid, backend) = sleeping_program(30)?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let server = std::thread::spawn(move || {

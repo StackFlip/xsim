@@ -97,8 +97,8 @@ def compile_xnu_contract_probe(sdk_root: Path, output_path: Path, runtime_versio
     """Compile `runtime/xnu_contract_probe.m` as an x86_64 iOS Simulator Mach-O binary."""
     if not sdk_root.is_dir():
         raise FileNotFoundError(f"Missing iPhoneSimulator.sdk at {sdk_root}")
-    clang = _find_tool(("clang-19", "clang"), ("/usr/lib/llvm-19/bin/clang-19", "/usr/lib/llvm-19/bin/clang"))
-    lld = _find_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = _find_tool(("clang-21", "clang"), ("/usr/lib/llvm-21/bin/clang-21", "/usr/lib/llvm-21/bin/clang"))
+    lld = _find_tool(("ld64.lld-21", "ld64.lld"), ("/usr/lib/llvm-21/bin/ld64.lld",))
     src = REPO_ROOT / "runtime" / "xnu_contract_probe.m"
     if not src.is_file():
         raise FileNotFoundError(f"Missing contract probe source: {src}")
@@ -155,8 +155,8 @@ def compile_xnu_contract_probe(sdk_root: Path, output_path: Path, runtime_versio
 
 def build_smoke_test_app(sdk_root: Path, app_dir: Path, runtime_version: str = "26.5") -> Path:
     """Compile and ad-hoc sign a minimal x86_64 UIKit `.app` bundle for `simctl` lifecycle checks."""
-    clang = _find_tool(("clang-19", "clang"), ("/usr/lib/llvm-19/bin/clang-19", "/usr/lib/llvm-19/bin/clang"))
-    lld = _find_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = _find_tool(("clang-21", "clang"), ("/usr/lib/llvm-21/bin/clang-21", "/usr/lib/llvm-21/bin/clang"))
+    lld = _find_tool(("ld64.lld-21", "ld64.lld"), ("/usr/lib/llvm-21/bin/ld64.lld",))
     app_dir.mkdir(parents=True, exist_ok=True)
     src = app_dir.parent / "mini_main.m"
     obj = app_dir.parent / "mini_main.o"

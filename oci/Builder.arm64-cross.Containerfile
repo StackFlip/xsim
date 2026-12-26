@@ -1,5 +1,5 @@
 # The native builder plus what it needs to compile for ARM64 Linux.
-ARG BUILDER_IMAGE=xsim-builder:24.04
+ARG BUILDER_IMAGE=xsim-builder:24.04-llvm21
 FROM ${BUILDER_IMAGE}
 
 ARG DEBIAN_FRONTEND=noninteractive
