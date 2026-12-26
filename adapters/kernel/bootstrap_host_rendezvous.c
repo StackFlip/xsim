@@ -2,6 +2,7 @@
  * The original liblaunch_sim owns the wire protocol. No Apple file changes. */
 #include <stddef.h>
 #include <stdint.h>
+#include "bootstrap_launch_timeout.h"
 
 extern uint32_t mach_task_self_;
 extern int task_get_special_port(uint32_t, int, uint32_t *);
@@ -14,10 +15,15 @@ extern int dlclose(void *), printf(const char *, ...), fflush(void *);
 extern int getpid(void), getuid(void), geteuid(void), strcmp(const char *, const char *);
 extern int seteuid(unsigned), *__error(void);
 extern char *getenv(const char *);
+extern unsigned long strtoul(const char *, char **, int);
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
 extern int task_info(uint32_t, int, void *, uint32_t *);
 extern unsigned alarm(unsigned);
+extern void (*signal(int, void (*)(int)))(int);
+extern long write(int, const void *, unsigned long);
+extern void _exit(int);
 extern int usleep(unsigned);
+extern int access(const char *, int);
 
 struct dl_info { const char *name; void *base; const char *symbol; void *address; };
 extern int dladdr(const void *, struct dl_info *);
@@ -26,7 +32,8 @@ static const char *names[] = {
     "com.apple.CoreSimulator.host.bootstrap_port",
     "com.apple.IOSurface.Remote",
     "com.apple.CoreSimulator.SimFramebufferServer",
-    "IndigoHIDRegistrationPort"
+    "IndigoHIDRegistrationPort",
+    "com.apple.metal.simulator"
 };
 struct registrar_identity {
     uint32_t pid, ppid, pgid, status;
@@ -60,6 +67,16 @@ static void result(const char *operation, const char *name, int error, uint32_t 
     fflush(0);
 }
 
+static void xsim_on_alarm(int sig)
+{
+    static const char msg[] =
+        "bootstrap-host-rendezvous: timed out waiting for the host services (SIGALRM); "
+        "raise " XSIM_LAUNCH_TIMEOUT_ENV " (10..=900 seconds, 0 for no limit)\n";
+    (void)sig;
+    write(2, msg, sizeof msg - 1);
+    _exit(XSIM_EXIT_LAUNCH_TIMEOUT);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 4) return 64;
@@ -67,23 +84,30 @@ int main(int argc, char **argv)
     int parent_only = !strcmp(argv[1], "register-parent") || !strcmp(argv[1], "unregister-parent");
     if (!unregister && strcmp(argv[1], "register") && strcmp(argv[1], "register-parent")) return 64;
     const char *requested_euid = getenv("XSIM_BOOTSTRAP_REGISTRAR_EUID");
-    int nonroot_registrar = requested_euid && !strcmp(requested_euid, "1000");
-    if (requested_euid && !nonroot_registrar && strcmp(requested_euid, "0")) return 64;
+    char *euid_end = 0;
+    unsigned long registrar_euid = requested_euid ? strtoul(requested_euid, &euid_end, 10) : 0;
+    if (requested_euid && (euid_end == requested_euid || *euid_end || registrar_euid > 0x7fffffffUL)) return 64;
+    int nonroot_registrar = registrar_euid != 0;
     int started_root = !getuid() && !geteuid();
-    int started_nonroot = nonroot_registrar && getuid() == 1000 && geteuid() == 1000;
+    int started_nonroot = nonroot_registrar && (unsigned)getuid() == registrar_euid &&
+        (unsigned)geteuid() == registrar_euid;
     if (!started_root && !started_nonroot) return 77;
     struct registrar_identity before = {0};
-    unsigned expected_start = started_nonroot ? 1000u : 0u;
+    unsigned expected_start = started_nonroot ? (unsigned)registrar_euid : 0u;
     if (nonroot_registrar &&
         (proc_pidinfo(getpid(), 13, 1, &before, sizeof(before)) != 64 ||
          before.pid != (unsigned)getpid() ||
          before.ruid != expected_start ||
          before.uid != expected_start ||
          before.suid != expected_start)) return 77;
-    alarm(120);
+    signal(14, xsim_on_alarm);
+    alarm(xsim_parse_timeout(getenv(XSIM_LAUNCH_TIMEOUT_ENV)));
+    /* Metal is checked only when staged and is never exported into the child namespace. */
+    unsigned service_count = getenv("XSIM_REQUIRE_METAL") ? 5u : 4u;
+    const char *fail_marker = getenv("XSIM_BOOTSTRAP_FAIL_MARKER");
     int failed = 0, registered[4] = {0};
     int changed_euid = 0;
-    uint32_t parent = 0, ports[4] = {0};
+    uint32_t parent = 0, ports[5] = {0};
     void *host = 0, *original = 0;
     int (*reg)(const char *, const char *, uint32_t) = 0;
     int (*find)(const char *, const char *, uint32_t *) = 0;
@@ -109,23 +133,32 @@ int main(int argc, char **argv)
     error = context(parent, 0, &ports[0]);
     result("real_managed_host_context", names[0], error, ports[0]);
     if (error || !ports[0]) { failed = 1; goto cleanup; }
-    for (unsigned i = 1; i < 4; ++i) {
+    for (unsigned i = 1; i < service_count; ++i) {
         unsigned long long waited_us = 0;
         unsigned delay_us = 2000U;
         for (;;) {
             error = bootstrap_look_up(ports[0], names[i], &ports[i]);
-            result("direct_managed_host_lookup", names[i], error, ports[i]);
-            if (error != 1102 || waited_us >= 60000000ULL) break;
+            int done = (error != 1102 || waited_us >= 60000000ULL);
+            if (waited_us == 0 || done) {
+                result("direct_managed_host_lookup", names[i], error, ports[i]);
+            }
+            if (done) break;
+            if (fail_marker && fail_marker[0] && access(fail_marker, 0) == 0) {
+                printf("bootstrap_fail_marker_seen=%s\n", fail_marker);
+                fflush(0);
+                failed = 1;
+                goto cleanup;
+            }
             if (usleep(delay_us)) { failed = 1; goto cleanup; }
             waited_us += delay_us;
-            if (delay_us < 100000U) {
+            if (delay_us < 5000U) {
                 delay_us *= 2U;
-                if (delay_us > 100000U) delay_us = 100000U;
+                if (delay_us > 5000U) delay_us = 5000U;
             }
         }
         if (error || !ports[i]) { failed = 1; goto cleanup; }
     }
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < service_count; ++i) {
         uint32_t type = 0;
         error = mach_port_type(mach_task_self_, ports[i], &type);
         result("actual_right_type", names[i], error, type);
@@ -137,13 +170,13 @@ int main(int argc, char **argv)
         if (started_nonroot) {
             printf("registrar_credential select_result=0 errno=0 uid=%d euid=%d already_nonroot=1\n",
                    getuid(), geteuid());
-            if (!verify_identity(1000u, &before)) { failed = 1; goto cleanup; }
+            if (!verify_identity((unsigned)registrar_euid, &before)) { failed = 1; goto cleanup; }
         } else {
-            error = seteuid(1000);
+            error = seteuid((unsigned)registrar_euid);
             changed_euid = geteuid() != 0;
             printf("registrar_credential select_result=%d errno=%d uid=%d euid=%d\n",
                    error, *__error(), getuid(), geteuid());
-            if (error || !verify_identity(1000u, &before)) { failed = 1; goto cleanup; }
+            if (error || !verify_identity((unsigned)registrar_euid, &before)) { failed = 1; goto cleanup; }
         }
     }
     for (unsigned i = 0; i < (parent_only ? 1u : 4u); ++i) {
@@ -195,7 +228,7 @@ cleanup:
                error, *__error(), getuid(), geteuid());
         if (error || !verify_identity(0, &before)) failed = 1;
     }
-    for (unsigned i = 0; i < 4; ++i) if (ports[i]) {
+    for (unsigned i = 0; i < service_count; ++i) if (ports[i]) {
         error = mach_port_deallocate(mach_task_self_, ports[i]);
         result("local_right_cleanup", names[i], error, ports[i]);
         if (error) failed = 1;

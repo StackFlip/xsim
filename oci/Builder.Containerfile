@@ -51,6 +51,7 @@ RUN { [ -z "${TARGETARCH:-}" ] || [ "${TARGETARCH}" = "$(dpkg --print-architectu
     libstdc++-12-dev \
     libstdc++-14-dev \
     libbz2-dev \
+    libboost-dev \
     zlib1g-dev \
     python3 \
     git \

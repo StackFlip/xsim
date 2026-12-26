@@ -4,10 +4,28 @@ Every external crate `xsim` depends on earns its row here ([docs/STYLE.md](STYLE
 Keep the transitive tree minimal and respect crate-level license boundaries
 ([ADR-001](adr/0001-product-scope-simctl-parity-and-licensing.md)).
 
+## Offline catalog generation in the preparation image
+
+The copyright holder authorized the two archived StackFlip sources
+`tools/signature_catalog.py` and `tools/validate_apple_software_signing_v2.py`
+at revision `311f75f316a62e7eea7767c13d4841645cda1494` under
+`MIT OR Apache-2.0` for xsim. Their adaptations live in
+[`xsim_catalog`](../xsim_catalog/). Building and using the image requires
+no archive checkout. The image carries the root digest only.
+
+The Ubuntu 24.04 image supplies `python3-cryptography`. The image probe and
+generator enforce the validator policy versions of cryptography 41.0.7 and
+OpenSSL 3.0.13 (30 Jan 2024). These bindings are used only in the preparation
+image. Review the policy before changing either version.
+
 ## Workspace Runtime Dependencies (MIT / Apache-2.0)
 
 | Crate | Pulled in by | License | Role |
 | --- | --- | --- | --- |
+| `flate2` `=1.1.11`, `tar` `=0.4.46` | `xsim-simctl` | `MIT OR Apache-2.0` | Streaming gzip and tar install inputs. |
+| `zip` `=8.6.0` | `xsim-simctl` | `MIT` | IPA and ZIP member inspection and extraction with deflate. |
+| `ureq` `=3.4.0`, `url` `=2.5.9` | `xsim-simctl` | `MIT OR Apache-2.0` | HTTPS installs with rustls and explicit redirect validation. |
+| `rusqlite` `=0.37.0` | `xsim-simctl` | `MIT` | Offline certificate writes with bundled public-domain SQLite. |
 | `plist` `=1.10.5` | `xsim-simctl` | `MIT` | Binary/XML Info.plist and simulator runtime plist parsing (`simctl`). |
 | `png` `=0.18.1` | `xsim-serve`, `xsim-simctl` (Stage I) | `MIT OR Apache-2.0` | Pure-Rust PNG screenshot encoding/decoding (`/screenshot.png`, `simctl io screenshot`, A11y contrast). |
 | `ash` `=0.38.0` (`std`, `loaded`) | `xsim-viewer` | `MIT OR Apache-2.0` | Dynamic Vulkan loader & zero-copy swapchain presentation. |
@@ -19,7 +37,8 @@ Keep the transitive tree minimal and respect crate-level license boundaries
 | `serde_json` `=1.0.154` | `xsim-simctl`, `xsim-runtime`, `xsim-serve`, `xsim-viewer`, `xsim-cli` | `MIT OR Apache-2.0` | Deterministic JSON parsing and output matching macOS `xcrun simctl` schemas and HTTP/MCP APIs. |
 | `sha2` `=0.10.9` (`std`) | `xsim-core`, `xsim-serve`, `xsim-simctl` | `MIT OR Apache-2.0` | Pure-Rust SHA-256 for ad-hoc Mach-O signatures, `adapters/MANIFEST.toml`, staged container artifacts, and RFC 6455 / OAuth2 tokens. |
 | `toml` `=1.1.2` | `xsim-core` | `MIT OR Apache-2.0` | Reading and validating [`pins/forks.toml`](../pins/forks.toml), [`pins/oci.toml`](../pins/oci.toml), and [`adapters/MANIFEST.toml`](../adapters/MANIFEST.toml). |
-| `rustix` `=1.1.6` | `xsim-runtime`, `xsim-simctl` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Descriptor-relative file publication and safe Linux cgroup/flock/process supervision without `unsafe` in `xsim-runtime`. |
+| `rustix` `=1.1.6` | `xsim-runtime`, `xsim-simctl`, `xsim-serve` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Home marker notifications, nonblocking dyld page cache probes, descriptor-relative file publication and safe Linux cgroup/flock/process supervision, host page size, input pipes of `simctl spawn`. |
+| `signal-hook` `=0.3.18` (no default features) | `xsim-simctl` | `Apache-2.0 OR MIT` | Lets Ctrl-C and termination signals finish the movie of `simctl io recordVideo`, without `unsafe` code of our own. |
 | `libloading` `=0.8.9` | `xsim-serve` (Stage G) | `ISC` | Runtime `dlopen` of optional system video/audio codecs (`NVENC`/`VA-API`/`OpenH264`, `libjpeg.so.8`, `libopus.so.0`) isolated inside `codec_ffi/`. |
 
 ## Isolated GPU Daemon Dependencies (`LGPL-3.0-or-later OR GPL-2.0-or-later`, `crates/xsim-gpud` only)

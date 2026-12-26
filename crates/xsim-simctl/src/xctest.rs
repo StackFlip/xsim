@@ -2950,23 +2950,20 @@ fn capture_artifacts(
     append_log_tails(&layout.logs_dir, &mut log)?;
     append_log_tails(&layout.host_logs_dir, &mut log)?;
     let mut files = vec![relative.join("runner.log"), relative.join("a11y.json")];
-    let get = |path| {
+    let get = |path, timeout| {
         let record =
             crate::store::load_session_record(paths, udid)?.ok_or("missing device session")?;
-        crate::session::timed_get(
-            record.socket_dir.join("serve.sock"),
-            path,
-            Duration::from_secs(2),
-        )
+        crate::session::timed_get(record.socket_dir.join("serve.sock"), path, timeout)
     };
-    match get("/screenshot.png") {
+    match get("/screenshot.png", Duration::from_secs(2)) {
         Ok(png) => {
             fs::write(dir.join("screenshot.png"), png)?;
             files.push(relative.join("screenshot.png"));
         }
         Err(err) => writeln!(log, "\nscreenshot unavailable: {err}")?,
     }
-    let snapshot = get("/a11y/snapshot")
+    // A test that never used accessibility starts it with this snapshot.
+    let snapshot = get("/a11y/snapshot", crate::session::A11Y_SNAPSHOT_TIMEOUT)
         .and_then(|bytes| {
             serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| e.to_string())
         })

@@ -15,6 +15,47 @@ on:
       - "v*"
 
 jobs:
+  draft-release:
+    if: github.event_name == 'push'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # The release notes list the commits since the previous tag.
+      - name: Write release notes from CHANGELOG.md
+        run: |
+          python3 packaging/release_notes.py "${GITHUB_REF_NAME}" --output release-notes.md
+          cat release-notes.md >> "${GITHUB_STEP_SUMMARY}"
+      - name: Create or update the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          VERSION="${TAG#v}"
+          prerelease_flag=""
+          case "${VERSION}" in *-*) prerelease_flag="--prerelease" ;; esac
+          # Publishing stays a manual step. A tag that is pushed again updates its draft, never a public release.
+          draft="$(gh release view "${TAG}" --json isDraft --jq .isDraft 2>/dev/null || echo none)"
+          case "${draft}" in
+            true)
+              gh release edit "${TAG}" --notes-file release-notes.md
+              ;;
+            none)
+              gh release create "${TAG}" --draft --verify-tag ${prerelease_flag} \
+                --title "xsim ${VERSION}${prerelease_flag:+ (Developer Preview)}" \
+                --notes-file release-notes.md
+              ;;
+            *)
+              echo "${TAG} is already public; edit it by hand" >&2
+              exit 1
+              ;;
+          esac
+
   build-and-sign:
     runs-on: blacksmith-8vcpu-ubuntu-2404
     permissions:

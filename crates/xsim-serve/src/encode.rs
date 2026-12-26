@@ -176,7 +176,9 @@ fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Stri
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
-        encoder.set_filter(png::Filter::NoFilter);
+        // Without a row filter, fast compression gives up on photos and gradients and stores the
+        // raw pixels. Filtering first is also faster, because less is left to write.
+        encoder.set_filter(png::Filter::Paeth);
         let mut writer = encoder
             .write_header()
             .map_err(|e| format!("png header write failed: {e}"))?;
@@ -516,6 +518,23 @@ mod tests {
         late.mark_emitted(now);
         assert!(late.remaining(now) <= Duration::from_millis(34));
         assert!(FramePacer::new(0, t0).remaining(t0).is_zero());
+    }
+
+    #[test]
+    fn a_screenshot_of_a_gradient_is_small_and_exact() {
+        let (width, height) = (256_u32, 256_u32);
+        let rgba: Vec<u8> = (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| [x, y, x ^ y, 255].map(|v| u8::try_from(v).unwrap()))
+            .collect();
+        let encoded = encode_rgba_png(width, height, &rgba).unwrap();
+        assert!(encoded.len() * 3 < rgba.len(), "{} bytes", encoded.len());
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&encoded))
+            .read_info()
+            .unwrap();
+        let mut decoded = vec![0; rgba.len()];
+        reader.next_frame(&mut decoded).unwrap();
+        assert!(decoded == rgba);
     }
 
     #[test]

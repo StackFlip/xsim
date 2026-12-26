@@ -343,12 +343,15 @@ fn spawn_connection(stream: Box<dyn BidirStream>, ctx: &ServeCtx) {
     }));
 }
 
-struct HttpRequest {
-    method: String,
-    path: String,
-    query: String,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
+/// One parsed `HTTP/1.1` request.
+#[derive(Debug)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: String,
+    /// Header names are in lower case.
+    pub headers: BTreeMap<String, String>,
+    pub body: Vec<u8>,
 }
 
 #[derive(Debug, Serialize)]
@@ -395,9 +398,11 @@ impl HttpResponder<'_> {
     }
 }
 
-struct RequestReader {
-    stream: Box<dyn BidirStream>,
-    deadline: Option<Instant>,
+/// Reads a request with one deadline for all of it, so that a slow peer cannot stretch it.
+#[derive(Debug)]
+pub struct RequestReader {
+    pub stream: Box<dyn BidirStream>,
+    pub deadline: Option<Instant>,
 }
 
 impl Read for RequestReader {
@@ -2436,7 +2441,25 @@ fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<HttpRequest>> {
+/// Read one request. `None` means that the peer closed the connection between requests.
+///
+/// # Errors
+/// Returns `InvalidData` for a malformed request, `FileTooLarge` for an oversized body, and
+/// otherwise the error of the connection.
+pub fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<HttpRequest>> {
+    let Some(mut request) = parse_http_head(reader)? else {
+        return Ok(None);
+    };
+    read_http_body(reader, &mut request)?;
+    Ok(Some(request))
+}
+
+/// Read one request up to its body, which stays empty. `None` means that the peer closed the
+/// connection between requests.
+///
+/// # Errors
+/// Returns `InvalidData` for a malformed request, and otherwise the error of the connection.
+pub fn parse_http_head<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<HttpRequest>> {
     let req_line = read_http_line(reader)?;
     if req_line.is_empty() {
         return Ok(None);
@@ -2450,13 +2473,30 @@ fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<H
         ));
     };
     let (path, query) = target.split_once('?').map_or((target, ""), |(p, q)| (p, q));
+    Ok(Some(HttpRequest {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        query: query.to_owned(),
+        headers: parse_headers(reader)?,
+        body: Vec::new(),
+    }))
+}
 
-    let headers = parse_headers(reader)?;
-    let content_len = headers
+/// Read the body that belongs to the head in `request`.
+///
+/// # Errors
+/// Returns `InvalidData` for an unreadable length, `FileTooLarge` for an oversized body, and
+/// otherwise the error of the connection.
+pub fn read_http_body<R: Read>(
+    reader: &mut BufReader<R>,
+    request: &mut HttpRequest,
+) -> io::Result<()> {
+    let content_len = request
+        .headers
         .get("content-length")
         .map_or(Ok(0), |v| v.parse::<usize>())
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid content length"))?;
-    let limit = if method == "POST" && path == "/audio/mic/pcm" {
+    let limit = if request.method == "POST" && request.path == "/audio/mic/pcm" {
         MAX_UPLOAD_BYTES
     } else {
         MAX_BODY_BYTES
@@ -2464,16 +2504,8 @@ fn parse_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Option<H
     if content_len > limit {
         return Err(io::Error::new(ErrorKind::FileTooLarge, "body too large"));
     }
-    let mut body = vec![0_u8; content_len];
-    reader.read_exact(&mut body)?;
-
-    Ok(Some(HttpRequest {
-        method: method.to_owned(),
-        path: path.to_owned(),
-        query: query.to_owned(),
-        headers,
-        body,
-    }))
+    request.body = vec![0_u8; content_len];
+    reader.read_exact(&mut request.body)
 }
 
 fn read_http_line(reader: &mut impl BufRead) -> io::Result<String> {
@@ -2518,7 +2550,8 @@ fn write_json_status<T: Serialize>(writer: &mut dyn Write, status: &str, body: &
     let _ = write_http_bytes_mode(writer, status, "application/json", &json, false);
 }
 
-fn write_http_bytes_mode(
+/// Write a whole response. Returns whether the peer took it.
+pub fn write_http_bytes_mode(
     writer: &mut dyn Write,
     status: &str,
     content_type: &str,
@@ -2537,7 +2570,6 @@ fn write_http_bytes_mode(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use super::*;
@@ -2727,7 +2759,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let bin = root.join("mock-xsim.sh");
         std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&bin).unwrap();
         let ctrl = SimctlControlConfig {
             simctl_bin: bin,
             udid: "22222222-2222-2222-2222-222222222222".to_owned(),

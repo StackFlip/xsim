@@ -21,6 +21,12 @@ paired with native Linux Metal-on-Vulkan rendering, headless streaming (`serve-s
 
 ## Install
 
+**Before downloading an Apple simulator runtime**, check the [preparation requirements](docs/runtime-preparation.md).
+For iOS 26.5, use a universal simulator DMG. An image built from this tree needs
+no Xcode. The current preview image still requires a universal Xcode archive.
+The image built from this tree generates the signature catalog offline from
+the runtime. The current preview image still requires a separate matching catalog.
+
 The recommended way to install and manage `xsim` (alongside its digest-pinned OCI runtime image and Apple Simulator runtime setup) is via [`xtoolbox`](https://github.com/StackFlip/xtoolbox) on the Nightly channel:
 
 ```sh
@@ -39,7 +45,7 @@ xsim setup --persist --pull
 
 ## Quick Start
 
-Prepare an unmodified Apple iOS Simulator runtime DMG into `$XSIM_RUNTIMES_DIR` (via `xtoolbox` or `runtime/prepare_runtime.py`), then drive devices with standard `simctl` commands:
+After [adding a prepared runtime or staging the required inputs](docs/runtime-preparation.md), drive devices with standard `simctl` commands.
 
 ```sh
 udid=$(xsim simctl create "Demo" "iPhone 17e" com.apple.CoreSimulator.SimRuntime.iOS-26-5)
@@ -70,7 +76,7 @@ The offline comparison counts pixels with any RGBA8 channel change and highlight
 
 Document imports use the Files app’s registered local storage group. Boot the device first so iOS can register the group. Imports reject symlinks and existing filenames. Each file is published individually.
 
-For headless automation and coding agents, `xsim` also provides `simctl xctest run`, `serve-sim` (H.264 / MJPEG streaming + WebSocket input), and 50 `xsim rpc` / `xsim mcp` methods over stdio.
+For headless automation and coding agents, `xsim` also provides `simctl xctest run`, `serve-sim` (H.264 / MJPEG streaming + WebSocket input), and 50 `xsim rpc` / `xsim mcp` methods over stdio. `xsim mcp setup` registers these tools with Claude Code, Codex and Antigravity.
 
 `xsim simctl list devicetypes` shows installed CoreSimulator profiles. Alongside the prepared default, xsim recognizes iPhone 11, 13, 14, 15, 16, 16 Pro, 16 Pro Max, 17, 17 Pro, 17e and SE (3rd generation). Pass the name or identifier to `create`. The guest reads the selected profile’s native dimensions, scale and model identifier.
 

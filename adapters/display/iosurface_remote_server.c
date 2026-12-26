@@ -877,10 +877,11 @@ static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t rep
         uint64_t plane_index = xpc_uint64_get_value(plane_obj);
         if (plane_index > UINT32_MAX) return BAD_ARGUMENT;
         struct xsim_surface_plane plane;
-        if (xsim_iosurface_copy_plane(a->surface, (uint32_t)plane_index, &plane)) return BAD_ARGUMENT;
+        if (ensure_cached_state(a) || xsim_iosurface_copy_plane(a->surface, (uint32_t)plane_index, &plane))
+            return BAD_ARGUMENT;
         if (reply) {
             struct xsim_plane_state ps;
-            xsim_plane_state_fill(&ps, &plane);
+            xsim_plane_state_fill(&ps, &plane, a->cached_memory.pixel_offset);
             xpc_dictionary_set_data(reply, "PlaneState", &ps, sizeof(ps));
         }
         return 0;

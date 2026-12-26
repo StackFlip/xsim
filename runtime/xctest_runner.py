@@ -1615,7 +1615,8 @@ def _artifacts(state: Path, root: Path, case: TestOutcome, ident: str, raw: str)
         else:
             (folder / "screenshot.png").write_bytes(image)
             names.append("screenshot.png")
-        snapshot = json.loads(unix_get(sock, "/a11y/snapshot", 2))
+        # A test that never used accessibility starts it with this snapshot.
+        snapshot = json.loads(unix_get(sock, "/a11y/snapshot", 20))
     except (KeyError, ValueError, OSError) as exc:
         snapshot = {"error": str(exc)}
     (folder / "a11y.json").write_text(json.dumps(snapshot))
