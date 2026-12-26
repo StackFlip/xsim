@@ -265,6 +265,20 @@ void* __bsd_syscall_table[600] = {
         with self.assertRaises(ValueError):
             run_compat_suite.parse_contract_probe_output("no markers")
 
+    def test_png_mixed_filters_and_invalid_rows(self) -> None:
+        unpack = run_compat_suite._unfilter_scanlines
+        for bpp in (3, 4):
+            row = bytes(range(1, bpp * 2 + 1))
+            zeros = bytes(len(row))
+            raw = b"\x04" + zeros + b"\x00" + row + b"\x04" + zeros + b"\x02" + zeros
+            self.assertEqual(unpack(raw, 2, 4, bpp), zeros + row * 3)
+            # A non-zero residual must still go through the predictor.
+            self.assertEqual(unpack(b"\x00" + row + b"\x02" + row, 2, 2, bpp), row + bytes(2 * v for v in row))
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                unpack(raw[:-1], 2, 4, bpp)
+            with self.assertRaisesRegex(ValueError, "unsupported"):
+                unpack(b"\x05" + zeros, 2, 1, bpp)
+
     def test_stdlib_png_metrics_and_grid_mad(self) -> None:
         def make_png(path: Path, rgb: tuple[int, int, int]) -> None:
             w, h = 24, 24
@@ -288,6 +302,7 @@ void* __bsd_syscall_table[600] = {
             make_png(p2, (200, 100, 50))
             m1, g1 = run_compat_suite.analyze_png_metrics(p1, sample_step=4)
             m2, g2 = run_compat_suite.analyze_png_metrics(p2, sample_step=4)
+            self.assertEqual(g2, [(200, 100, 50)] * 36)
             self.assertEqual(m1["nonblack_frac"], 0.0)
             self.assertEqual(m2["nonblack_frac"], 1.0)
             self.assertGreater(run_compat_suite.compute_grid_mad(g1, g2), 100.0)
@@ -296,7 +311,7 @@ void* __bsd_syscall_table[600] = {
         from runtime import frame_receiver
 
         w, h = 64, 100
-        stride = w * 4
+        stride = w * 4 + 12
         size = stride * h
         slot_cap = (size + 4095) & ~4095
 
@@ -341,10 +356,22 @@ void* __bsd_syscall_table[600] = {
             self.assertEqual(grey[0]["seq"], 1)
 
             write_shm(shm_path, seq=2, color_band=True)
-            colorful = run_compat_suite.read_shm_frame_metrics(shm_path, sample_step=4)
+            with mock.patch.object(os, "pread", wraps=os.pread) as reads:
+                colorful = run_compat_suite.read_shm_frame_metrics(shm_path, sample_step=4)
+            self.assertEqual(sum(call.args[1] for call in reads.call_args_list), 25 * w * 4 + 8)
             assert colorful is not None
             self.assertGreater(float(colorful[0]["icon_band_color_frac"]), 0.5)
             self.assertGreater(run_compat_suite.compute_grid_mad(grey[1], colorful[1]), 5.0)
+            pread = os.pread
+
+            def advance(fd: int, count: int, offset: int) -> bytes:
+                return struct.pack("<Q", 3) if offset == 24 else pread(fd, count, offset)
+
+            with mock.patch.object(os, "pread", side_effect=advance):
+                self.assertIsNone(run_compat_suite.read_shm_frame_metrics(shm_path))
+            with shm_path.open("r+b") as stream:
+                stream.truncate(frame_receiver.XSIM_FRAME_SHM_HEADER_SIZE + size - 1)
+            self.assertIsNone(run_compat_suite.read_shm_frame_metrics(shm_path))
 
     def test_ensure_device_data_and_deferred_daemon_set(self) -> None:
         expected_core = {

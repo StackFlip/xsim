@@ -974,6 +974,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 input_socket=in_sock,
                 output_dir=out_dir,
             )
+            encode = self.enterContext(mock.patch.object(frame_receiver, "encode_png", wraps=frame_receiver.encode_png))
             srv.start()
             try:
                 slot_cap = 4096
@@ -1041,6 +1042,11 @@ class RuntimeUnitTests(unittest.TestCase):
             finally:
                 srv.stop()
 
+            self.assertEqual(encode.call_count, 2)
+            frames = out_dir / "frames"
+            latest = (frames / "latest.png").read_bytes()
+            self.assertEqual((frames / "frame-0001-seq1.png").read_bytes(), latest)
+            self.assertEqual((frames / "frame-home-seq1.png").read_bytes(), latest)
             timeline = json.loads((out_dir / "frames-timeline.json").read_text())
             self.assertEqual(timeline["frame_count"], 2)
             self.assertEqual(timeline["shm_frames"], 1)

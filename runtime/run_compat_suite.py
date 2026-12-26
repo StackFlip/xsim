@@ -281,19 +281,29 @@ def _unfilter_scanlines(raw: bytes, width: int, height: int, bpp: int) -> bytear
         raise ValueError(f"truncated PNG IDAT stream ({len(raw)} < {expected_len})")
     out = bytearray(height * stride)
     pos = 0
+    zero_row = bytes(stride)
     for y in range(height):
         filt = raw[pos]
         pos += 1
         row_out = y * stride
         prev_out = (y - 1) * stride
+        # NoFilter stores the row verbatim. Zero residuals for Up or Paeth
+        # reproduce the previous row (for Paeth, left equals upper left).
+        if filt == 0:
+            out[row_out : row_out + stride] = raw[pos : pos + stride]
+            pos += stride
+            continue
+        if filt in (2, 4) and raw.startswith(zero_row, pos):
+            if y:
+                out[row_out : row_out + stride] = out[prev_out:row_out]
+            pos += stride
+            continue
         for x in range(stride):
             val = raw[pos + x]
             left = out[row_out + x - bpp] if x >= bpp else 0
             up = out[prev_out + x] if y > 0 else 0
             up_left = out[prev_out + x - bpp] if (y > 0 and x >= bpp) else 0
-            if filt == 0:
-                recon = val
-            elif filt == 1:
+            if filt == 1:
                 recon = (val + left) & 0xFF
             elif filt == 2:
                 recon = (val + up) & 0xFF
@@ -339,9 +349,15 @@ def analyze_png_metrics(
 
     bpp = 3 if color_type == 2 else 4
     decompressed = zlib.decompress(b"".join(idat_parts))
-    pixels = _unfilter_scanlines(decompressed, width, height, bpp)
-
     stride = width * bpp
+    # For an entirely unfiltered screenshot sample the IDAT buffer directly.
+    row_bytes = stride + 1
+    if len(decompressed) == height * row_bytes and not any(decompressed[::row_bytes]):
+        pixels = memoryview(decompressed)[1:]
+        stride = row_bytes
+    else:
+        pixels = memoryview(_unfilter_scanlines(decompressed, width, height, bpp))
+
     nonblack = 0
     luma_sum = 0.0
     grid: list[tuple[int, int, int]] = []
@@ -425,15 +441,13 @@ def _is_app_open_frame(
     return opened, mad
 
 
-def _sample_pixel_buffer(
-    buf: bytes | bytearray | memoryview,
+def _sample_pixel_rows(
+    rows: list[bytes],
     width: int,
     height: int,
-    stride: int,
     pixel_format: int,
     sample_step: int = 16,
 ) -> tuple[dict[str, float | int], list[tuple[int, int, int]]]:
-    mv = memoryview(buf)
     bgra = pixel_format == XSIM_FRAME_BGRA
     bpp = 4
     nonblack = 0
@@ -445,11 +459,11 @@ def _sample_pixel_buffer(
     band_y0 = int(height * 0.30)
     band_y1 = int(height * 0.52)
 
-    for y in range(0, height, sample_step):
-        row = y * stride
+    for row_index, mv in enumerate(rows):
+        y = row_index * sample_step
         in_band = band_y0 <= y <= band_y1
         for x in range(0, width, sample_step):
-            idx = row + x * bpp
+            idx = x * bpp
             if bgra:
                 b, g, r = mv[idx], mv[idx + 1], mv[idx + 2]
             else:
@@ -521,17 +535,25 @@ def read_shm_frame_metrics(
                     or size < stride * height
                 ):
                     return None
-                fh.seek(XSIM_FRAME_SHM_HEADER_SIZE + slot * slot_cap)
-                raw = fh.read(size)
-                if len(raw) != size:
+                # Check even the unsampled tail. Only copy the rows used by the grid.
+                start = XSIM_FRAME_SHM_HEADER_SIZE + slot * slot_cap
+                fd = fh.fileno()
+                if start + size > os.fstat(fd).st_size:
                     return None
-                fh.seek(24)
-                seq_raw = fh.read(8)
+                row_bytes = width * 4
+                rows = []
+                for y in range(0, height, sample_step):
+                    row = os.pread(fd, row_bytes, start + y * stride)
+                    if len(row) != row_bytes:
+                        return None
+                    rows.append(row)
+                # Bypass the initial buffered header read to detect a writer advance.
+                seq_raw = os.pread(fd, 8, 24)
                 if len(seq_raw) != 8 or struct.unpack("<Q", seq_raw)[0] != seq:
                     continue
         except OSError:
             return None
-        metrics, grid = _sample_pixel_buffer(raw, width, height, stride, fmt, sample_step=sample_step)
+        metrics, grid = _sample_pixel_rows(rows, width, height, fmt, sample_step=sample_step)
         metrics["seq"] = int(seq)
         return metrics, grid
     return None
