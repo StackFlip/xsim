@@ -2084,6 +2084,7 @@ mod tests {
         wait_for_slots(&p);
         verify_pixels(&path, 2, 0xbb);
         p.shutdown();
+        drop((p, src, overlay));
         assert!(host.shutdown());
     }
 
@@ -2142,6 +2143,7 @@ mod tests {
         wait_for_slots(&p);
         verify_pixels(&path, 12, 0xaa);
         p.shutdown();
+        drop((p, src, overlay));
         assert!(host.shutdown());
     }
 
@@ -2186,6 +2188,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&signal, &next));
         assert!(!next.0.lock().unwrap().shutdown);
         routes.shutdown_all();
+        drop((a, b, routes, signal, next, src));
         assert!(host.shutdown());
     }
 
@@ -2241,6 +2244,7 @@ mod tests {
         assert_step(&mut presenter, 4, [0, 0, 4, 4], true, 0);
 
         presenter.shutdown();
+        drop((presenter, src_tex));
         assert!(host.shutdown());
     }
 
@@ -2297,6 +2301,7 @@ mod tests {
             presenter.shutdown();
         }
         assert!(path.exists());
+        drop(src);
         assert!(host.shutdown());
     }
 

@@ -1,4 +1,7 @@
 //! Unit and live Vulkan integration tests for `xsim_gpud::backend`.
+//!
+//! Drop test-owned GPU handles before host shutdown. Otherwise device teardown
+//! waits for references that the test itself keeps alive until it returns.
 
 use super::*;
 use crate::wire::{i16_le, u16_le};
@@ -1306,7 +1309,7 @@ fn live_lavapipe_lock_split_pipeline_and_present() {
         .present_iosurface(&src_tex, &present_req)
         .expect("display present");
     assert!(stats.is_full);
-    drop((display, surfaces));
+    drop((src_tex, display, surfaces));
     assert!(host.release_process(pref));
     assert!(host.shutdown());
 }
@@ -1424,6 +1427,7 @@ fn live_lavapipe_lock_split_transfers() {
     let (_, pixels) = VulkanHost::finish_get_bytes(&prep_get).expect("finish get_bytes");
     assert_eq!(&pixels[0..4], &[255, 128, 0, 255]);
     assert!(host.release_process(pref));
+    drop((prep_get, cbs_in, sync_buf, cbs_out, sync_buf_out));
     assert!(host.shutdown());
 }
 
@@ -1558,7 +1562,7 @@ fn live_lavapipe_shared_iosurface_lazy_readback() {
             .is_none()
     );
 
-    drop(surfaces);
+    drop((prep_rb, surfaces));
     assert!(host.release_process(pref));
     assert!(host.shutdown());
 }
@@ -1621,7 +1625,7 @@ fn live_lavapipe_shared_iosurface_lazy_readback_after_texture_delete() {
     VulkanHost::drain_deferred_pipelines_unlocked(&host.sampler_indices_handle(), pending);
     assert!(host.texture_indices.lock().unwrap().free.contains(&idx));
 
-    drop(surfaces);
+    drop((prep_rb, surfaces));
     assert!(host.release_process(pref));
     assert!(host.shutdown());
 }
@@ -1681,7 +1685,7 @@ fn live_lavapipe_shared_iosurface_lazy_readback_after_process_release() {
     VulkanHost::drain_deferred_pipelines_unlocked(&host.sampler_indices_handle(), pending);
     assert!(host.texture_indices.lock().unwrap().free.contains(&idx));
 
-    drop(surfaces);
+    drop((prep_rb, surfaces));
     assert!(host.shutdown());
 }
 
@@ -1726,6 +1730,7 @@ fn live_lavapipe_batch_buffer_sync() {
     );
 
     assert!(host.release_process(pref));
+    drop((cbs, entries));
     assert!(host.shutdown());
 }
 
@@ -1820,6 +1825,7 @@ fn live_lavapipe_selective_in_flight_drains_only_conflicting_buffers() {
     assert_eq!((total_bytes, count), (4, 1));
 
     assert!(host.release_process(pref));
+    drop((cbs_in, buf_in, cbs_batch, entries));
     assert!(host.shutdown());
 }
 
@@ -3028,6 +3034,7 @@ fn live_lavapipe_replace_region_drains_cross_process_iosurface_holders() {
     host.apply_deferred_releases_sync(prep.deferred);
     assert!(host.release_process(proc_a));
     assert!(host.release_process(proc_b));
+    drop((prep.texture, pending));
     assert!(host.shutdown());
 }
 
@@ -3078,5 +3085,6 @@ fn live_lavapipe_present_iosurface_drains_holder_in_flight_cbs() {
     VulkanHost::drain_cbs(&prepared.pending_cbs).expect("drain holder cb");
     host.apply_deferred_releases_sync(prepared.deferred);
     assert!(host.release_process(pref));
+    drop((prepared.src_tex, prepared.pending_cbs));
     assert!(host.shutdown());
 }
