@@ -57,6 +57,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+On shared hosts, use `just check-shared` for the full suite with two build jobs
+and two test threads per test binary. Pass a different positive limit with
+`just check-shared 4`. Run targeted tests while iterating and coordinate one
+full check per final revision. Finish builds before measuring boot or frame
+timings. Reuse the same release binaries for both engines at that revision.
+
+When a live run stalls, capture host CPU pressure and the guest cgroup's
+`memory.pressure`, `memory.events` and `memory.swap.current` before shutdown.
+A zero kill count can coexist with long reclaim stalls. Check these counters
+before repeating the same trial or extending a timeout. Use native runners
+for timing comparisons and keep emulated smoke results separate.
+
 Keep tests offline and deterministic using temporary directories; never touch live
 user state under `~/.local/share/xtoolbox` or `~/.local/share/xsim`.
 
