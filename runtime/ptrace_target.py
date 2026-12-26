@@ -19,8 +19,10 @@ GETREGS, SETREGS, ATTACH, DETACH = 12, 13, 16, 17
 SETOPTIONS, GETEVENTMSG, TRACECLONE, EVENT_CLONE = 0x4200, 0x4201, 8, 3
 GETSIGINFO, SETSIGINFO = 0x4202, 0x4203
 WALL = 0x40000000
-MAX_MEMORY = 16384
+MAX_MEMORY = 1024 * 1024
 MAX_COMMANDS = 1024 * 1024
+MAX_IMAGES = 65536
+IMAGE_INFOS = b"__all_image_info"  # the section of dyld with its list for debuggers
 LINUX = [
     "r15",
     "r14",
@@ -116,6 +118,17 @@ def matches(proc: Path, bundle: str) -> bool:
     return False
 
 
+def by_guest_pid(pid: int, proc: Path = Path("/proc")) -> int | None:
+    """`simctl` names a program by its PID in the simulator, the innermost of its numbers."""
+    for status in proc.glob("[0-9]*/status"):
+        with suppress(OSError):
+            for line in status.read_text(errors="replace").splitlines():
+                name, *numbers = line.split() or [""]
+                if name == "NSpid:" and len(numbers) > 1 and numbers[-1] == str(pid):
+                    return int(status.parent.name)
+    return None
+
+
 def resolve_pid(pid: int | None, bundle_id: str | None) -> int:
     if (pid is not None) == bool(bundle_id):
         raise ValueError("select exactly one pid or bundle id")
@@ -128,6 +141,8 @@ def resolve_pid(pid: int | None, bundle_id: str | None) -> int:
         if len(found) != 1:
             raise LookupError(f"expected one process for {bundle_id}, found {len(found)}")
         pid = found[0]
+    elif pid:
+        pid = by_guest_pid(pid) or pid
     if not pid or pid <= 0 or pid == os.getpid() or not Path(f"/proc/{pid}/task").exists():
         raise ProcessLookupError(f"unavailable process {pid}")
     return pid
@@ -143,6 +158,7 @@ def image_info(base: int, path: str, commands: bytes, *, header_raw: bytes = b""
     clean_path = path.removeprefix("/Volumes/SystemRoot")
     name = clean_path if clean_path.startswith("/") else ""
     img_uuid: str | None = None
+    infos: int | None = None
     segments: list[dict[str, object]] = []
     offset = 0
     while offset + 8 <= len(commands):
@@ -150,7 +166,7 @@ def image_info(base: int, path: str, commands: bytes, *, header_raw: bytes = b""
         if size < 8 or offset + size > len(commands):
             return None
         command = commands[offset : offset + size]
-        if kind == 0xD and size >= 24:  # LC_ID_DYLIB
+        if (kind == 0xD or (kind == 0xE and not name)) and size >= 24:  # LC_ID_DYLIB, LC_ID_DYLINKER
             start = struct.unpack_from("<I", command, 8)[0]
             name = command[start:].split(b"\0", 1)[0].decode(errors="replace") or name
         elif kind == 0x1B and size >= 24:  # LC_UUID
@@ -158,8 +174,12 @@ def image_info(base: int, path: str, commands: bytes, *, header_raw: bytes = b""
         elif kind == 0x19 and size >= 72:  # LC_SEGMENT_64
             segname = command[8:24].split(b"\0", 1)[0].decode(errors="replace")
             vmaddr, vmsize, fileoff, filesize, maxprot, initprot = struct.unpack_from("<4Q2I", command, 24)
-            if fileoff == 0 and filesize:
+            # In the shared cache, `fileoff` counts from the start of the cache.
+            if segname == "__TEXT" or (fileoff == 0 and filesize):
                 slide = (base - vmaddr) % (1 << 64)
+            for at in range(72, size - 79, 80):
+                if command[at : at + 16] == IMAGE_INFOS:
+                    infos = struct.unpack_from("<Q", command, at + 32)[0]
             segments.append(
                 {
                     "name": segname,
@@ -177,6 +197,8 @@ def image_info(base: int, path: str, commands: bytes, *, header_raw: bytes = b""
     out: dict[str, object] = {"name": name, "base_addr": base, "slide": slide, "segments": segments}
     if img_uuid is not None:
         out["uuid"] = img_uuid
+    if infos is not None:
+        out["infos"] = (infos + slide) % (1 << 64)
     if len(header_raw) >= 28:
         magic, cputype, cpusubtype, filetype = struct.unpack_from("<4I", header_raw, 0)
         out["mach_header"] = {
@@ -203,6 +225,7 @@ class PtraceTarget:
         self.exit_code = 0
         self.term_signal = 0
         self.waking = False
+        self.dyld: dict | None = None
 
     def attach(self):
         if platform.machine() != "x86_64":
@@ -294,7 +317,24 @@ class PtraceTarget:
             if addr <= bp < addr + len(data):
                 self.breakpoints[bp] = bytes([data[bp - addr]])
 
-    def images(self) -> list[dict]:
+    def block(self, addr: int, size: int) -> bytes:
+        return b"".join(self.memory(addr + pos, min(size - pos, MAX_MEMORY)) for pos in range(0, size, MAX_MEMORY))
+
+    def text(self, addr: int) -> str:
+        with suppress(OSError, ValueError):
+            raw = self.memory(addr, 1024).split(b"\0", 1)[0]
+            return raw.decode(errors="replace").removeprefix("/Volumes/SystemRoot")
+        return ""
+
+    def image(self, base: int, path: str, room: int = MAX_COMMANDS) -> dict | None:
+        with suppress(OSError, ValueError, struct.error):
+            header = self.memory(base, 32)
+            magic, _, _, _, _, size = struct.unpack_from("<6I", header)
+            if magic == 0xFEEDFACF and size <= min(MAX_COMMANDS, room):
+                return image_info(base, path, self.block(base + 32, size), header_raw=header)
+        return None
+
+    def mapped_images(self) -> list[dict]:
         result = []
         with (self.proc / "maps").open(errors="replace") as maps:
             for line in maps:
@@ -302,16 +342,36 @@ class PtraceTarget:
                 base, end = (int(v, 16) for v in region.split("-"))
                 if perms[0] != "r" or end > 1 << 63:
                     continue
-                with suppress(OSError, ValueError):
-                    header = self.memory(base, 32)
-                    magic, _, _, _, _, size = struct.unpack_from("<6I", header)
-                    if magic != 0xFEEDFACF or size > MAX_COMMANDS or size + 32 > end - base:
-                        continue
-                    commands = b"".join(
-                        self.memory(base + 32 + pos, min(size - pos, MAX_MEMORY)) for pos in range(0, size, MAX_MEMORY)
-                    )
-                    if image := image_info(base, "".join(path), commands, header_raw=header):
-                        result.append(image)
+                if image := self.image(base, "".join(path), end - base - 32):
+                    result.append(image)
+        return result
+
+    def image_infos(self) -> int | None:
+        """The address of dyld's own `dyld_all_image_infos`."""
+        if self.dyld is None:
+            self.dyld = next((image for image in self.mapped_images() if "infos" in image), None)
+        return self.dyld["infos"] if self.dyld else None
+
+    def loaded(self) -> dict[int, int]:
+        """What dyld has loaded: the address of each image and of its path. Empty before dyld wrote its list."""
+        if (infos := self.image_infos()) is None or not self.dyld:
+            return {}
+        with suppress(OSError, ValueError, struct.error):
+            count, array = struct.unpack("<4xIQ", self.memory(infos, 16))
+            if array and count <= MAX_IMAGES:
+                entries = struct.iter_unpack("<3Q", self.block(array, count * 24))
+                return {base: path for base, path, _ in entries} | {self.dyld["base_addr"]: 0}
+        return {}
+
+    def images(self, addresses: list[int] | None = None) -> list[dict]:
+        if not (loaded := self.loaded()):
+            return [img for img in self.mapped_images() if addresses is None or img["base_addr"] in addresses]
+        dyld, result = self.dyld or {}, []
+        for base in loaded if addresses is None else addresses:
+            path = dyld["name"] if base == dyld.get("base_addr") else self.text(loaded.get(base, 0))
+            if image := self.image(base, path):
+                image["name"] = path or image["name"]
+                result.append(image)
         return result
 
     def insert_bp(self, addr: int):
@@ -483,7 +543,11 @@ class PtraceTarget:
             case "write":
                 self.write(req["addr"], bytes.fromhex(req["data"]))
             case "images":
-                return self.images()
+                return self.images(req.get("addresses"))
+            case "image_addresses":
+                return list(self.loaded()) or [image["base_addr"] for image in self.mapped_images()]
+            case "image_infos":
+                return self.image_infos()
             case "insert_bp":
                 self.insert_bp(req["addr"])
             case "remove_bp":

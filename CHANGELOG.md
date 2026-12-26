@@ -24,6 +24,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - `simctl spawn <device> log show` prints the stored messages of apps and of Apple's libraries, and apps can read their own log with `OSLogStore`.
 - `simctl launch` now supports `--console`, `--console-pty`, `--stdout=<path>`, `--stderr=<path>`, `--terminate-running-process`, and `--arch=<arch>`.
 - `simctl launch --wait-for-debugger` starts an app stopped, so that breakpoints work from its first instruction. Attach with `simctl debugserver`. Refresh the runtime to use it.
+- LLDB shows the function names of UIKit and other system libraries, and breakpoints in them work.
 - `xsim doctor --json` names the runtimes that need a refresh in `outdated_runtimes`.
 - `simctl diagnose` collects the logs of your simulators in one archive for a bug report. Look through it before you share it.
 - `simctl rename <device> <name>` renames a simulator, also while it is running, and `simctl appinfo <device> <bundle id>` shows the details of one installed app.

@@ -15,7 +15,7 @@ import time
 import unittest
 from pathlib import Path
 
-from runtime.ptrace_target import PtraceTarget, image_info, matches, resolve_pid
+from runtime.ptrace_target import PtraceTarget, by_guest_pid, image_info, matches, resolve_pid
 
 CHILD = """
 import ctypes as c, mmap, sys, threading, struct
@@ -35,20 +35,46 @@ for line in sys.stdin:
 """
 
 
-# Prints the number, the code and the value of each signal.
+# Prints the number, the code and the value of each signal. `print` refuses to run twice at a time, and a signal can
+# come at any moment.
 SIGNALS = """
-import ctypes as c, signal, time
+import ctypes as c, os, signal, time
 class Action(c.Structure):
     _fields_ = [('handler', c.c_void_p), ('mask', c.c_ulong * 16), ('flags', c.c_int), ('restorer', c.c_void_p)]
 def heard(number, info, _):
-    print(number, c.cast(info, c.POINTER(c.c_int))[2], c.cast(info, c.POINTER(c.c_int))[6], flush=True)
+    fields = c.cast(info, c.POINTER(c.c_int))
+    os.write(1, f'{number} {fields[2]} {fields[6]}\\n'.encode())
 callback = c.CFUNCTYPE(None, c.c_int, c.c_void_p, c.c_void_p)(heard)
 for number in (signal.SIGUSR1, *range(signal.SIGRTMIN, signal.SIGRTMIN + 3)):
     action = Action(c.cast(callback, c.c_void_p).value, (c.c_ulong * 16)(), 4)
     assert c.CDLL(None).sigaction(number, c.byref(action), None) == 0
-print('ready', flush=True)
+os.write(1, b'ready\\n')
 while True:
     time.sleep(0.01)
+"""
+
+# A dyld with its list of two images: one at the start of a mapping, one inside it, as in the shared cache.
+LOADED = """
+import ctypes as c, mmap, struct, sys
+mem = mmap.mmap(-1, 16384, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+at = c.addressof(c.c_char.from_buffer(mem))
+def image(offset, kind, name, link, fileoff, sections=b''):
+    text = struct.pack('<2I16s4Q4I', 0x19, 72, b'__TEXT', link, 4096, fileoff, 4096, 5, 5, 0, 0)
+    data = struct.pack('<2I16s4Q4I', 0x19, 72 + len(sections), b'__DATA', link + 4096, 4096, fileoff + 4096, 4096,
+                       3, 3, len(sections) // 80, 0)
+    path = struct.pack('<6I24s', 13 if kind == 6 else 14, 48, 24, 0, 0, 0, name)
+    commands = text + data + sections + path
+    header = struct.pack('<8I', 0xfeedfacf, 0x1000007, 3, kind, 3, len(commands), 0, 0)
+    mem[offset:offset + 32 + len(commands)] = header + commands
+infos = struct.pack('<16s16s2Q8I', b'__all_image_info', b'__DATA', 8192, 64, *[0] * 8)
+image(0, 7, b'/usr/lib/dyld', 0, 0, infos)
+image(1024, 6, b'@rpath/One', 0x7ff800000000, 0x5000)
+image(2048, 6, b'/two.dylib', 0x1000, 0)
+mem[8192:8208] = struct.pack('<2IQ', 17, 2 if sys.argv[1] == 'list' else 0, at + 9000 if sys.argv[1] == 'list' else 0)
+mem[9000:9048] = struct.pack('<6Q', at + 1024, at + 10000, 0, at + 2048, 0, 0)
+mem[10000:10031] = b'/Volumes/SystemRoot/app/One.app'
+print(at, flush=True)
+sys.stdin.read()
 """
 
 
@@ -122,6 +148,34 @@ class DebuggerTest(unittest.TestCase):
                 self.assertEqual(child.stdout.read(), "world\n" * 3)
             finally:
                 child.kill()
+
+    def loaded(self, state: str) -> tuple[int, PtraceTarget]:
+        child = subprocess.Popen([sys.executable, "-c", LOADED, state], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert child.stdin and child.stdout
+        for close in (child.wait, child.stdout.close, child.kill, child.stdin.close):
+            self.addCleanup(close)
+        at = int(child.stdout.readline())
+        target = PtraceTarget(child.pid)
+        target.attach()
+        self.addCleanup(target.detach)
+        return at, target
+
+    def test_dyld_says_what_is_loaded(self):
+        at, target = self.loaded("list")
+        self.assertEqual(target.request({"op": "image_infos"}), at + 8192)
+        self.assertEqual(target.request({"op": "image_addresses"}), [at + 1024, at + 2048, at])
+        images = {image["name"]: image for image in target.images()}
+        self.assertEqual(set(images), {"/app/One.app", "/two.dylib", "/usr/lib/dyld"})
+        self.assertEqual(images["/two.dylib"]["slide"], at + 2048 - 0x1000)
+        self.assertEqual(images["/app/One.app"]["slide"], (at + 1024 - 0x7FF800000000) % (1 << 64))
+        asked = target.request({"op": "images", "addresses": [at + 2048, 8]})
+        self.assertEqual([image["base_addr"] for image in asked], [at + 2048])
+
+    def test_images_before_dyld_wrote_its_list(self):
+        at, target = self.loaded("early")
+        self.assertEqual(target.request({"op": "image_infos"}), at + 8192)
+        self.assertIn(at, target.request({"op": "image_addresses"}))
+        self.assertEqual(target.images([at])[0]["name"], "/usr/lib/dyld")
 
     def test_clone_and_exit(self):
         code = "import sys,threading;print('ready',flush=True);input();threading.Thread(target=lambda:None).start()"
@@ -240,6 +294,14 @@ class DebuggerTest(unittest.TestCase):
         self.assertIn("unavailable process", json.loads(reply.stdout)["error"])
         with self.assertRaises(ValueError):
             resolve_pid(1, "ambiguous")
+
+    def test_finds_a_program_by_its_pid_in_the_simulator(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for pid, numbers in {5015: "5015", 5149: "5149\t5015", 6000: "6000\t7"}.items():
+                (Path(tmp) / str(pid)).mkdir()
+                (Path(tmp) / str(pid) / "status").write_text(f"Name:\thi\nNSpid:\t{numbers}\n")
+            self.assertEqual(by_guest_pid(5015, Path(tmp)), 5149)
+            self.assertIsNone(by_guest_pid(6000, Path(tmp)))
 
     def test_matches_volumes_systemroot_and_extracts_macho_metadata(self):
         import plistlib

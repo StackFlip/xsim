@@ -621,6 +621,15 @@ fn x86_register_schema_xml_threads_and_memory() {
     for invalid in ["G00", "P11=dead", "Hgff", "M100,2:00", "p18"] {
         assert!(target.handle_command(invalid).starts_with('E'));
     }
+    // LLDB asks for as much as we announce, and reads on when an answer is shorter.
+    assert!(
+        target
+            .handle_command("qSupported")
+            .starts_with("PacketSize=40000;")
+    );
+    target.write_memory_slice(0x10_0000, &vec![7; 0x4_0000]);
+    let long = target.handle_command("m100000,3fff0");
+    assert_eq!(long.len(), 0x3_fffe);
     assert_eq!(target.handle_command("vCont?"), "vCont;c;C;s;S");
     for command in ["vCont;s:1", "vCont;C1e:1;c", "vCont;S1e:1;c", "C1e", "S1e"] {
         assert!(target.handle_command(command).starts_with("T05"));
@@ -675,6 +684,15 @@ fn process_info_uses_hex_cputype_and_dynamic_libraries_include_macho_metadata() 
     assert_eq!(
         parsed["images"][0]["uuid"],
         "00112233-4455-6677-8899-AABBCCDDEEFF"
+    );
+    // LLDB first asks for the addresses alone.
+    let brief = target.handle_command(
+        "jGetLoadedDynamicLibrariesInfos:{\"fetch_all_solibs\":true,\"report_load_commands\":false}",
+    );
+    let brief: Value = serde_json::from_str(&brief).unwrap();
+    assert_eq!(
+        brief["images"][0],
+        serde_json::json!({"load_address": 0x1_8000_0000_u64})
     );
     let filtered =
         target.handle_command("jGetLoadedDynamicLibrariesInfos:{\"solib_addresses\":[1]}");
