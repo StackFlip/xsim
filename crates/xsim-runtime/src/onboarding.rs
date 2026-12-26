@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -165,27 +167,116 @@ pub fn probe_host_engines() -> EngineProbe {
 /// Probe locally available upstream OCI engines using caller-supplied environment overrides.
 #[must_use]
 pub fn probe_host_engines_with_env(env_vars: &BTreeMap<String, String>) -> EngineProbe {
-    let podman_available = probe_engine_command(ContainerEngine::Podman, "--version", env_vars);
-    let docker_daemon_reachable = probe_engine_command(ContainerEngine::Docker, "info", env_vars);
-    EngineProbe {
-        podman_available,
-        docker_daemon_reachable,
+    diagnose_engines(env_vars, ProbeScope::All).availability()
+}
+
+/// Match the simctl engine deadline, leaving headroom for slow daemon startup.
+const ENGINE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// JSON reports need both results. Text only needs the active engine or selection.
+#[derive(Debug, Clone, Copy)]
+pub enum ProbeScope {
+    All,
+    Only(ContainerEngine),
+    PreferPodman,
+}
+
+/// Keep diagnostics alongside the two stable availability booleans.
+/// A skipped engine has no confirmed availability.
+#[derive(Debug)]
+pub struct EngineDiagnostics {
+    pub podman: Result<bool, String>,
+    pub docker: Result<bool, String>,
+}
+
+impl EngineDiagnostics {
+    #[must_use]
+    pub fn availability(&self) -> EngineProbe {
+        EngineProbe {
+            podman_available: self.podman == Ok(true),
+            docker_daemon_reachable: self.docker == Ok(true),
+        }
     }
+
+    #[must_use]
+    pub fn warning(&self) -> Option<String> {
+        match (&self.podman, &self.docker) {
+            (Err(p), Err(d)) => Some(format!("{p}; {d}")),
+            (Err(e), _) | (_, Err(e)) => Some(e.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Probe both engines concurrently when a report requires both answers.
+#[must_use]
+pub fn diagnose_engines(env: &BTreeMap<String, String>, scope: ProbeScope) -> EngineDiagnostics {
+    use ContainerEngine::{Docker, Podman};
+
+    let podman = || probe_engine_command(Podman, "--version", env, ENGINE_TIMEOUT);
+    let docker = || probe_engine_command(Docker, "info", env, ENGINE_TIMEOUT);
+    let (podman, docker) = match scope {
+        ProbeScope::All => std::thread::scope(|threads| {
+            let worker = threads.spawn(docker);
+            let result = podman();
+            (
+                result,
+                worker
+                    .join()
+                    .unwrap_or_else(|_| Err("docker probe thread failed".to_owned())),
+            )
+        }),
+        ProbeScope::Only(Podman) => (podman(), Ok(false)),
+        ProbeScope::Only(Docker) => (Ok(false), docker()),
+        ProbeScope::PreferPodman => match podman() {
+            Ok(false) => (Ok(false), docker()),
+            result => (result, Ok(false)),
+        },
+    };
+    EngineDiagnostics { podman, docker }
 }
 
 fn probe_engine_command(
     engine: ContainerEngine,
     subcommand: &str,
     env_vars: &BTreeMap<String, String>,
-) -> bool {
-    let prog = resolve_engine_prog(engine, env_vars);
-    let mut cmd = Command::new(prog);
-    cmd.arg(subcommand)
+    timeout: Duration,
+) -> Result<bool, String> {
+    let mut cmd = Command::new(resolve_engine_prog(engine, env_vars));
+    cmd.arg(subcommand);
+    apply_env_map(&mut cmd, env_vars);
+    match spawn_probe(&mut cmd) {
+        Ok(child) => probe_status(child, engine, timeout),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("spawn {}: {e}", engine.as_str())),
+    }
+}
+
+fn spawn_probe(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    cmd.process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    apply_env_map(&mut cmd, env_vars);
-    cmd.status().is_ok_and(|st| st.success())
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+fn probe_status(
+    child: std::process::Child,
+    engine: ContainerEngine,
+    timeout: Duration,
+) -> Result<bool, String> {
+    crate::supervisor::monitor_child(
+        child,
+        || timeout,
+        || {
+            Err(format!(
+                "{} probe timed out after {timeout:?}",
+                engine.as_str()
+            ))
+        },
+    )
+    .map(|out| out.status.success())
+    .map_err(|err| err.trim_end().to_owned())
 }
 
 /// Check whether `image_ref` is already present in `engine`'s local store.
@@ -208,13 +299,9 @@ pub fn check_oci_image_present(
         }
     }
     apply_env_map(&mut cmd, env_vars);
-    let status = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| format!("spawn `{}` failed: {e}", prog.display()))?;
-    Ok(status.success())
+    let child =
+        spawn_probe(&mut cmd).map_err(|e| format!("spawn `{}` failed: {e}", prog.display()))?;
+    probe_status(child, engine, ENGINE_TIMEOUT)
 }
 
 /// Ensure `image_ref` exists locally, pulling via `<engine> pull` with streamed `stderr` progress if missing.
@@ -437,6 +524,77 @@ mod tests {
             parse_mountinfo_fs_type(sample, Path::new("/var/store2/xsim")),
             Some("ext4".to_owned())
         );
+    }
+
+    #[test]
+    fn engine_probes_distinguish_slow_success_failure_and_missing() {
+        let root = PathBuf::from(format!("/tmp/xrt-probes-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let env = BTreeMap::from([("PATH".to_owned(), root.display().to_string())]);
+        let podman = root.join("podman");
+        fs::write(&podman, "#!/bin/sh\nexec /bin/sleep 0.02\n").unwrap();
+        crate::test_support::make_executable(&podman).unwrap();
+        let missing = diagnose_engines(&env, ProbeScope::All);
+        assert_eq!(missing.podman, Ok(true));
+        assert_eq!(missing.docker, Ok(false));
+
+        let docker = root.join("docker");
+        fs::write(&docker, "#!/bin/sh\n: > \"$PATH/ran\"\nexit 17\n").unwrap();
+        crate::test_support::make_executable(&docker).unwrap();
+        assert!(
+            diagnose_engines(&env, ProbeScope::PreferPodman)
+                .availability()
+                .podman_available
+        );
+        assert!(!root.join("ran").exists());
+        let failing = diagnose_engines(&env, ProbeScope::Only(ContainerEngine::Docker));
+        assert_eq!(failing.docker, Ok(false));
+        assert!(root.join("ran").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn timeout_reaps_engine_and_stops_its_silent_descendant() {
+        let root = PathBuf::from(format!("/tmp/xrt-hung-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let env = BTreeMap::from([("PATH".to_owned(), root.display().to_string())]);
+        let docker = root.join("docker");
+        fs::write(
+            &docker,
+            r#"#!/bin/sh
+echo $$ > "$PATH/leader"
+trap '' TERM
+/bin/sleep 30 &
+echo $! > "$PATH/child"
+wait
+"#,
+        )
+        .unwrap();
+        crate::test_support::make_executable(&docker).unwrap();
+        let err = probe_engine_command(
+            ContainerEngine::Docker,
+            "info",
+            &env,
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        assert!(err.contains("docker probe timed out"), "{err}");
+        let stat = |name| {
+            let pid = fs::read_to_string(root.join(name)).unwrap();
+            Path::new("/proc").join(pid.trim()).join("stat")
+        };
+        assert!(!stat("leader").exists());
+        let child = stat("child");
+        // The system reaper may briefly retain the orphan as a zombie.
+        let stopped = std::time::Instant::now();
+        while let Ok(line) = fs::read_to_string(&child) {
+            if line.contains(") Z ") {
+                break;
+            }
+            assert!(stopped.elapsed() < Duration::from_secs(2), "{line}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
