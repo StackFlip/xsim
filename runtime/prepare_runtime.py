@@ -108,6 +108,8 @@ DYLD_CACHES = {
 ENTITLEMENTS_MAGIC = b"XSIM_ENTITLEMENTS_V1\n"
 SLOT5_MAGIC = 0xFADE7171
 SLOT7_MAGIC = 0xFADE7172
+# A refresh reuses both indexes. When a change to their builder alters the contents,
+# also raise the version in their headers or refreshed runtimes keep the old ones.
 INO_INDEX_MAGIC = b"XSIMINO1"
 INO_INDEX_HEADER_FMT = "<8sIIQQQ"
 INO_INDEX_RECORD_FMT = "<QII"
