@@ -6,6 +6,16 @@ on:
   pull_request:
     branches: [main]
 
+# Only newer commits on the same PR supersede a running check.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Keep source locations in backtraces. CI never needs debugger variable data.
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   check:
     runs-on: blacksmith-8vcpu-ubuntu-2404
@@ -22,4 +32,22 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             just vulkan-tools mesa-vulkan-drivers zstd dpkg podman clang-19 lld-19 llvm-19 openssl
       - run: cargo fetch --locked
+      # The pinned Cargo keeps each dependency's fingerprints and outputs
+      # together. Leave workspace crates, incremental data and tests out.
+      - name: Restore compiled Rust dependencies
+        id: rust-deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            target/debug/build
+            !target/debug/build/xsim-*/**
+          key: rust-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '**/Cargo.toml', '.github/workflows/ci.yml') }}
       - run: just check
+      - name: Save compiled Rust dependencies after a successful main build
+        if: github.event_name == 'push' && steps.rust-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            target/debug/build
+            !target/debug/build/xsim-*/**
+          key: ${{ steps.rust-deps.outputs.cache-primary-key }}
