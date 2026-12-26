@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 def _tool(name: str) -> str:
-    for candidate in (f"{name}-19", f"/usr/lib/llvm-19/bin/{name}", name):
+    for candidate in (f"{name}-21", f"/usr/lib/llvm-21/bin/{name}", name):
         if path := shutil.which(candidate):
             return path
     raise FileNotFoundError(f"Missing LLVM tool {name}")

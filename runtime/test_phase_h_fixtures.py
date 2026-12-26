@@ -147,7 +147,7 @@ int main(void) {
             root = Path(tmp)
             src, exe = root / "check.c", root / "check"
             src.write_text(harness)
-            clang = shutil.which("clang-19") or "/usr/lib/llvm-19/bin/clang-19"
+            clang = shutil.which("clang-21") or "/usr/lib/llvm-21/bin/clang-21"
             subprocess.run(
                 [clang, "-std=c11", "-ffreestanding", "-fblocks", "-I", SOURCE.parent, src, "-o", exe],
                 check=True,

@@ -330,7 +330,7 @@ sha256 = "b97b93ace956e5d6d05367d30db0d0d89a47cb6b03671a25d62d3b2ac8f0c33c"
 [[files]]
 path = "kernel/sim_kernel_init.c"
 group = "kernel"
-sha256 = "02c2d0b1d3fdff1efb931aade41d72f8c9764ed5acac9b4ee15dcab4c933bde9"
+sha256 = "f3a11caaf174d582ed14e7dc49ae60011da48c4fd664cdbdcac4ca7c5f031fe6"
 
 [[files]]
 path = "kernel/xpc_shmem.c"
