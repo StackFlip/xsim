@@ -704,6 +704,18 @@ def _stress_stop_wait() -> None:
 
 
 class RuntimeUnitTests(unittest.TestCase):
+    def test_bridge_tool_prefers_versioned_llvm_and_respects_explicit_bin_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            for name in ("ld64.lld", "ld64.lld-21", "llvm-objdump"):
+                tool = directory / name
+                tool.touch(mode=0o755)
+            with mock.patch.dict(os.environ, {"PATH": tmp, "XSIM_LLVM_BIN_DIR": tmp}):
+                self.assertEqual(prepare_runtime.bridge_tool("ld64.lld"), str(directory / "ld64.lld-21"))
+                self.assertEqual(prepare_runtime.bridge_tool("llvm-objdump"), str(directory / "llvm-objdump"))
+                with self.assertRaises(FileNotFoundError):
+                    prepare_runtime.bridge_tool("clang")
+
     """Offline tests covering preparation, frame protocol, boot staging, and hygiene."""
 
     def test_macho_trampoline_and_platform_rewrite(self) -> None:
@@ -1078,7 +1090,7 @@ class RuntimeUnitTests(unittest.TestCase):
         def tool(args: list[str], *, check: bool) -> None:
             self.assertTrue(check)
             target = Path(args[args.index("-o") + 1])
-            if args[0] == "clang-19":
+            if args[0] == "clang-21":
                 self.assertIn(f"--target={arch}-apple-ios26.4-simulator", args)
                 self.assertIn(str(REPO_ROOT / "adapters/display/a11y_host_sim.c"), args)
                 for flag in (
@@ -1130,7 +1142,7 @@ class RuntimeUnitTests(unittest.TestCase):
             target.write_bytes(b"fixture")
 
         with (
-            mock.patch.object(prepare_runtime, "find_llvm_tool", side_effect=["clang-19", "ld64.lld"]),
+            mock.patch.object(prepare_runtime, "find_llvm_tool", side_effect=["clang-21", "ld64.lld"]),
             mock.patch.object(prepare_runtime.subprocess, "run", side_effect=tool) as run,
         ):
             info = prepare_runtime.compile_a11y_host_bridge(output, "26.4", arch=arch)

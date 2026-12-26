@@ -129,6 +129,17 @@ def find_llvm_tool(preferred_names: Sequence[str], fallback_paths: Sequence[str]
     raise FileNotFoundError(f"Required LLVM tool not found: {list(preferred_names)}")
 
 
+def bridge_tool(name: str) -> str:
+    """Prefer LLVM 21 even if PATH also contains an older, unversioned linker."""
+    explicit = os.environ.get("XSIM_LLVM_BIN_DIR", "").strip()
+    if explicit:
+        return find_llvm_tool((str(Path(explicit) / f"{name}-21"), str(Path(explicit) / name)))
+    candidates = (f"{name}-21", f"/usr/lib/llvm-21/bin/{name}")
+    if name == "ld64.lld":
+        candidates += (name,)
+    return find_llvm_tool(candidates)
+
+
 def make_tree_readonly(root: Path) -> None:
     """Recursively clear write bits on regular files and directories without following symlinks."""
     for dirpath, _, filenames in os.walk(root, topdown=False, followlinks=False):
@@ -1198,9 +1209,9 @@ def build_per_runtime_bridges(
     arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile the two runtime-bound Mach-O adapters (`libsystem_sim_kernel.dylib` & `XsimBootstrapSpawn.dylib`)."""
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
-    objdump = find_llvm_tool(("llvm-objdump-19",), ("/usr/lib/llvm-19/bin/llvm-objdump-19",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
+    objdump = bridge_tool("llvm-objdump")
 
     if clean_dir:
         _reset_bridges_dir(bridges_dir)
@@ -1391,7 +1402,7 @@ def pkg_config_flags(package: str) -> list[str]:
 
 def compile_iokit_power_bridge(output_path: Path) -> dict[str, object]:
     """Compile the host IOKit power delay-inhibitor bridge from `adapters/kernel/iokit_power_bridge.c`."""
-    cc = shutil.which("cc") or find_llvm_tool(("clang", "clang-19", "gcc"))
+    cc = shutil.which("cc") or find_llvm_tool(("clang", "clang-21", "gcc"))
     kernel_dir = REPO_ROOT / "adapters" / "kernel"
     src = kernel_dir / "iokit_power_bridge.c"
     if not src.is_file():
@@ -1426,8 +1437,8 @@ def compile_spawn_stdio_bridge(
     arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile opt-in iOS-simulator stdio capture dylib from `adapters/display/spawn_stdio_sim.c`."""
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     src = REPO_ROOT / "adapters" / "display" / "spawn_stdio_sim.c"
     if not src.is_file():
         raise FileNotFoundError(f"Missing spawn_stdio_sim source: {src}")
@@ -1503,8 +1514,8 @@ def compile_indigo_input_bridge(
     arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile host Mach-O `indigo-input-bridge` from `adapters/display/indigo_input_bridge.c`."""
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     adapters_display = REPO_ROOT / "adapters" / "display"
     sources: tuple[tuple[Path, tuple[str, ...]], ...] = (
         (adapters_display / "indigo_input_bridge.c", ()),
@@ -1590,8 +1601,8 @@ def compile_screen_server_bridge(
 
 
 def _compile_display_server(source: str, output_path: Path, sysroot_dir: Path, *, arch: str) -> dict[str, object]:
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     adapters_display = REPO_ROOT / "adapters" / "display"
     sources: tuple[Path, ...] = (
         adapters_display / source,
@@ -1700,8 +1711,8 @@ def compile_fast_fs_bridge(
     arch: str = "x86_64",
 ) -> dict[str, object]:
     """Build `XsimFastFsSim.dylib` (realpath$DARWIN_EXTSN fast path) for simulator processes."""
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     src = REPO_ROOT / "adapters" / "kernel" / "realpath_fast_sim.c"
     if not src.is_file():
         raise FileNotFoundError(f"Missing realpath_fast_sim source: {src}")
@@ -1789,8 +1800,8 @@ def compile_a11y_host_bridge(
     """Build the live accessibility bridge against libSystem alone."""
     if arch not in ("x86_64", "arm64"):
         raise ValueError(f"Unsupported simulator architecture: {arch}")
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     src = REPO_ROOT / "adapters" / "display" / "a11y_host_sim.c"
     if not src.is_file():
         raise FileNotFoundError(f"Missing a11y_host_sim source: {src}")
@@ -2039,8 +2050,8 @@ def _compile_ios_library(
     """Compile display adapters into one library that iOS loads by its path. `imports` lists the functions of iOS."""
     if arch not in ("x86_64", "arm64"):
         raise ValueError(f"Unsupported simulator architecture: {arch}")
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
         work = Path(tmp)
@@ -2109,8 +2120,8 @@ def compile_audio_host_bridge(
     arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile iOS-simulator CoreAudio HAL interpose dylib from `adapters/display/audio_host_sim.c`."""
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     src = REPO_ROOT / "adapters" / "display" / "audio_host_sim.c"
     if not src.is_file():
         raise FileNotFoundError(f"Missing audio_host_sim source: {src}")
@@ -2460,8 +2471,8 @@ def compile_appctl_bridge(
             file=sys.stderr,
         )
         return None
-    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
-    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    clang = bridge_tool("clang")
+    lld = bridge_tool("ld64.lld")
     src = REPO_ROOT / "runtime" / "xsim_appctl.m"
     if not src.is_file():
         raise FileNotFoundError(f"Missing xsim_appctl source: {src}")

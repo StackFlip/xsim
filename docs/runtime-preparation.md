@@ -12,7 +12,7 @@ for the distinction between universal and Arm-only runtimes.
 The preparation image built from this tree can generate a **signature catalog**
 from the DMG's signed executables. It needs no third download or previous runtime.
 The currently pinned preview image lacks this capability. It requires a trusted
-catalog for the exact runtime, host Python 3 and LLVM 19.
+catalog for the exact runtime, host Python 3 and LLVM 21.
 
 For an existing prepared directory, use `xsim simctl runtime add /path/to/prepared`.
 The directory must have a `prepared-manifest.json` and a valid runtime root.
@@ -158,7 +158,7 @@ invoking user, holds no capabilities itself and can mount the DMG only
 through the image's setuid `fusermount3`, which that option disables.
 The second generates the catalog when requested,
 extracts CoreSimulator and runs the compiler without FUSE, using
-the image's own Darling libraries and LLVM 19, the packaged Linux power bridge,
+the image's own Darling libraries and LLVM 21, the packaged Linux power bridge,
 and read-only inputs. Neither receives an engine socket. Only the new staging
 directory is writable on the host. The worker never relabels original inputs.
 On SELinux systems the container must already have read access to those files.
@@ -180,7 +180,7 @@ profile, capability limits and user mapping still apply. Preparation workers
 keep their normal SELinux confinement.
 
 Older images, including the unchanged preview pin, still require host Python 3
-and LLVM 19. The compatibility helper and adapter sources ship under
+and LLVM 21. The compatibility helper and adapter sources ship under
 `share/xsim`. The CLI runs the helper automatically. Building the host packages
 requires a C compiler, pkg-config and libsystemd development headers.
 The host power bridge uses libsystemd at runtime.
