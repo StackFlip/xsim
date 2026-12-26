@@ -648,6 +648,13 @@ impl FrameStore {
         (current.shm_gen == read.shm_gen && current.shm_path == read.shm_path).then_some(())
     }
 
+    pub(crate) fn frame_black_stats(&self, display_id: u32) -> Option<FrameBlackStats> {
+        let (_, entry) = self.screenshot_source(display_id, true)?;
+        let mut scratch = Vec::new();
+        let view = self.screenshot_view(display_id, &entry, &mut scratch)?;
+        sample_black_stats(view)
+    }
+
     pub(crate) fn screenshot_png(
         &self,
         display_id: u32,
@@ -1066,6 +1073,10 @@ pub fn sample_frame_black_halves(frame: &RawFrame) -> Option<(u8, u8)> {
 /// Sample pure-black pixel percentages (`0..=100`) for halves, rounded bezel corners, and edge strips.
 #[must_use]
 pub fn sample_frame_black_stats(frame: &RawFrame) -> Option<FrameBlackStats> {
+    sample_black_stats(frame.as_view())
+}
+
+fn sample_black_stats(frame: FrameView<'_>) -> Option<FrameBlackStats> {
     let w = usize::try_from(frame.width).ok()?;
     let h = usize::try_from(frame.height).ok()?;
     let stride = usize::try_from(frame.bytes_per_row).ok()?;
@@ -1076,10 +1087,10 @@ pub fn sample_frame_black_stats(frame: &RawFrame) -> Option<FrameBlackStats> {
         return None;
     }
     let half_h = h / 2;
-    let top = sample_box_black_pct(&frame.pixels, stride, (0, w), (0, half_h), 16)?;
-    let bottom = sample_box_black_pct(&frame.pixels, stride, (0, w), (half_h, h), 16)?;
-    let corners = sample_corners_black_pct(&frame.pixels, stride, w, h)?;
-    let edge_max = sample_edge_max_black_pct(&frame.pixels, stride, w, h)?;
+    let top = sample_box_black_pct(frame.pixels, stride, (0, w), (0, half_h), 16)?;
+    let bottom = sample_box_black_pct(frame.pixels, stride, (0, w), (half_h, h), 16)?;
+    let corners = sample_corners_black_pct(frame.pixels, stride, w, h)?;
+    let edge_max = sample_edge_max_black_pct(frame.pixels, stride, w, h)?;
     Some(FrameBlackStats {
         top,
         bottom,
@@ -1394,6 +1405,33 @@ mod tests {
         publish_test_slot(&file, 9, 9);
         slot_meta(&path, 9).read_pixels(&mut pixels).unwrap();
         assert_eq!(pixels, [9; 256]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn health_stats_use_only_valid_slots_on_the_requested_display() {
+        let path = PathBuf::from(format!("/tmp/xsim-health-{}.shm", std::process::id()));
+        let store = FrameStore::new();
+        let mut backing = test_ring_header(4096, 6, 0, 32).to_vec();
+        backing.resize(64 + 4096, 0);
+        std::fs::write(&path, &backing).unwrap();
+        let meta = ShmSlotMeta {
+            payload_len: 4096,
+            width: 32,
+            height: 32,
+            bytes_per_row: 128,
+            ..slot_meta(&path, 6)
+        };
+        store.publish_shm_slot_display(2, meta, 0);
+        assert_eq!(store.frame_black_stats(0), None);
+        let stats = store.frame_black_stats(2).unwrap();
+        assert_eq!((stats.top, stats.bottom), (100, 100));
+        assert_eq!(
+            Some(stats),
+            sample_frame_black_stats(&store.latest_for_display(2).unwrap())
+        );
+        std::fs::write(&path, test_ring_header(4096, 9, 0, 32)).unwrap();
+        assert_eq!(store.frame_black_stats(2), None);
         std::fs::remove_file(path).unwrap();
     }
 

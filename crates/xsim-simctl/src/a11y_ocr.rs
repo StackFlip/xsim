@@ -2,6 +2,7 @@
 //! Pure-Rust PNG decoder, WCAG 2.1 pixel contrast estimator, and bitmap OCR engine.
 
 use std::io::Cursor;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -339,7 +340,7 @@ pub fn glyph_bitmap_5x7(ch: char) -> Option<[u8; 7]> {
 const MAX_OCR_PNG_DIM: u32 = 8192;
 const MAX_OCR_PNG_BYTES: usize = 128 * 1024 * 1024;
 
-fn check_ocr_dimensions(width: u32, height: u32) -> Result<(), String> {
+pub(crate) fn check_ocr_dimensions(width: u32, height: u32) -> Result<(), String> {
     if !(1..=MAX_OCR_PNG_DIM).contains(&width) || !(1..=MAX_OCR_PNG_DIM).contains(&height) {
         return Err(format!("invalid OCR PNG dimensions: {width}x{height}"));
     }
@@ -379,11 +380,12 @@ pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<RgbaImage, String> {
     reader
         .finish()
         .map_err(|err| format!("decode PNG trailer: {err}"))?;
-    let bytes = raw
-        .get(..info.buffer_size())
-        .ok_or_else(|| "truncated PNG frame output".to_owned())?;
     check_ocr_dimensions(info.width, info.height)?;
-    let pixels = convert_to_rgba8(bytes, info.color_type, info.width, info.height)?;
+    if info.buffer_size() > raw.len() {
+        return Err("truncated PNG frame output".to_owned());
+    }
+    raw.truncate(info.buffer_size());
+    let pixels = convert_to_rgba8(raw, info.color_type, info.width, info.height)?;
     Ok(RgbaImage {
         width: info.width,
         height: info.height,
@@ -392,7 +394,7 @@ pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<RgbaImage, String> {
 }
 
 fn convert_to_rgba8(
-    bytes: &[u8],
+    bytes: Vec<u8>,
     color_type: png::ColorType,
     width: u32,
     height: u32,
@@ -401,15 +403,12 @@ fn convert_to_rgba8(
         .ok()
         .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
         .ok_or_else(|| "PNG dimension overflow".to_owned())?;
-    let mut out = Vec::with_capacity(pixel_count.saturating_mul(4));
+    let mut out = Vec::new();
+    if color_type != png::ColorType::Rgba {
+        out.reserve_exact(pixel_count.saturating_mul(4));
+    }
     match color_type {
-        png::ColorType::Rgba => {
-            let need = pixel_count.saturating_mul(4);
-            let slice = bytes
-                .get(..need)
-                .ok_or_else(|| "incomplete RGBA PNG buffer".to_owned())?;
-            out.extend_from_slice(slice);
-        }
+        png::ColorType::Rgba => out = bytes,
         png::ColorType::Rgb => {
             for px in bytes.as_chunks::<3>().0.iter().take(pixel_count) {
                 out.extend_from_slice(&[px[0], px[1], px[2], 255]);
@@ -449,9 +448,16 @@ pub fn srgb_channel_linear(channel: u8) -> f64 {
 /// Compute ITU-R BT.709 relative luminance (`0.0..=1.0`) per WCAG 2.1.
 #[must_use]
 pub fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
-    0.2126 * srgb_channel_linear(r)
-        + 0.7152 * srgb_channel_linear(g)
-        + 0.0722 * srgb_channel_linear(b)
+    static LINEAR: LazyLock<[f64; 256]> = LazyLock::new(|| {
+        let mut table = [0.0; 256];
+        for (slot, byte) in table.iter_mut().zip(0..=u8::MAX) {
+            *slot = srgb_channel_linear(byte);
+        }
+        table
+    });
+    let table = &*LINEAR;
+    let linear = |channel: u8| table.get(usize::from(channel)).copied().unwrap_or_default();
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
 }
 
 /// Compute WCAG 2.1 contrast ratio (`1.0..=21.0`) from two relative luminances.
@@ -484,29 +490,37 @@ pub fn estimate_region_contrast(img: &RgbaImage, bounds: BoundsPx) -> Option<f64
     let x1 = bounds.x.saturating_add(bounds.width).min(img.width);
     let y1 = bounds.y.saturating_add(bounds.height).min(img.height);
     let mut border_lums = Vec::new();
-    let mut all_lums = Vec::new();
+    let mut sample = |x, y| {
+        if let Some((r, g, b)) = pixel_rgb(img, x, y) {
+            border_lums.push(relative_luminance(r, g, b));
+        }
+    };
+    for y in bounds.y..y1 {
+        if y == bounds.y || y + 1 == y1 {
+            for x in bounds.x..x1 {
+                sample(x, y);
+            }
+        } else {
+            sample(bounds.x, y);
+            if x1 - bounds.x > 1 {
+                sample(x1 - 1, y);
+            }
+        }
+    }
+    let bg_lum = median_f64(&mut border_lums)?;
+    let mut best_fg = bg_lum;
+    let mut best_delta = 0.0_f64;
+    // Visit in raster order to keep the first foreground pixel on ties.
     for y in bounds.y..y1 {
         for x in bounds.x..x1 {
             if let Some((r, g, b)) = pixel_rgb(img, x, y) {
                 let lum = relative_luminance(r, g, b);
-                all_lums.push(lum);
-                if x == bounds.x || x + 1 == x1 || y == bounds.y || y + 1 == y1 {
-                    border_lums.push(lum);
+                let delta = (lum - bg_lum).abs();
+                if delta > best_delta {
+                    best_delta = delta;
+                    best_fg = lum;
                 }
             }
-        }
-    }
-    if all_lums.is_empty() {
-        return None;
-    }
-    let bg_lum = median_f64(&mut border_lums).unwrap_or(0.5);
-    let mut best_fg = bg_lum;
-    let mut best_delta = 0.0_f64;
-    for lum in &all_lums {
-        let delta = (*lum - bg_lum).abs();
-        if delta > best_delta {
-            best_delta = delta;
-            best_fg = *lum;
         }
     }
     Some(contrast_ratio_from_luminance(best_fg, bg_lum))
@@ -516,8 +530,8 @@ fn median_f64(values: &mut [f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    values.sort_by(f64::total_cmp);
-    values.get(values.len() / 2).copied()
+    let (_, median, _) = values.select_nth_unstable_by(values.len() / 2, f64::total_cmp);
+    Some(*median)
 }
 
 /// Extract horizontal and column-segmented OCR text regions across an RGBA image.
@@ -588,22 +602,22 @@ fn binarize_region_mask(img: &RgbaImage, x0: u32, y0: u32, width: usize, height:
         .enumerate()
         .max_by_key(|&(_, count)| count)
         .map_or(255_u8, |(idx, _)| u8::try_from(idx).unwrap_or(255));
-    let mut diffs = Vec::with_capacity(lum.len());
-    for &y8 in &lum {
-        diffs.push(y8.abs_diff(bg));
-    }
-    let thresh = otsu_diff_threshold(&diffs).max(28);
-    diffs.into_iter().map(|d| u8::from(d >= thresh)).collect()
-}
-
-fn otsu_diff_threshold(diffs: &[u8]) -> u8 {
-    let mut hist = [0_u32; 256];
-    for &d in diffs {
-        if let Some(slot) = hist.get_mut(usize::from(d)) {
-            *slot = slot.saturating_add(1);
+    // Each luminance bin contributes to exactly one distance from the background.
+    let mut distances = [0_u32; 256];
+    for (value, count) in (0..=u8::MAX).zip(hist) {
+        if let Some(slot) = distances.get_mut(usize::from(value.abs_diff(bg))) {
+            *slot = slot.saturating_add(count);
         }
     }
-    let total = u32::try_from(diffs.len()).unwrap_or(u32::MAX).max(1);
+    let thresh = otsu_diff_threshold(&distances, lum.len()).max(28);
+    for value in &mut lum {
+        *value = u8::from(value.abs_diff(bg) >= thresh);
+    }
+    lum
+}
+
+fn otsu_diff_threshold(hist: &[u32; 256], count: usize) -> u8 {
+    let total = u32::try_from(count).unwrap_or(u32::MAX).max(1);
     let total_sum: f64 = hist
         .iter()
         .enumerate()
@@ -979,4 +993,80 @@ fn median_usize(values: &[usize]) -> usize {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
     sorted.get(sorted.len() / 2).copied().unwrap_or(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_decode_keeps_the_allocation_and_checks_size() -> Result<(), String> {
+        let rgba = vec![1, 2, 3, 4];
+        let original = rgba.as_ptr();
+        let decoded = convert_to_rgba8(rgba, png::ColorType::Rgba, 1, 1)?;
+        assert_eq!(decoded.as_ptr(), original);
+        assert!(convert_to_rgba8(vec![0; 3], png::ColorType::Rgba, 1, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn clipped_regions_match_a_full_scan() {
+        let pixels = (0..=u8::MAX).flat_map(|v| [v, v, v, 255]).collect();
+        let img = RgbaImage {
+            width: 16,
+            height: 16,
+            pixels,
+        };
+        for (x, y) in [(0, 0), (15, 0), (0, 15), (15, 15)] {
+            let bounds = BoundsPx {
+                x,
+                y,
+                width: 16,
+                height: 16,
+            };
+            let mut border = Vec::new();
+            let mut all = Vec::new();
+            let coords = (y..16).flat_map(|py| (x..16).map(move |px| (px, py)));
+            for (px, py) in coords {
+                let (r, g, b) = pixel_rgb(&img, px, py).unwrap();
+                let lum = 0.2126 * srgb_channel_linear(r)
+                    + 0.7152 * srgb_channel_linear(g)
+                    + 0.0722 * srgb_channel_linear(b);
+                all.push(lum);
+                if px == x || px == 15 || py == y || py == 15 {
+                    border.push(lum);
+                }
+            }
+            border.sort_by(f64::total_cmp);
+            let bg = border.get(border.len() / 2).copied().unwrap_or_default();
+            let fg = all.into_iter().fold(bg, |best, v| {
+                if (v - bg).abs() > (best - bg).abs() {
+                    v
+                } else {
+                    best
+                }
+            });
+            assert_eq!(
+                estimate_region_contrast(&img, bounds),
+                Some(contrast_ratio_from_luminance(fg, bg))
+            );
+        }
+    }
+
+    #[test]
+    fn mask_combines_distances_on_either_side_of_the_background() {
+        let pixels = [128, 128, 128, 126, 130, 30, 226]
+            .into_iter()
+            .flat_map(|v| [v, v, v, 255])
+            .collect();
+        let img = RgbaImage {
+            width: 7,
+            height: 1,
+            pixels,
+        };
+        assert_eq!(
+            binarize_region_mask(&img, 0, 0, 7, 1),
+            [0, 0, 0, 0, 0, 1, 1]
+        );
+    }
 }

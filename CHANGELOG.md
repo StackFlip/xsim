@@ -44,6 +44,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 
 ### Changed
 
+- Coordinate taps avoid capturing a screenshot when the simulator reports its display size, and accessibility audits and rotation checks use less memory.
 - Fresh simulators reach the Home screen faster.
 - Each app and iOS service starts with about a quarter less processor time, and a whole boot uses about 8% less. Refresh the runtime to use it.
 - `simctl bootstatus` returns about 1 second sooner, because the services that start after the Home screen now start at the same time.
