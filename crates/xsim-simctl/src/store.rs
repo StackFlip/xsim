@@ -1,5 +1,6 @@
 //! Persistent `simctl` device registry (`device_set.json`), runtime resolution, and app bundle lookup.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write as _};
@@ -582,34 +583,84 @@ fn scan_app_dir(
 /// Resolve the real `containermanagerd` UUID data container when present, else `<bundle_id>`.
 #[must_use]
 pub fn find_data_container_dir(device_data_dir: &Path, target_bundle_id: &str) -> PathBuf {
-    let data_root = device_data_dir
-        .join("Containers")
-        .join("Data")
-        .join("Application");
-    if let Ok(entries) = fs::read_dir(&data_root) {
-        let mut candidates: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        candidates.sort();
-        for dir in candidates {
-            if data_container_matches_id(&dir, target_bundle_id) {
-                return dir;
-            }
-        }
-    }
-    data_root.join(target_bundle_id)
+    DataContainers::new(device_data_dir).resolve(target_bundle_id)
 }
 
-fn data_container_matches_id(container_dir: &Path, target_bundle_id: &str) -> bool {
+/// One listing's sorted scan. Stop at the first match and retain earlier entries for later apps.
+pub(crate) struct DataContainers<'a> {
+    pub(crate) device_data_dir: &'a Path,
+    root: PathBuf,
+    modified: Option<SystemTime>,
+    remaining: std::vec::IntoIter<PathBuf>,
+    by_id: HashMap<String, PathBuf>,
+}
+
+impl<'a> DataContainers<'a> {
+    pub(crate) fn new(device_data_dir: &'a Path) -> Self {
+        Self {
+            device_data_dir,
+            root: device_data_dir.join("Containers/Data/Application"),
+            modified: None,
+            remaining: Vec::new().into_iter(),
+            by_id: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn resolve(&mut self, bundle_id: &str) -> PathBuf {
+        // An install or uninstall can change the sorted candidates between apps.
+        let modified = fs::metadata(&self.root).and_then(|m| m.modified()).ok();
+        if self.modified.is_none() || self.modified != modified {
+            let Ok(entries) = fs::read_dir(&self.root) else {
+                return self.root.join(bundle_id);
+            };
+            let mut dirs: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+            dirs.sort();
+            self.remaining = dirs.into_iter();
+            self.by_id.clear();
+            self.modified = modified;
+        }
+        if let Some(dir) = self.by_id.get(bundle_id) {
+            return dir.clone();
+        }
+        for dir in self.remaining.by_ref() {
+            if let Some(id) = data_container_id(&dir) {
+                let matched = id == bundle_id;
+                let first = self.by_id.entry(id).or_insert(dir);
+                if matched {
+                    return first.clone();
+                }
+            }
+        }
+        self.root.join(bundle_id)
+    }
+}
+
+fn data_container_id(container_dir: &Path) -> Option<String> {
     let meta = container_dir.join(".com.apple.mobile_container_manager.metadata.plist");
     if !meta.is_file() {
-        return false;
+        return None;
     }
-    let Ok(val) = plist::Value::from_file(&meta) else {
-        return false;
+    let plist::Value::Dictionary(mut dict) = read_app_plist(&meta).ok()? else {
+        return None;
     };
-    val.as_dictionary()
-        .and_then(|d| d.get("MCMMetadataIdentifier"))
-        .and_then(plist::Value::as_string)
-        == Some(target_bundle_id)
+    dict.remove("MCMMetadataIdentifier")?.into_string()
+}
+
+/// Binary plists seek between objects. Keep those seeks in memory for small app metadata.
+pub(crate) fn read_app_plist(path: &Path) -> Result<plist::Value, plist::Error> {
+    const MAX_BUFFER_BYTES: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_BUFFER_BYTES)
+        && let Ok(file) = File::open(path)
+        && file
+            .take(MAX_BUFFER_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+        && bytes.len() as u64 <= MAX_BUFFER_BYTES
+    {
+        return plist::Value::from_reader(std::io::Cursor::new(bytes));
+    }
+    plist::Value::from_file(path)
 }
 
 /// Read `CFBundleIdentifier` and `CFBundleExecutable` from `<app_dir>/Info.plist` (binary or XML).
@@ -618,7 +669,7 @@ fn data_container_matches_id(container_dir: &Path, target_bundle_id: &str) -> bo
 /// Returns an error string when `Info.plist` is missing or lacks required bundle keys.
 pub fn read_bundle_plist(app_dir: &Path) -> Result<(String, String), String> {
     let info_path = app_dir.join("Info.plist");
-    let val = plist::Value::from_file(&info_path)
+    let val = read_app_plist(&info_path)
         .map_err(|e| format!("read plist `{}` failed: {e}", info_path.display()))?;
     let dict = val
         .as_dictionary()
@@ -747,6 +798,41 @@ mod tests {
             data_dir.join("Containers/Data/Application/dev.stackflip.Missing")
         );
         assert!(fs::remove_dir_all(&data_dir).is_ok());
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "isolated temporary test fixture")]
+    fn listing_reuses_sorted_matches_and_refreshes_after_container_changes() {
+        let data = std::env::temp_dir().join(generate_uuid_v4_upper().unwrap());
+        let root = data.join("Containers/Data/Application");
+        let metadata = ".com.apple.mobile_container_manager.metadata.plist";
+        for name in ["b", "c", "d", "e", "f"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        fs::write(root.join("b").join(metadata), b"broken").unwrap();
+        for (name, id) in [("d", "one"), ("e", "one"), ("f", "two")] {
+            let mut dict = plist::Dictionary::new();
+            dict.insert("MCMMetadataIdentifier".into(), id.into());
+            plist::Value::Dictionary(dict)
+                .to_file_xml(root.join(name).join(metadata))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("e"), root.join("a")).unwrap();
+        let mut index = DataContainers::new(&data);
+        assert_eq!(index.resolve("one"), root.join("a"));
+        assert_eq!(index.remaining.len(), 5);
+        assert_eq!(index.resolve("two"), root.join("f"));
+        assert_eq!(index.resolve("one"), root.join("a"));
+        assert_eq!(index.resolve("absent"), root.join("absent"));
+        assert_eq!(index.remaining.len(), 0);
+
+        // Force distinct timestamps even on filesystems with coarse clocks.
+        fs::remove_file(root.join("a")).unwrap();
+        File::open(&root).unwrap().set_modified(UNIX_EPOCH).unwrap();
+        assert_eq!(index.resolve("one"), root.join("d"));
+        fs::rename(root.join("e"), root.join("a")).unwrap();
+        assert_eq!(index.resolve("one"), root.join("a"));
+        fs::remove_dir_all(data).unwrap();
     }
 
     #[test]

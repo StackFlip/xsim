@@ -9,13 +9,16 @@ At-load only: no continuous memory integrity or AMFI authorization is claimed.
 import base64
 import datetime as dt
 import hashlib
-import json
+import multiprocessing
 import os
 import stat
 import struct
+import sys
 import time
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
 from functools import cache
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
@@ -51,8 +54,9 @@ def read_regular(path, limit=512 * 1024 * 1024):
 
 def executable(path, arch="x86_64"):
     """Inventory MH_EXECUTE even if its format later proves unsupported."""
-    with path.open("rb") as f:
-        head = f.read(4096)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        head = read_header(fd, 4096)
         if head[:4] == b"\xca\xfe\xba\xbe" and len(head) >= 8:
             count = struct.unpack_from(">I", head, 4)[0]
             if not 0 < count <= 32 or 8 + 20 * count > len(head):
@@ -60,10 +64,23 @@ def executable(path, arch="x86_64"):
             for i in range(count):
                 cpu, _, offset, _, _ = struct.unpack_from(">5I", head, 8 + 20 * i)
                 if cpu == v.CPU_TYPES[arch]:
-                    f.seek(offset)
-                    head = f.read(16)
+                    os.lseek(fd, offset, os.SEEK_SET)
+                    head = read_header(fd, 16)
                     break
         return len(head) >= 16 and head[:4] == b"\xcf\xfa\xed\xfe" and struct.unpack_from("<I", head, 12)[0] == 2
+    finally:
+        os.close(fd)
+
+
+def read_header(fd, size):
+    # A short read need not be EOF, even on a regular file.
+    data = os.read(fd, size)
+    while data and len(data) < size:
+        more = os.read(fd, size - len(data))
+        if not more:
+            break
+        data += more
+    return data
 
 
 def components(path, root):
@@ -196,8 +213,181 @@ def pinned_root(image, arch="x86_64"):
     return roots[0]
 
 
-def fail_inventory(error):
-    raise error
+# Bound both queued path names and images being verified. Run larger images
+# alone so parallelism cannot multiply the 512 MiB read limit.
+MAX_WORKERS = 8
+PROBE_BATCH = 256
+PARALLEL_IMAGE_LIMIT = 16 * 1024 * 1024
+
+
+def worker_count():
+    # Account for quotas inherited from visible cgroup v2 ancestors.
+    mount = Path("/sys/fs/cgroup")
+    try:
+        count = min(MAX_WORKERS, len(os.sched_getaffinity(0)))
+        group = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::"))
+        current = mount / os.path.normpath(group).lstrip("/")
+        while current.is_relative_to(mount):
+            try:
+                quota, period = (current / "cpu.max").read_text().split()
+                if quota != "max":
+                    count = min(count, max(1, int(quota) // int(period)))
+            except FileNotFoundError:
+                pass
+            current = current.parent
+    except (OSError, StopIteration, ValueError, ZeroDivisionError) as error:
+        print(f"Cannot determine CPU quota ({error}), verifying serially", file=sys.stderr)
+        return 1
+    return count
+
+
+def regular_files(root):
+    """Match sorted os.walk order without following links or statting every leaf."""
+    stack = [os.fspath(root)]
+    while stack:
+        with os.scandir(stack.pop()) as entries:
+            found = sorted(entries, key=lambda entry: entry.name)
+        yield from (entry.path for entry in found if entry.is_file(follow_symlinks=False))
+        stack.extend(entry.path for entry in reversed(found) if entry.is_dir(follow_symlinks=False))
+
+
+def ordered_paths(root):
+    # Preserve the first failing path even when traversal reads ahead into
+    # an inaccessible directory before older probes and images finish.
+    try:
+        yield from regular_files(root)
+    except OSError as error:
+        yield error
+
+
+def probe(paths, root, arch):
+    found = []
+    for path in paths:
+        if isinstance(path, OSError):
+            return found, path
+        try:
+            if executable(path, arch):
+                st = os.stat(path)
+                found.append((Path(path), (st.st_dev, st.st_ino), st.st_size))
+        except (OSError, ValueError) as error:
+            return found, ValueError(f"Cannot inventory {Path(path).relative_to(root)}: {error}")
+    return found, None
+
+
+def inspect_image(path, root, root_der, arch):
+    try:
+        image = read_regular(path)
+        row: dict[str, Any] = dict(path=str(path.relative_to(root)), image_sha256=sha(image), file_size=len(image))
+        row.update(verify(image, root_der, components(path, root), arch))
+        sections = {}
+        if row["verdict"] == "ACCEPT":
+            checks = row["checks"]
+            sl = checks["slice"]
+            sections = extract_entitlement_sections(
+                image[sl["offset"] : sl["offset"] + sl["size"]], checks["codedirectory"]["code_limit"]
+            )
+        return row, sections
+    except (OSError, ValueError) as error:
+        raise ValueError(f"Cannot inventory {path.relative_to(root)}: {error}") from error
+
+
+def candidates(root, arch, pool, workers):
+    pending = deque()
+    for batch in batched(ordered_paths(root), PROBE_BATCH):
+        if pool is None:
+            yield probe(batch, root, arch)
+        else:
+            pending.append(pool.submit(probe, batch, root, arch))
+            if len(pending) >= 2 * workers:
+                yield pending.popleft().result()
+    while pending:
+        yield pending.popleft().result()
+
+
+def inventory(root, root_der, arch, pool, workers):
+    # Both queues drain in input order. Only the first hard link determines
+    # bundle metadata, even when its aliases fall in different probe batches.
+    images = deque()
+    seen = set()
+    for batch, error in candidates(root, arch, pool, workers):
+        for path, key, size in batch:
+            if key in seen:
+                continue
+            seen.add(key)
+            if pool and size <= PARALLEL_IMAGE_LIMIT:
+                images.append(pool.submit(inspect_image, path, root, root_der, arch))
+                if len(images) >= 2 * workers:
+                    yield images.popleft().result()
+            else:
+                while images:
+                    yield images.popleft().result()
+                yield inspect_image(path, root, root_der, arch)
+        if error:
+            while images:
+                yield images.popleft().result()
+            raise error
+    while images:
+        yield images.popleft().result()
+
+
+def records(root, root_der, arch):
+    workers = worker_count()
+    pool = None
+    if workers > 1:
+        # prepare_worker is single-threaded. Fork inherits the checked policy
+        # and isolated import path without a fork server or writable temp dir.
+        try:
+            pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork"))
+        except (OSError, NotImplementedError) as error:
+            print(f"Cannot create catalog pool ({error}), verifying serially", file=sys.stderr)
+    if pool is None:
+        yield from inventory(root, root_der, arch, None, 1)
+    else:
+        with pool:
+            yield from inventory(root, root_der, arch, pool, workers)
+
+
+def pack_sources(row, secs, add_blob):
+    c = row["checks"]
+    code_limit = c["codedirectory"]["code_limit"]
+    blobs = c["catalog_payload"]["blobs"]
+    sources_meta = {}
+    row_spans = []
+    for slot_key, field_name, magic in (("5", "slot5", 0xFADE7171), ("7", "slot7", 0xFADE7172)):
+        if slot_key in blobs:
+            raw = base64.b64decode(blobs[slot_key])
+            if len(raw) >= 8 and struct.unpack_from(">II", raw, 0) == (magic, len(raw)):
+                off, length, digest = add_blob(raw)
+                sources_meta[field_name] = dict(offset=off, length=length, sha256=digest)
+                row_spans.append((off, length, digest))
+            else:
+                sources_meta[field_name] = None
+                row_spans.append((0, 0, "-"))
+        else:
+            sources_meta[field_name] = None
+            row_spans.append((0, 0, "-"))
+
+    for sec_key in ("sec_xml", "sec_der"):
+        sec = secs.get(sec_key)
+        if sec is not None:
+            off, length, digest = add_blob(sec["data"])
+            sources_meta[sec_key] = dict(
+                segment=sec["segment"],
+                section=sec["section"],
+                sect_offset=sec["sect_offset"],
+                sect_size=sec["sect_size"],
+                code_limit=code_limit,
+                offset=off,
+                length=length,
+                sha256=digest,
+            )
+            row_spans.append((off, length, digest))
+        else:
+            sources_meta[sec_key] = None
+            row_spans.append((0, 0, "-"))
+
+    row["entitlement_sources"] = sources_meta
+    return row_spans
 
 
 def prepare(root, output, arch="x86_64"):
@@ -213,7 +403,7 @@ def prepare(root, output, arch="x86_64"):
     if launchd.resolve() != launchd or not launchd.is_file():
         raise ValueError("Missing regular launchd_sim in read-only runtime")
     root_der = pinned_root(read_regular(launchd), arch)
-    rows, seen = [], set()
+    rows = []
     pack_body = bytearray()
     blob_index = {}
     verdict_shas = []
@@ -230,72 +420,18 @@ def prepare(root, output, arch="x86_64"):
             blob_index[digest] = (off, length)
         return off, length, digest
 
-    for directory, dirs, files in os.walk(root, onerror=fail_inventory):
-        dirs.sort()
-        for name in sorted(files):
-            path = Path(directory) / name
+    for row, secs in records(root, root_der, arch):
+        if row["verdict"] == "ACCEPT":
+            verdict_shas.append(sha(v.canonical(row)))
             try:
-                if not stat.S_ISREG(path.lstat().st_mode) or not executable(path, arch):
-                    continue
-                st = path.stat()
-                key = (st.st_dev, st.st_ino)
-                if key in seen:
-                    continue
-                seen.add(key)
-                image = read_regular(path)
-                row: dict[str, Any] = dict(
-                    path=str(path.relative_to(root)), image_sha256=sha(image), file_size=len(image)
-                )
-                row.update(verify(image, root_der, components(path, root), arch))
-                if row["verdict"] == "ACCEPT":
-                    verdict_shas.append(sha(v.canonical(row)))
-                    c = row["checks"]
-                    sl = c["slice"]
-                    code_limit = c["codedirectory"]["code_limit"]
-                    blobs = c["catalog_payload"]["blobs"]
-                    slice_bytes = image[sl["offset"] : sl["offset"] + sl["size"]]
-                    secs = extract_entitlement_sections(slice_bytes, code_limit)
+                entitlement_spans.append(pack_sources(row, secs, add_blob))
+            except (OSError, ValueError) as error:
+                raise ValueError(f"Cannot inventory {row['path']}: {error}") from error
+        rows.append(row)
+    return write_catalog(root, output, policy, started, root_der, rows, pack_body, verdict_shas, entitlement_spans)
 
-                    sources_meta = {}
-                    row_spans = []
-                    for slot_key, field_name, magic in (("5", "slot5", 0xFADE7171), ("7", "slot7", 0xFADE7172)):
-                        if slot_key in blobs:
-                            raw = base64.b64decode(blobs[slot_key])
-                            if len(raw) >= 8 and struct.unpack_from(">II", raw, 0) == (magic, len(raw)):
-                                off, length, digest = add_blob(raw)
-                                sources_meta[field_name] = dict(offset=off, length=length, sha256=digest)
-                                row_spans.append((off, length, digest))
-                            else:
-                                sources_meta[field_name] = None
-                                row_spans.append((0, 0, "-"))
-                        else:
-                            sources_meta[field_name] = None
-                            row_spans.append((0, 0, "-"))
 
-                    for sec_key in ("sec_xml", "sec_der"):
-                        sec = secs.get(sec_key)
-                        if sec is not None:
-                            off, length, digest = add_blob(sec["data"])
-                            sources_meta[sec_key] = dict(
-                                segment=sec["segment"],
-                                section=sec["section"],
-                                sect_offset=sec["sect_offset"],
-                                sect_size=sec["sect_size"],
-                                code_limit=code_limit,
-                                offset=off,
-                                length=length,
-                                sha256=digest,
-                            )
-                            row_spans.append((off, length, digest))
-                        else:
-                            sources_meta[sec_key] = None
-                            row_spans.append((0, 0, "-"))
-
-                    row["entitlement_sources"] = sources_meta
-                    entitlement_spans.append(row_spans)
-                rows.append(row)
-            except (OSError, ValueError) as e:
-                raise ValueError(f"Cannot inventory {path.relative_to(root)}: {e}") from e
+def write_catalog(root, output, policy, started, root_der, rows, pack_body, verdict_shas, entitlement_spans):
     accepted = {r["path"] for r in rows if r["verdict"] == "ACCEPT"}
     if "sbin/launchd_sim" not in accepted or not any(p.endswith("/SpringBoard.app/SpringBoard") for p in accepted):
         raise ValueError("Catalog validation did not accept both launchd_sim and SpringBoard")
@@ -314,7 +450,7 @@ def prepare(root, output, arch="x86_64"):
         counts=dict(counts),
         elapsed_seconds=time.monotonic() - started,
     )
-    payload = json.dumps(catalog, sort_keys=True, indent=2).encode() + b"\n"
+    payload = v.canonical(catalog) + b"\n"
     (output / "catalog.json").write_bytes(payload)
     catalog_sha = sha(payload)
     entitlements_bytes = ENTITLEMENTS_MAGIC + catalog_sha.encode("ascii") + b"\n" + bytes(pack_body)

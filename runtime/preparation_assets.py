@@ -5,6 +5,7 @@ from pathlib import Path
 MODULES = (
     "__init__.py",
     "prepare_worker.py",
+    "catalog_refresh.py",
     "prepare_runtime.py",
     "common.py",
     "coresim_archive.py",

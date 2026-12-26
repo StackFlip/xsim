@@ -72,30 +72,15 @@ fn rebuild(
         return Err("a refresh needs unpacked runtime files".to_owned());
     };
 
-    // A cache from an older version. One outside the runtime belongs to somebody else.
-    if let Some(cache) = plan.dyld_cache_dir.as_ref().filter(|c| c.starts_with(dest)) {
-        match cache_order::order_installed(cache) {
-            Ok(false) => {}
-            Ok(true) => on_progress("Ordered the shared library cache, so programs start faster."),
-            Err(error) => {
-                on_progress(&format!(
-                    "The shared library cache keeps its order: {error}"
-                ));
-            }
-        }
-    }
     let staging = make_staging_dir(parent, "refresh")?;
     let mut guard = StagingGuard::arm(staging.clone());
     on_progress(&format!(
         "Refreshing runtime iOS {} ({}) for {}...",
         installed.runtime_version, installed.runtime_build, input.image
     ));
-    run_image_worker(
-        plan,
-        &add_input(input, files, parent),
-        &staging,
-        on_progress,
-    )?;
+    let request = add_input(input, files, parent);
+    let plan = &renew_cache(plan, &request, dest, installed, &staging, on_progress);
+    run_image_worker(plan, &request, &staging, Some(dest), on_progress)?;
     if !files.starts_with(dest) {
         let receipt = staging.join(MANIFEST);
         let mounted = Path::new("/output").join(RUNTIME_ROOT);
@@ -122,6 +107,46 @@ fn rebuild(
         refreshed.runtime_version, refreshed.runtime_build
     ));
     Ok(refreshed)
+}
+
+/// Bring the cache of the runtime up to date. One outside the runtime belongs to somebody else.
+///
+/// Whatever fails here, the installed cache still works.
+fn renew_cache(
+    plan: &DmgPreflightPlan,
+    input: &RuntimeAddInput<'_>,
+    dest: &Path,
+    installed: &PreparedRuntimeManifest,
+    staging: &Path,
+    on_progress: &mut dyn FnMut(&str),
+) -> DmgPreflightPlan {
+    let mut plan = plan.clone();
+    let Some(cache) = plan.dyld_cache_dir.clone().filter(|c| c.starts_with(dest)) else {
+        return plan;
+    };
+    if let Some(builder) = &plan.cache_builder
+        && dyld_cache::has_other_host_libraries(&plan, input, installed)
+    {
+        let files = input.path;
+        match dyld_cache::build_shared_cache(&plan, input, files, builder, staging, on_progress) {
+            Ok(cache) => {
+                plan.dyld_cache_dir = Some(cache);
+                return plan;
+            }
+            Err(error) => on_progress(&format!(
+                "The shared library cache stays as it is, so programs start slower than they could: {error}"
+            )),
+        }
+    }
+    // The cache of an older version.
+    match cache_order::order_installed(&cache) {
+        Ok(false) => {}
+        Ok(true) => on_progress("Ordered the shared library cache, so programs start faster."),
+        Err(error) => on_progress(&format!(
+            "The shared library cache keeps its order: {error}"
+        )),
+    }
+    plan
 }
 
 fn plan_refresh(
@@ -316,6 +341,9 @@ for flag, value in zip(sys.argv, sys.argv[1:]):
     if flag == "-v":
         source, target, mode = value.split(":")
         mounts[target] = (pathlib.Path(source), mode)
+if "host-libraries" in sys.argv:
+    answer = pathlib.Path(__file__).with_name("host-libraries")
+    sys.exit(print(answer.read_text()) if answer.exists() else 2)
 if "dyld-cache" in sys.argv:
     root, mode = mounts["/ios-mount"]
     assert mode == "ro" and mounts["/var/lib/xsim/sim-resources"][1] == "ro"
@@ -327,6 +355,7 @@ out = mounts["/output"][0]
 root, mode = mounts["/output/RuntimeRoot"]
 assert mode == "ro" and "unpack" not in sys.argv and "/dev/fuse" not in sys.argv
 assert "--generate-catalog" in sys.argv
+assert mounts["/input/previous"][1] == "ro" and "XSIM_REFRESH=1" in sys.argv
 if (root / "fail").exists():
     sys.exit("worker failed")
 for name in ["overlay/usr/lib/system/libsystem_sim_kernel.dylib", "bridges/iokit-power-bridge",
@@ -536,6 +565,54 @@ if "/input/dyld" not in mounts:
         assert_eq!(cache, f.dest.join("dyld-cache"));
         assert!(cache.join("built").is_file());
         assert!(dyld_cache::complete_resources(&builder).is_some());
+    }
+
+    #[test]
+    fn refresh_renews_the_shared_cache_for_other_libraries_of_the_image() {
+        let mut f = fixture("refresh-renew");
+        let cache = f.dest.join("dyld-cache");
+        let builder = f.dest.join(dyld_cache::RESOURCES_DIR);
+        fs::create_dir(&builder).unwrap();
+        for name in dyld_cache::BUILDER_FILES {
+            fs::write(builder.join(name), b"x").unwrap();
+        }
+        let expected = f.dest.join("expected.json");
+        let mut new: serde_json::Value =
+            serde_json::from_slice(&fs::read(&expected).unwrap()).unwrap();
+        let kernel = "/usr/lib/system/libsystem_kernel.dylib";
+        new["dyld_cache"]["host_libraries"] =
+            json!({ kernel: { "inode": 7, "mtime": 8, "uuid": "ab" } });
+        let new = new.to_string();
+        let refresh = |f: &Fixture| {
+            fs::write(&expected, &new).unwrap();
+            let mut messages = Vec::new();
+            let refreshed = f.run_with(&mut |line| messages.push(line.to_owned()));
+            assert_eq!(refreshed.unwrap().dyld_cache.unwrap().path, cache);
+            assert_eq!(f.siblings(), 1);
+            (cache.join("built").exists(), messages.join("\n"))
+        };
+        // An older image cannot say what it has.
+        f.plan.cache_builder = Some(builder);
+        assert!(!refresh(&f).0);
+        let answer = f.base.join("bin/host-libraries");
+        fs::write(&answer, json!({ kernel: "ab" }).to_string()).unwrap();
+        // The manifest of the last refresh names the same library.
+        assert!(!refresh(&f).0);
+
+        fs::write(&answer, json!({ kernel: "cd" }).to_string()).unwrap();
+        // A failed build keeps the installed cache.
+        let files = f.dest.join(RUNTIME_ROOT);
+        fs::set_permissions(&files, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(files.join("no-cache"), b"").unwrap();
+        fs::write(cache.join("old"), b"").unwrap();
+        let (built, messages) = refresh(&f);
+        assert!(!built && cache.join("old").exists());
+        assert!(messages.contains("stays as it is") && messages.contains("cache failed"));
+        fs::remove_file(files.join("no-cache")).unwrap();
+        assert!(refresh(&f).0 && !cache.join("old").exists());
+        fs::remove_file(cache.join("built")).unwrap();
+        f.plan.cache_builder = None;
+        assert!(!refresh(&f).0);
     }
 
     #[test]

@@ -35,6 +35,7 @@ use xsim_runtime::{
 };
 
 use crate::device_types::has_60hz_screen;
+use crate::ipa::PreparedInstallApp;
 use crate::runtime_cmd::check_pinned_platform;
 use crate::store::{
     DeviceLayout, FileLock, SessionRecord, StoredDevice, device_layout, generate_uuid_v4_upper,
@@ -44,7 +45,9 @@ use crate::store::{
 // Allow ten seconds beyond the maximum guest launch watchdog.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(910);
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(8);
-// Podman can spend ten seconds stopping the container before removal.
+// Give the guest the same shutdown window during rollback as during stop.
+const GUEST_STOP_SECS: &str = "3";
+// Leave room for engine cleanup after the guest exits.
 const ENGINE_RM_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const GPUD_SHUTDOWN_GRACE: Duration = Duration::from_millis(6500);
@@ -386,6 +389,8 @@ pub fn probe_serve_health_with_frame_stats(sock_path: &Path) -> Option<ServeHeal
 /// Liveness and power state of a simulator container session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
+    /// The display server is live but container liveness is still unconfirmed.
+    Booting,
     Booted,
     Standby,
     Dead,
@@ -490,7 +495,8 @@ fn inspect_engine_fallback_state(record: &SessionRecord) -> SessionState {
                 SessionState::Booted
             }
         }
-        Some((false, false)) | None => SessionState::Dead,
+        Some((false, false)) => SessionState::Dead,
+        None => SessionState::Booting,
     }
 }
 
@@ -512,14 +518,30 @@ fn inspect_container_running_paused(engine: &str, container_name: &str) -> Optio
     )
     .ok()?;
     if !out.status.success() {
-        return None;
+        // Both engines also exit nonzero on transport and permission failures.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return missing_container(&stderr, container_name).then_some((false, false));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (run_tok, pause_tok) = text.trim().split_once('|')?;
-    Some((
-        run_tok.trim().eq_ignore_ascii_case("true"),
-        pause_tok.trim().eq_ignore_ascii_case("true"),
-    ))
+    let text = std::str::from_utf8(&out.stdout).ok()?.to_ascii_lowercase();
+    let (running, paused) = text.trim().split_once('|')?;
+    Some((running.trim().parse().ok()?, paused.trim().parse().ok()?))
+}
+
+fn missing_container(stderr: &str, name: &str) -> bool {
+    let Some(line) = stderr.lines().last() else {
+        return false;
+    };
+    let line = line.trim();
+    let message = line.strip_prefix("Error: ").unwrap_or(line);
+    let message = message
+        .strip_prefix("inspecting object: ")
+        .unwrap_or(message);
+    let (reason, object) = message
+        .split_once(": ")
+        .map_or((message, None), |(reason, id)| (reason, Some(id)));
+    (reason.eq_ignore_ascii_case("no such object")
+        || reason.eq_ignore_ascii_case("no such container"))
+        && object.is_none_or(|id| id.trim_matches('"') == name)
 }
 
 /// Read field 22 (`starttime` in clock ticks) from `/proc/<pid>/stat`, rejecting zombies.
@@ -628,19 +650,35 @@ pub(crate) fn write_cgroup_freeze(freeze_path: &Path, freeze: bool) -> Result<()
 }
 
 fn inspect_container_init_pid(engine: &str, container_name: &str) -> Option<u32> {
+    checked_container_init_pid(engine, container_name)
+        .ok()
+        .flatten()
+}
+
+fn checked_container_init_pid(engine: &str, container_name: &str) -> Result<Option<u32>, String> {
     let out = bounded_output(
         Command::new(engine).args(["inspect", "-f", "{{.State.Pid}}", container_name]),
         ENGINE_TIMEOUT,
-    )
-    .ok()?;
+    )?;
     if !out.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let message = stderr.trim().to_ascii_lowercase();
+        if message.starts_with("error: no such object:")
+            || message.starts_with("error: no such container:")
+        {
+            return Ok(None);
+        }
+        return Err(format!(
+            "inspect `{container_name}` failed ({}): {}",
+            out.status,
+            stderr.trim()
+        ));
     }
-    String::from_utf8_lossy(&out.stdout)
+    let pid = String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse::<u32>()
-        .ok()
-        .filter(|&pid| pid > 0)
+        .map_err(|e| format!("inspect `{container_name}` returned invalid PID: {e}"))?;
+    Ok((pid > 0).then_some(pid))
 }
 
 fn run_engine_pause_op(engine: &str, op: &str, container_name: &str) -> Result<(), String> {
@@ -832,7 +870,8 @@ impl SpawnedDaemons {
     fn teardown_all(&self) {
         // Stop/remove the container before tearing down xsim-serve so backboardd
         // never sees frame.sock close while still alive ("Framebuffer Server Died").
-        remove_container_best_effort(&self.engine, &self.container_name);
+        // Readiness may have timed out with guest writes still in flight.
+        rollback_container_best_effort(&self.engine, &self.container_name, GUEST_STOP_SECS);
         shutdown_http_best_effort(&self.socket_dir.join("serve.sock"));
         terminate_pid_if_owned(self.serve_pid);
         if let Some(pid) = self.gpud_pid {
@@ -1565,7 +1604,8 @@ fn launch_detached_container(
         && cid.trim().len() == 64
         && cid.trim().bytes().all(|b| b.is_ascii_hexdigit())
     {
-        remove_container_best_effort(prog, cid.trim());
+        // A timed-out detached run may already have started the guest.
+        rollback_container_best_effort(prog, cid.trim(), GUEST_STOP_SECS);
     }
     drop(fs::remove_file(cidfile));
     out
@@ -1640,7 +1680,10 @@ fn start_daemons_and_launch_container(
         });
     }
     if run_res.as_ref().is_ok_and(|out| out.status.success()) {
-        remove_container_best_effort(prog, container_name);
+        // A host daemon failed. Before dispatch PID 1 has no TERM handler.
+        // A slow daemon can fail after dispatch, so preserve the normal grace then.
+        let grace = daemon_failure_grace(&layout.session_dir);
+        rollback_container_best_effort(prog, container_name, grace);
     }
     cleanup_partial_daemons(paths, layout, udid, &p_res, &g_res, &s_res, socket_dir);
     p_res.and(g_res).and(s_res)?;
@@ -3232,6 +3275,21 @@ fn build_detached_run_argv_with_options(
     Ok((binary, argv))
 }
 
+// Publish from the inspection worker so a blocked health request cannot delay
+// other callers' /proc checks. This is also the final record for the boot.
+fn record_container_identity(
+    paths: &XsimPaths,
+    record: &SessionRecord,
+) -> Result<SessionRecord, String> {
+    let mut updated = record.clone();
+    let pid = inspect_container_init_pid(&record.engine, &record.container_name);
+    updated.container_pid = pid;
+    updated.container_starttime = pid.and_then(read_proc_starttime);
+    updated.cgroup_freeze_path = pid.and_then(discover_cgroup_freeze_path);
+    save_session_record(paths, &updated)?;
+    Ok(updated)
+}
+
 fn wait_launched_container_and_record(
     paths: &XsimPaths,
     layout: &DeviceLayout,
@@ -3247,7 +3305,7 @@ fn wait_launched_container_and_record(
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_BOOT_TIMEOUT_SECS);
     let serve_starttime = read_proc_starttime(daemons.serve_pid);
-    let mut temp_rec = SessionRecord {
+    let temp_rec = SessionRecord {
         udid: device.udid.clone(),
         engine: engine.as_str().to_owned(),
         container_name: daemons.container_name.clone(),
@@ -3265,13 +3323,12 @@ fn wait_launched_container_and_record(
     save_session_record(paths, &temp_rec)?;
     on_progress("[boot 4/5] Waiting for guest launchd_sim and first SpringBoard frame...");
     let identity = OnceLock::new();
-    let ((pid, ticks, freeze), watch) = thread::scope(|scope| {
+    thread::scope(|scope| {
         let watch = scope.spawn(|| BootWatch::start(paths, &temp_rec));
         let inspect = scope.spawn(|| {
-            let pid = inspect_container_init_pid(engine.binary_name(), &daemons.container_name);
-            let ticks = pid.and_then(read_proc_starttime);
-            identity.get_or_init(|| (pid, ticks));
-            (pid, ticks, pid.and_then(discover_cgroup_freeze_path))
+            let record = record_container_identity(paths, &temp_rec)?;
+            identity.get_or_init(|| (record.container_pid, record.container_starttime));
+            Ok::<_, String>(record)
         });
         let watch = watch
             .join()
@@ -3289,14 +3346,9 @@ fn wait_launched_container_and_record(
         );
         let result = inspect
             .join()
-            .map_err(|_| "container inspection failed".to_owned())?;
+            .map_err(|_| "container inspection failed".to_owned())??;
         ready.map(|()| (result, watch))
-    })?;
-    temp_rec.container_pid = pid;
-    temp_rec.container_starttime = ticks;
-    temp_rec.cgroup_freeze_path = freeze;
-    save_session_record(paths, &temp_rec)?;
-    Ok((temp_rec, watch))
+    })
 }
 
 /// Poll `serve.sock` `/health` until the simulator emits at least one frame and connects Indigo input.
@@ -3357,9 +3409,11 @@ fn wait_for_boot_ready_since_with_progress(
             if fast_serve_alive(record) == Some(false) {
                 return Err("xsim-serve exited before simulator readiness".to_owned());
             }
-            let alive = proc_alive()
-                .unwrap_or_else(|| container_is_running(&record.engine, &record.container_name));
-            if !alive {
+            let alive = proc_alive().or_else(|| {
+                inspect_container_running_paused(&record.engine, &record.container_name)
+                    .map(|(running, _)| running)
+            });
+            if alive == Some(false) {
                 let tail = read_container_logs_tail(&record.engine, &record.container_name);
                 return Err(format!(
                     "container `{}` stopped before simulator readiness: {tail}",
@@ -3617,21 +3671,23 @@ fn read_container_logs_tail(engine: &str, container_name: &str) -> String {
 /// Returns an error if the original container is still alive or state cleanup fails.
 pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), String> {
     let _guard = thaw_guard(record)?;
-    thaw_before_shutdown(record);
-    // Stop and remove the container before closing xsim-serve / frame.sock so
-    // backboardd does not observe an abrupt SimFramebuffer server disconnect.
-    run_status_best_effort(Command::new(&record.engine).args([
-        "stop",
-        "-t",
-        "3",
-        &record.container_name,
-    ]));
+    // A dead init leaves only engine metadata. Incomplete identities still
+    // need the normal thaw and stop before closing the framebuffer socket.
+    if fast_proc_alive(record) != Some(false) {
+        thaw_before_shutdown(record);
+        run_status_best_effort(Command::new(&record.engine).args([
+            "stop",
+            "-t",
+            GUEST_STOP_SECS,
+            &record.container_name,
+        ]));
+    }
     remove_container_best_effort(&record.engine, &record.container_name);
     // Podman can report Running=false while init is still waiting on writeback.
     // Confirm the engine still associates that PID with this container before
     // retaining the session. A missing container still permits stale cleanup.
     if fast_proc_alive(record) == Some(true)
-        && inspect_container_init_pid(&record.engine, &record.container_name)
+        && checked_container_init_pid(&record.engine, &record.container_name)?
             == record.container_pid
     {
         return Err(format!(
@@ -3868,6 +3924,19 @@ pub fn install_app(
     app_path: &Path,
     engine: ContainerEngine,
 ) -> Result<String, String> {
+    install_prepared_app(
+        device_data_dir,
+        &PreparedInstallApp::borrowed(app_path),
+        engine,
+    )
+}
+
+pub(crate) fn install_prepared_app(
+    device_data_dir: &Path,
+    prepared: &PreparedInstallApp,
+    engine: ContainerEngine,
+) -> Result<String, String> {
+    let app_path = prepared.app_path();
     if app_path.extension().and_then(|s| s.to_str()) != Some("app") || !app_path.is_dir() {
         return Err(format!(
             "invalid .app bundle path: `{}`",
@@ -3888,21 +3957,26 @@ pub fn install_app(
     let container_uuid = generate_uuid_v4_upper()?;
     let uuid_dir = bundle_root.join(container_uuid);
     let dest = uuid_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(device_data_dir, &bundle_root, app_path, &dest) {
+    if let Err(err) = install_bundle_on_host(
+        device_data_dir,
+        &bundle_root,
+        &PreparedInstallApp::borrowed(app_path),
+        &dest,
+    ) {
         if engine == ContainerEngine::Podman {
             podman_install_bundle(device_data_dir, app_path, &uuid_dir)?;
         } else {
             return Err(err);
         }
     }
-    stage_pending_offline_install(device_data_dir, &bundle_id, app_path, app_name, engine)?;
+    stage_pending_offline_install(device_data_dir, &bundle_id, prepared, app_name, engine)?;
     Ok(bundle_id)
 }
 
 fn stage_pending_offline_install(
     device_data_dir: &Path,
     bundle_id: &str,
-    app_path: &Path,
+    prepared: &PreparedInstallApp,
     app_name: &std::ffi::OsStr,
     engine: ContainerEngine,
 ) -> Result<(), String> {
@@ -3914,10 +3988,10 @@ fn stage_pending_offline_install(
         remove_dir_tree(&pending_dir, engine)?;
     }
     let pending_dest = pending_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(device_data_dir, &pending_dir, app_path, &pending_dest)
+    if let Err(err) = install_bundle_on_host(device_data_dir, &pending_dir, prepared, &pending_dest)
     {
         if engine == ContainerEngine::Podman {
-            podman_install_bundle(device_data_dir, app_path, &pending_dir)?;
+            podman_install_bundle(device_data_dir, prepared.app_path(), &pending_dir)?;
         } else {
             return Err(err);
         }
@@ -3928,14 +4002,15 @@ fn stage_pending_offline_install(
 fn install_bundle_on_host(
     confined_root: &Path,
     bundle_root: &Path,
-    app_path: &Path,
+    prepared: &PreparedInstallApp,
     dest: &Path,
 ) -> Result<(), String> {
+    let app_path = prepared.app_path();
     crate::safe_path::create_dir_all_confined(confined_root, bundle_root)?;
     if let Some(parent) = dest.parent() {
         crate::safe_path::create_dir_all_confined(confined_root, parent)?;
         crate::safe_path::reject_symlink_ancestors(confined_root, dest)?;
-        if reflink_copy_bundle(app_path, parent) {
+        if prepared.try_move_to(dest) || reflink_copy_bundle(app_path, parent) {
             return Ok(());
         }
     }
@@ -4039,6 +4114,19 @@ pub fn stage_bundle_for_appctl(
     app_path: &Path,
     engine: ContainerEngine,
 ) -> Result<(PathBuf, String), String> {
+    stage_prepared_bundle_for_appctl(
+        device_data_dir,
+        &PreparedInstallApp::borrowed(app_path),
+        engine,
+    )
+}
+
+pub(crate) fn stage_prepared_bundle_for_appctl(
+    device_data_dir: &Path,
+    prepared: &PreparedInstallApp,
+    engine: ContainerEngine,
+) -> Result<(PathBuf, String), String> {
+    let app_path = prepared.app_path();
     if app_path.extension().and_then(|s| s.to_str()) != Some("app") || !app_path.is_dir() {
         return Err(format!(
             "invalid .app bundle path: `{}`",
@@ -4052,7 +4140,7 @@ pub fn stage_bundle_for_appctl(
     let stage_dir = device_data_dir.join("tmp").join(&nonce);
     crate::safe_path::reject_symlink_ancestors(device_data_dir, &stage_dir)?;
     let staged_host = stage_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(device_data_dir, &stage_dir, app_path, &staged_host) {
+    if let Err(err) = install_bundle_on_host(device_data_dir, &stage_dir, prepared, &staged_host) {
         if engine == ContainerEngine::Podman {
             crate::safe_path::reject_symlink_ancestors(device_data_dir, &stage_dir)?;
             podman_stage_tmp_bundle(app_path, &stage_dir)?;
@@ -4364,6 +4452,24 @@ pub(crate) fn bounded_output(
     xsim_runtime::supervisor::monitored_output(cmd, timeout, || {
         Err(format!("{program} timed out after {timeout:?}"))
     })
+}
+
+fn daemon_failure_grace(session_dir: &Path) -> &'static str {
+    // prepare_boot_script clears this marker. The guest publishes it before
+    // installing its stop handlers. On a lookup error, err on the side of grace.
+    match session_dir.join("boot-phases.json").try_exists() {
+        Ok(false) => "0",
+        _ => GUEST_STOP_SECS,
+    }
+}
+
+fn rollback_container_best_effort(engine: &str, name: &str, grace: &str) {
+    // Older Podman versions accept -t only on stop. Keep Docker's immediate
+    // removal and always attempt rm even if stop fails or times out.
+    if engine == "podman" {
+        run_status_best_effort(Command::new(engine).args(["stop", "-t", grace, name]));
+    }
+    remove_container_best_effort(engine, name);
 }
 
 fn remove_container_best_effort(engine: &str, name: &str) {
@@ -5679,6 +5785,16 @@ esac
     }
 
     #[test]
+    fn only_early_podman_daemon_failure_skips_the_stop_grace() -> std::io::Result<()> {
+        let root = PathBuf::from(format!("/tmp/xsim-rm-{}", now_nanos()));
+        fs::create_dir_all(&root)?;
+        assert_eq!(daemon_failure_grace(&root), "0");
+        fs::write(root.join("boot-phases.json"), "{}")?;
+        assert_eq!(daemon_failure_grace(&root), "3");
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn shutdown_retains_lease_until_recorded_init_exits() {
         let root = PathBuf::from(format!("/tmp/xsim-simctl-shutdown-{}", now_nanos()));
         let udid = "22222222-3333-4444-8555-666666666668";
@@ -5728,11 +5844,62 @@ esac
         assert_eq!(sup.list_leases().unwrap().len(), 1);
 
         // A reused PID is not the original container.
+        fs::write(&engine, "#!/bin/sh\necho \"$@\" >> \"$0.calls\"\nexit 1\n").unwrap();
         rec.container_starttime = Some(ticks.saturating_add(1));
         assert!(shutdown_device(&paths, &rec).is_ok());
+        assert_eq!(
+            fs::read_to_string(root.join("engine.calls")).unwrap(),
+            "rm -f xsim-nonexistent-test\n"
+        );
         assert!(!layout.session_json.exists() && !spawn.exists());
         assert_eq!(sup.list_leases().unwrap().len(), 0);
         assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn boot_inspection_publishes_identity_before_readiness_and_watch_can_reap_it() {
+        let root = PathBuf::from(format!("/tmp/xsim-boot-identity-{}", now_nanos()));
+        let udid = "22222222-3333-4444-8555-666666666669";
+        let (paths, _, _) = make_synthetic_boot_inputs(&root, udid);
+        let layout = device_layout(&paths, udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        let engine = root.join("engine");
+        let pid = process::id();
+        let ticks = read_proc_starttime(pid).unwrap();
+        fs::write(&engine, format!("#!/bin/sh\necho {pid}\n")).unwrap();
+        make_executable(&engine).unwrap();
+        let pending = SessionRecord {
+            udid: udid.to_owned(),
+            engine: engine.display().to_string(),
+            container_name: "booting".to_owned(),
+            gpud_pid: None,
+            serve_pid: Some(pid),
+            serve_starttime: Some(ticks),
+            power_pid: None,
+            container_pid: None,
+            container_starttime: None,
+            cgroup_freeze_path: None,
+            standby: false,
+            socket_dir: root.join("sock"),
+            session_dir: layout.session_dir,
+        };
+        save_session_record(&paths, &pending).unwrap();
+        let published = record_container_identity(&paths, &pending).unwrap();
+        fs::remove_file(&engine).unwrap();
+        let saved = crate::store::load_session_record(&paths, udid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, published);
+        assert_eq!(saved.container_pid, Some(pid));
+        assert_eq!(saved.container_starttime, Some(ticks));
+        assert_eq!(inspect_session_state(&saved), SessionState::Booted);
+        // The engine confirms that the container is gone before the record goes.
+        let gone = "#!/bin/sh\necho \"Error: no such object: $4\" >&2\nexit 1\n";
+        fs::write(&engine, gone).unwrap();
+        make_executable(&engine).unwrap();
+        watch_boot(&paths, udid, pid, ticks, std::io::empty()).unwrap();
+        assert!(!layout.session_json.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn handle_mock_gpud_conn(

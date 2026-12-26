@@ -22,8 +22,8 @@ def compile_net_proxy_bridge(
     """Compile for the requested simulator architecture and atomically install."""
     if arch not in ("x86_64", "arm64"):
         raise ValueError(f"Unsupported simulator architecture: {arch}")
-    clang = shutil.which("clang-19") or "/usr/lib/llvm-19/bin/clang-19"
-    lld = shutil.which("ld64.lld") or "/usr/lib/llvm-19/bin/ld64.lld"
+    clang = shutil.which("clang-21") or "/usr/lib/llvm-21/bin/clang-21"
+    lld = shutil.which("ld64.lld-21") or shutil.which("ld64.lld") or "/usr/lib/llvm-21/bin/ld64.lld"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
         obj = Path(tmp) / "net_proxy_sim.o"

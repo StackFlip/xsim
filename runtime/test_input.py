@@ -12,8 +12,8 @@ from pathlib import Path
 from runtime import in_container_boot_readiness, prepare_runtime
 
 RUNTIME = Path(__file__).resolve().parent
-NM = shutil.which("llvm-nm-19") or "/usr/lib/llvm-19/bin/llvm-nm"
-CLANG = shutil.which("clang-19") or "/usr/lib/llvm-19/bin/clang-19"
+NM = shutil.which("llvm-nm-21") or "/usr/lib/llvm-21/bin/llvm-nm"
+CLANG = shutil.which("clang-21") or "/usr/lib/llvm-21/bin/clang-21"
 HAVE_LLVM = all(Path(tool).is_file() for tool in (NM, CLANG))
 
 
@@ -32,7 +32,7 @@ class ChoiceTests(unittest.TestCase):
             )
 
 
-@unittest.skipUnless(HAVE_LLVM, "requires LLVM 19")
+@unittest.skipUnless(HAVE_LLVM, "requires LLVM 21")
 class InputLibraryTests(unittest.TestCase):
     def test_bundle_names_the_class_that_the_library_has(self) -> None:
         for arch in ("x86_64", "arm64"):

@@ -18,9 +18,9 @@ use crate::execute::{
 };
 use crate::session::{SessionState, ensure_device_dir, remove_dir_tree};
 use crate::store::{
-    DeviceSet, SessionRecord, StoredDevice, StoredPair, device_layout, find_data_container_dir,
+    DataContainers, DeviceSet, SessionRecord, StoredDevice, StoredPair, device_layout,
     generate_uuid_v4_upper, load_device_set, lock_device_set, lock_file, now_epoch_secs,
-    resolve_device, resolve_pair, save_device_set, update_device_set, write_atomic,
+    read_app_plist, resolve_device, resolve_pair, save_device_set, update_device_set, write_atomic,
 };
 use crate::template::clone_data_tree;
 use crate::{EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_USAGE, SimctlCommand, SimctlParseError};
@@ -548,6 +548,9 @@ pub(crate) fn exec_keychain(
             crate::EXIT_UNSUPPORTED,
             "simctl keychain: in-guest appctl bridge is unavailable",
         ),
+        (SessionState::Booting, _) => {
+            SimctlOutcome::err(EXIT_INVALID_STATE, "simctl keychain: device is booting")
+        }
         (SessionState::Standby, _) => {
             SimctlOutcome::err(EXIT_INVALID_STATE, "simctl keychain: device is in standby")
         }
@@ -1279,10 +1282,11 @@ fn collect_installed_apps(
     runtime_root: Option<&Path>,
 ) -> BTreeMap<String, ListedAppEntry> {
     let mut apps = BTreeMap::new();
+    let mut containers = DataContainers::new(data_dir);
     let user_apps_root = data_dir.join("Containers/Bundle/Application");
     if let Ok(entries) = fs::read_dir(&user_apps_root) {
         for container in entries.flatten() {
-            scan_app_dir(&container.path(), "User", Some(data_dir), &mut apps);
+            scan_app_dir(&container.path(), "User", Some(&mut containers), &mut apps);
         }
     }
     if let Some(rt) = runtime_root {
@@ -1298,7 +1302,7 @@ fn collect_installed_apps(
 fn scan_app_dir(
     dir: &Path,
     app_type: &str,
-    data_dir: Option<&Path>,
+    mut containers: Option<&mut DataContainers<'_>>,
     out: &mut BTreeMap<String, ListedAppEntry>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1307,7 +1311,7 @@ fn scan_app_dir(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) == Some("app") && path.is_dir() {
-            record_app_bundle(&path, app_type, data_dir, out);
+            record_app_bundle(&path, app_type, containers.as_deref_mut(), out);
         }
     }
 }
@@ -1315,17 +1319,17 @@ fn scan_app_dir(
 fn record_app_bundle(
     app_path: &Path,
     app_type: &str,
-    data_dir: Option<&Path>,
+    containers: Option<&mut DataContainers<'_>>,
     out: &mut BTreeMap<String, ListedAppEntry>,
 ) {
     let plist_path = app_path.join("Info.plist");
-    let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_file(plist_path) else {
+    let Ok(plist::Value::Dictionary(dict)) = read_app_plist(&plist_path) else {
         return;
     };
     let Some(bundle_id) = dict_str(&dict, "CFBundleIdentifier") else {
         return;
     };
-    let entry = build_listed_app_entry(app_path, app_type, data_dir, &bundle_id, &dict);
+    let entry = build_listed_app_entry(app_path, app_type, containers, &bundle_id, &dict);
     out.insert(entry.cf_bundle_identifier.clone(), entry);
 }
 
@@ -1339,7 +1343,7 @@ fn dict_str(dict: &plist::Dictionary, key: &str) -> Option<String> {
 fn build_listed_app_entry(
     app_path: &Path,
     app_type: &str,
-    data_dir: Option<&Path>,
+    containers: Option<&mut DataContainers<'_>>,
     bundle_id: &str,
     dict: &plist::Dictionary,
 ) -> ListedAppEntry {
@@ -1354,8 +1358,9 @@ fn build_listed_app_entry(
     let version = dict_str(dict, "CFBundleVersion")
         .or_else(|| dict_str(dict, "CFBundleShortVersionString"))
         .unwrap_or_else(|| "1".to_owned());
-    let data_container = data_dir
-        .map(|root| find_data_container_dir(root, bundle_id))
+    let data_dir = containers.as_ref().map(|index| index.device_data_dir);
+    let data_container = containers
+        .map(|index| index.resolve(bundle_id))
         .filter(|p| p.exists())
         .map(|p| path_file_url(&p, true));
     let group_containers = data_dir

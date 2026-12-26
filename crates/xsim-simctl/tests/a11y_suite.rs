@@ -842,3 +842,42 @@ fn wait_ocr_is_explicit_and_snapshot_never_silently_uses_a_screenshot()
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn unchanged_ocr_misses_still_time_out() -> Result<(), Box<dyn std::error::Error>> {
+    let root = fresh_temp_dir("wait-ocr-timeout");
+    let ctx = make_ctx(&root);
+    seed_booted_device(&ctx, LIVE_UDID, &root);
+    let png = draw_text_png(400, 200, [255; 4], [0, 0, 0, 255], &[(100, 60, 3, "Go")]);
+    let (stop, worker) = spawn_mock_serve_sock(&root.join("serve.sock"), png);
+    let start = std::time::Instant::now();
+    let wait = run_cmd(
+        &ctx,
+        &[
+            "a11y",
+            "wait",
+            LIVE_UDID,
+            "--ocr",
+            "--text",
+            "absent",
+            "--timeout",
+            "0.1",
+            "--interval-ms",
+            "10",
+            "--json",
+        ],
+    );
+    let elapsed = start.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    worker.join().map_err(|_| "mock server failed")?;
+    assert!((Duration::from_millis(100)..Duration::from_secs(2)).contains(&elapsed));
+    assert_eq!(wait.exit_code, 1);
+    let body: Value = serde_json::from_str(&wait.stdout)?;
+    assert_eq!(body["found"], false);
+    assert_eq!(
+        body["error"],
+        r#"timeout waiting for accessibility text "absent""#
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

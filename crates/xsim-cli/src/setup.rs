@@ -11,7 +11,8 @@ use xsim_runtime::host_check::{check_image_platform, current_host_arch};
 use xsim_runtime::{
     ContainerEngine, EngineInstallPlan, EngineProbe, EngineSelection, detect_host_distro,
     discover_prepared_runtimes, ensure_oci_image_present, install_plan_for_distro,
-    probe_host_engines_with_env, resolve_engine,
+    onboarding::{ProbeScope, diagnose_engines},
+    resolve_engine,
 };
 
 use xsim_simctl::execute::SimctlContext;
@@ -153,16 +154,20 @@ fn run_setup(
         Err(msg) => return runtime_err(&msg),
     };
     let plan = install_plan_for_distro(detect_host_distro());
-    let mut probe = probe_host_engines_with_env(env_vars);
-    let mut selection = resolve_engine(cli_engine_override, configured, probe);
-
+    let probe_engines = || setup_engines(opts.output, cli_engine_override.or(configured), env_vars);
+    let (mut probe, mut selection, mut warning) = match probe_engines() {
+        Ok(result) => result,
+        Err(msg) => return runtime_err(&msg),
+    };
     let (applied, action_note) = match maybe_apply_install(opts, selection, &plan) {
         Ok(outcome) => outcome,
         Err(msg) => return runtime_err(&msg),
     };
     if applied {
-        probe = probe_host_engines_with_env(env_vars);
-        selection = resolve_engine(cli_engine_override, configured, probe);
+        (probe, selection, warning) = match probe_engines() {
+            Ok(result) => result,
+            Err(msg) => return runtime_err(&msg),
+        };
     }
 
     let selected_engine = match selection {
@@ -203,9 +208,39 @@ fn run_setup(
         pinned_oci_ref: oci_pin.pinned_ref(),
         engine_probe: probe,
         install_plan: plan,
-        action_note,
+        action_note: match (action_note, warning) {
+            (Some(note), Some(w)) => Some(format!("{note}; {w}")),
+            (note, w) => note.or(w),
+        },
     };
     format_setup_output(opts.output, &report)
+}
+
+fn setup_engines(
+    output: OutputFormat,
+    preferred: Option<ContainerEngine>,
+    env: &BTreeMap<String, String>,
+) -> Result<(EngineProbe, EngineSelection, Option<String>), String> {
+    let scope = match output {
+        OutputFormat::Json => ProbeScope::All,
+        OutputFormat::Text => preferred.map_or(ProbeScope::PreferPodman, ProbeScope::Only),
+    };
+    let diagnostics = diagnose_engines(env, scope);
+    let probe = diagnostics.availability();
+    let selection = resolve_engine(preferred, None, probe);
+    // A timeout is not evidence that we should install or switch engines.
+    let required_failed = match preferred {
+        Some(ContainerEngine::Docker) => diagnostics.docker.is_err(),
+        Some(ContainerEngine::Podman) => diagnostics.podman.is_err(),
+        None => {
+            diagnostics.podman.is_err() || (!probe.podman_available && diagnostics.docker.is_err())
+        }
+    };
+    let warning = diagnostics.warning();
+    if required_failed && let Some(err) = warning {
+        return Err(err);
+    }
+    Ok((probe, selection, warning))
 }
 
 fn load_setup_config(

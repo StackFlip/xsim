@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Single-session, all-stop x86-64 Linux debugger. One JSON reply per request."""
+"""Single-session, all-stop x86-64 Linux debugger. One JSON reply per request, and memory after it."""
 
 import ctypes as c
 import json
@@ -539,7 +539,7 @@ class PtraceTarget:
             case "set_regs":
                 self.set_registers(req["tid"], req["values"])
             case "read":
-                return self.memory(req["addr"], req["length"]).hex()
+                return self.memory(req["addr"], req["length"])
             case "write":
                 self.write(req["addr"], bytes.fromhex(req["data"]))
             case "images":
@@ -564,6 +564,14 @@ class PtraceTarget:
                 raise ValueError("unknown debugger operation")
 
 
+def reply(result):
+    """One line. Memory follows it as it is: a debugger reads hundreds of megabytes when it looks up names."""
+    memory = result if isinstance(result, bytes) else b""
+    line = json.dumps({"bytes": len(memory)} if isinstance(result, bytes) else {"result": result})
+    sys.stdout.buffer.write(line.encode() + b"\n" + memory)
+    sys.stdout.buffer.flush()
+
+
 def main():
     target = None
     try:
@@ -578,7 +586,7 @@ def main():
                     result = {"pid": target.pid, "threads": sorted(target.threads)}
                 else:
                     result = target.request(req)
-                print(json.dumps({"result": result}), flush=True)
+                reply(result)
                 if not target.threads:
                     break
             except (OSError, ValueError, LookupError, TypeError) as error:

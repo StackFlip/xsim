@@ -184,28 +184,31 @@ static NVENC_FIRST_SESSION: Mutex<Option<NvencH264Encoder>> = Mutex::new(None);
 
 /// Open the session every other one depends on. A failure, such as the driver's limit on
 /// concurrent sessions, leaves `NVENC` unused for this stream and is tried again for the next.
-fn hold_first_session(runtime: &'static NvencRuntime) -> Result<(), String> {
+fn hold_first_session(runtime: &'static NvencRuntime) -> Result<CudaContext, String> {
     let mut first = NVENC_FIRST_SESSION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if first.is_none() {
-        let session = NvencH264Encoder::open_with_runtime(
-            runtime,
-            NVENC_MIN_WIDTH,
-            NVENC_MIN_HEIGHT,
-            NVENC_FALLBACK_FPS,
-        )
-        .map_err(|err| format!("the session that protects NVENC streams failed: {err}"))?;
-        *first = Some(session);
-        // SAFETY: The handler has the signature `on_exit` expects and lives as long as the program.
-        // It is registered after the driver's own handler, so it runs before it.
-        let rc = unsafe { on_exit(leave_without_driver_teardown, ptr::null_mut()) };
-        if rc != 0 {
-            *first = None;
-            return Err("cannot register an exit handler for NVENC".to_owned());
-        }
+    if let Some(session) = first.as_ref() {
+        return Ok(CudaContext::Shared(session.cu_ctx.handle()));
     }
-    Ok(())
+    let session = NvencH264Encoder::open_with_runtime(
+        runtime,
+        CudaContext::Owned(runtime.create_floating_ctx()?),
+        NVENC_MIN_WIDTH,
+        NVENC_MIN_HEIGHT,
+        NVENC_FALLBACK_FPS,
+    )
+    .map_err(|err| format!("the session that protects NVENC streams failed: {err}"))?;
+    // SAFETY: The handler has the signature `on_exit` expects and lives as long as the program.
+    // It is registered after the driver's own handler, so it runs before it.
+    let rc = unsafe { on_exit(leave_without_driver_teardown, ptr::null_mut()) };
+    if rc != 0 {
+        return Err("cannot register an exit handler for NVENC".to_owned());
+    }
+    // Once published, the first session and its context live until process exit.
+    let ctx = session.cu_ctx.handle();
+    *first = Some(session);
+    Ok(CudaContext::Shared(ctx))
 }
 
 unsafe extern "C" {
@@ -344,6 +347,7 @@ pub fn probe_nvenc_in_process() -> Result<String, String> {
     let runtime = nvenc_runtime_unisolated()?;
     let mut enc = NvencH264Encoder::open_with_runtime(
         runtime,
+        CudaContext::Owned(runtime.create_floating_ctx()?),
         NVENC_MIN_WIDTH.max(320),
         NVENC_MIN_HEIGHT.max(256),
         NVENC_FALLBACK_FPS,
@@ -394,7 +398,7 @@ impl NvencRuntime {
 
     fn create_floating_ctx(&self) -> Result<*mut c_void, String> {
         let mut ctx: *mut c_void = ptr::null_mut();
-        // SAFETY: Create a dedicated per-session CUDA context on `self.cu_dev`.
+        // SAFETY: Create the first session or isolated probe context on `self.cu_dev`.
         let rc_ctx = unsafe { (self.cu_ctx_create)(&raw mut ctx, 0, self.cu_dev) };
         if rc_ctx != 0 || ctx.is_null() {
             return Err(format!("cuCtxCreate_v2 failed ({rc_ctx})"));
@@ -423,7 +427,7 @@ impl<'a> CudaCtxGuard<'a> {
         if ctx.is_null() {
             return Err("missing CUDA context".to_owned());
         }
-        // SAFETY: The encoder owns this live context for the duration of the guard.
+        // SAFETY: The first session or isolated probe keeps the context live for the duration of the guard.
         let rc = unsafe { (runtime.cu_ctx_push)(ctx) };
         if rc != 0 {
             return Err(format!("cuCtxPushCurrent_v2 failed ({rc})"));
@@ -440,10 +444,28 @@ impl Drop for CudaCtxGuard<'_> {
     }
 }
 
+/// Only the isolated probe and the process's permanent first session own contexts.
+enum CudaContext {
+    Owned(*mut c_void),
+    Shared(*mut c_void),
+}
+
+// SAFETY: CUDA allows a context to be current on multiple threads. The handle
+// carries no thread binding. Each caller pushes and pops it on its own thread.
+unsafe impl Send for CudaContext {}
+
+impl CudaContext {
+    fn handle(&self) -> *mut c_void {
+        match *self {
+            Self::Owned(ctx) | Self::Shared(ctx) => ctx,
+        }
+    }
+}
+
 /// Live hardware `NVENC` H.264 encoder loaded dynamically from `libnvidia-encode.so.1`.
 pub struct NvencH264Encoder {
     runtime: &'static NvencRuntime,
-    cu_ctx: *mut c_void,
+    cu_ctx: CudaContext,
     encoder: *mut c_void,
     input_buf: *mut c_void,
     bs_buf: *mut c_void,
@@ -465,7 +487,8 @@ impl std::fmt::Debug for NvencH264Encoder {
     }
 }
 
-// SAFETY: `NvencH264Encoder` exclusively owns its CUDA context and NVENC session behind `&mut self`.
+// SAFETY: Each encoder exclusively owns its NVENC session and buffers behind `&mut self`.
+// The permanent first session keeps the shared CUDA context alive across moves.
 unsafe impl Send for NvencH264Encoder {}
 
 impl NvencH264Encoder {
@@ -505,24 +528,20 @@ impl NvencH264Encoder {
 
     fn open_at_fps(width: u32, height: u32, fps: u32) -> Result<Self, String> {
         let runtime = nvenc_runtime()?;
-        hold_first_session(runtime)?;
-        Self::open_with_runtime(runtime, width, height, fps)
+        let cu_ctx = hold_first_session(runtime)?;
+        Self::open_with_runtime(runtime, cu_ctx, width, height, fps)
     }
 
     fn open_with_runtime(
         runtime: &'static NvencRuntime,
+        cu_ctx: CudaContext,
         width: u32,
         height: u32,
         fps: u32,
     ) -> Result<Self, String> {
-        if width < NVENC_MIN_WIDTH || height < NVENC_MIN_HEIGHT {
-            return Err(format!(
-                "NVENC minimum resolution is {NVENC_MIN_WIDTH}x{NVENC_MIN_HEIGHT}, got {width}x{height}"
-            ));
-        }
         let mut inst = Self {
             runtime,
-            cu_ctx: ptr::null_mut(),
+            cu_ctx,
             encoder: ptr::null_mut(),
             input_buf: ptr::null_mut(),
             bs_buf: ptr::null_mut(),
@@ -533,6 +552,11 @@ impl NvencH264Encoder {
             fps,
             initialized: false,
         };
+        if width < NVENC_MIN_WIDTH || height < NVENC_MIN_HEIGHT {
+            return Err(format!(
+                "NVENC minimum resolution is {NVENC_MIN_WIDTH}x{NVENC_MIN_HEIGHT}, got {width}x{height}"
+            ));
+        }
         inst.open_and_configure()?;
         Ok(inst)
     }
@@ -543,11 +567,10 @@ impl NvencH264Encoder {
             .session_lock
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.cu_ctx = self.runtime.create_floating_ctx()?;
-        let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx)?;
+        let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx.handle())?;
         self.encoder = open_nvenc_session(
             &self.runtime.fn_table,
-            self.cu_ctx,
+            self.cu_ctx.handle(),
             self.runtime.api_maj,
             self.runtime.api_min,
         )?;
@@ -568,7 +591,7 @@ impl NvencH264Encoder {
             .session_lock
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx)?;
+        let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx.handle())?;
         self.query_preset_config_locked()
     }
 
@@ -690,7 +713,7 @@ impl NvencH264Encoder {
             .session_lock
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx)?;
+        let _ctx = CudaCtxGuard::enter(self.runtime, self.cu_ctx.handle())?;
         let pitch = self.upload_frame_to_input(frame)?;
         let is_idr = force_idr || self.frame_idx == 0;
         let mut pic = AlignedBuf::<4096>::zeroed();
@@ -823,16 +846,13 @@ impl Drop for NvencH264Encoder {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.encoder.is_null()
-            && let Ok(_ctx) = CudaCtxGuard::enter(self.runtime, self.cu_ctx)
+            && let Ok(_ctx) = CudaCtxGuard::enter(self.runtime, self.cu_ctx.handle())
         {
             self.destroy_nvenc_resources();
         }
-        if !self.cu_ctx.is_null() {
-            // SAFETY: `self.cu_ctx` is owned exclusively by this encoder.
-            unsafe {
-                let _rc = (self.runtime.cu_ctx_destroy)(self.cu_ctx);
-            }
-            self.cu_ctx = ptr::null_mut();
+        if let CudaContext::Owned(ctx) = self.cu_ctx {
+            // SAFETY: Probe or failed first session. No other session can use this context.
+            let _rc = unsafe { (self.runtime.cu_ctx_destroy)(ctx) };
         }
     }
 }
@@ -866,7 +886,7 @@ impl NvencH264Encoder {
         if !self.encoder.is_null()
             && let Ok(f) = table_fn::<NvEncDestroyFn>(&self.runtime.fn_table, FN_DESTROY_ENCODER)
         {
-            // SAFETY: Destroy NVENC encoder handle before tearing down its per-session `CUcontext`.
+            // SAFETY: The session is exclusively locked and its CUDA context is current.
             unsafe {
                 let _rc = f(self.encoder);
             }
@@ -1496,6 +1516,7 @@ mod tests {
         let (w, h) = (640_u32, 360_u32);
         let mut oldest = NvencH264Encoder::try_new(w, h).expect("open the first stream");
         let mut newest = NvencH264Encoder::try_new(w, h).expect("open its replacement");
+        assert_eq!(oldest.cu_ctx.handle(), newest.cu_ctx.handle());
         oldest
             .encode_frame(&varied_frame(w, h, 0), true)
             .expect("encode on the first stream");

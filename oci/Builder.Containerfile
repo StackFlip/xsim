@@ -3,18 +3,21 @@ FROM ubuntu:24.04
 ARG DEBIAN_FRONTEND=noninteractive
 ARG TARGETARCH
 
+COPY llvm21.sources /tmp/llvm21.sources
+
 RUN { [ -z "${TARGETARCH:-}" ] || [ "${TARGETARCH}" = "$(dpkg --print-architecture)" ]; } \
     && arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && mv /tmp/llvm21.sources /etc/apt/sources.list.d/llvm21.sources \
     && apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     make \
     ninja-build \
     automake \
-    clang \
-    clang-19 \
-    lld-19 \
-    llvm-dev \
-    llvm-19 \
+    clang-21 \
+    lld-21 \
+    llvm-21-dev \
+    llvm-21 \
     bison \
     flex \
     pkg-config \
@@ -56,7 +59,6 @@ RUN { [ -z "${TARGETARCH:-}" ] || [ "${TARGETARCH}" = "$(dpkg --print-architectu
     python3 \
     git \
     curl \
-    ca-certificates \
     file \
     build-essential \
     dpkg-dev \
@@ -68,7 +70,7 @@ RUN { [ -z "${TARGETARCH:-}" ] || [ "${TARGETARCH}" = "$(dpkg --print-architectu
         apt-get install -y --no-install-recommends libc6-dev-i386 gcc-multilib; \
     fi \
     && rm -rf /var/lib/apt/lists/* \
-    && ln -sf /usr/lib/llvm-19/bin/ld64.lld /usr/local/bin/ld64.lld \
     && git config --system --add safe.directory '*'
 
+ENV PATH="/usr/lib/llvm-21/bin:${PATH}"
 WORKDIR /work

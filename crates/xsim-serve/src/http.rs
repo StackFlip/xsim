@@ -45,6 +45,10 @@ const WAIT_TICK: Duration = Duration::from_millis(250);
 
 /// Bidirectional byte stream abstraction unifying `TCP` and `AF_UNIX` listeners.
 pub trait BidirStream: Read + Write + Send + AsRawFd + std::fmt::Debug + 'static {
+    /// Request early video backpressure where supported. Local streams
+    /// already block on their Unix socket queue.
+    fn limit_unsent_video(&self) {}
+
     /// Interrupt pending reads and writes during server shutdown.
     fn cancel(&self);
 
@@ -68,6 +72,16 @@ pub trait BidirStream: Read + Write + Send + AsRawFd + std::fmt::Debug + 'static
 }
 
 impl BidirStream for TcpStream {
+    fn limit_unsent_video(&self) {
+        // This is a latency optimization. A restricted socket can still stream.
+        if let Err(error) = crate::codec_ffi::limit_unsent_video(self) {
+            drop(writeln!(
+                io::stderr(),
+                "xsim-serve: TCP_NOTSENT_LOWAT unavailable: {error}"
+            ));
+        }
+    }
+
     fn cancel(&self) {
         drop(self.shutdown(Shutdown::Both));
     }
@@ -260,6 +274,13 @@ pub struct ServeCtx {
     pub http_addr: Option<SocketAddr>,
 }
 
+fn configure_tcp_stream(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    // Headers and bodies are separate writes. Waiting for the header ACK can
+    // delay a small keep-alive response by the peer's delayed ACK timer.
+    stream.set_nodelay(true)
+}
+
 /// Accept `TCP` HTTP/WebSocket clients until `shutdown`.
 pub fn run_tcp_accept_loop(listener: &TcpListener, ctx: &ServeCtx) {
     while !ctx.shutdown.load(Ordering::Relaxed) {
@@ -268,9 +289,11 @@ pub fn run_tcp_accept_loop(listener: &TcpListener, ctx: &ServeCtx) {
                 if ctx.shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                if stream.set_nonblocking(false).is_ok() {
-                    spawn_connection(Box::new(stream), ctx);
+                if let Err(err) = configure_tcp_stream(&stream) {
+                    drop(writeln!(io::stderr(), "xsim-serve TCP setup failed: {err}"));
+                    continue;
                 }
+                spawn_connection(Box::new(stream), ctx);
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1));
@@ -2127,7 +2150,6 @@ impl VideoPump {
             &mut self.shm_reader,
         )?;
         let view = frame.as_view();
-        self.last_seq = view.seq;
         let generation = ctx.store.keyframe_gen();
         let Ok((packet, backend)) = encode_xsf0_packet(
             view,
@@ -2136,18 +2158,34 @@ impl VideoPump {
             force_idr,
             &mut self.payload,
         ) else {
+            self.last_seq = view.seq;
             // A pending IDR will bypass the pacer again on retry. Bound the
             // failure rate even if the codec is persistently unavailable.
             let _shutdown = ctx.store.wait_shutdown(WAIT_TICK);
             return None;
         };
+        let Some(packet) = packet else {
+            // Keep the sequence and any IDR pending. Retry at the normal
+            // cadence even if the display never publishes another update.
+            let _shutdown = ctx
+                .store
+                .wait_shutdown(self.pacer.interval().min(WAIT_TICK));
+            return None;
+        };
+        self.last_seq = view.seq;
         if let Some(kind) = backend {
             ctx.sessions.record_h264_backend(kind);
         }
         if force_idr {
             self.last_kf_gen = generation;
         }
-        self.pacer.mark_emitted(Instant::now());
+        let now = Instant::now();
+        self.pacer.mark_emitted(now);
+        if backend == Some(H264BackendKind::Openh264) {
+            let bitrate = crate::codec_ffi::openh264::target_bitrate(view.width, view.height);
+            self.pacer
+                .charge_payload(now, packet.payload.len(), bitrate);
+        }
         Some(packet)
     }
 }
@@ -2183,6 +2221,9 @@ fn handle_xsf0_stream(writer: &mut dyn BidirStream, req: &HttpRequest, ctx: &Ser
         );
         return;
     };
+    if codec == VideoCodec::AvccH264 {
+        writer.limit_unsent_video();
+    }
     let hdr = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: application/octet-stream\r\n",
@@ -2265,6 +2306,9 @@ fn handle_websocket(
         video_codec,
         fps,
     } = params;
+    if video_codec == Some(VideoCodec::AvccH264) {
+        writer.limit_unsent_video();
+    }
     let accept = compute_ws_accept(sec_key);
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
@@ -2366,9 +2410,12 @@ fn encode_xsf0_packet<'a>(
     ffmpeg_bin: &Path,
     force_idr: bool,
     payload: &'a mut Vec<u8>,
-) -> Result<(VideoPacket<'a>, Option<H264BackendKind>), String> {
+) -> Result<(Option<VideoPacket<'a>>, Option<H264BackendKind>), String> {
     let (codec, backend) = if let Some(encoder) = h264 {
         let kind = encoder.encode_into(frame, force_idr, payload)?;
+        if payload.is_empty() {
+            return Ok((None, Some(kind)));
+        }
         (VideoCodec::AvccH264, Some(kind))
     } else {
         encode_bgra_to_jpeg_into_view(frame, ffmpeg_bin, payload)?;
@@ -2383,7 +2430,7 @@ fn encode_xsf0_packet<'a>(
     }
     .encode()
     .map_err(|e| e.to_string())?;
-    Ok((VideoPacket { header, payload }, backend))
+    Ok((Some(VideoPacket { header, payload }), backend))
 }
 
 struct VideoPacket<'a> {
@@ -2573,6 +2620,16 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn tcp_responses_do_not_wait_for_header_ack() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let _client = TcpStream::connect(listener.local_addr()?)?;
+        let (stream, _) = listener.accept()?;
+        configure_tcp_stream(&stream)?;
+        assert!(stream.nodelay()?);
+        Ok(())
+    }
 
     struct PumpFile(PathBuf);
 

@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::{ContainerEngine, PreparedRuntimeManifest, dyld_cache, runtime_identifier_for_version};
 
-const REQUIRED_LLVM_TOOLS: &[&str] = &["clang-19", "ld64.lld", "llvm-objdump-19"];
+const REQUIRED_LLVM_TOOLS: &[&str] = &["clang", "ld64.lld", "llvm-objdump"];
 const RUNTIME_ROOT: &str = "RuntimeRoot";
 const DEFAULT_DEV_FUSE_PATH: &str = "/dev/fuse";
 
@@ -592,6 +592,7 @@ fn bind_preparation_inputs(
     output: &Path,
     power: &Path,
     env: &BTreeMap<String, String>,
+    previous: Option<&Path>,
 ) -> Result<(), String> {
     // Preparation and later device containers have distinct SELinux categories.
     // Only the private staging tree is shared. Boot mounts the result read-only.
@@ -610,6 +611,10 @@ fn bind_preparation_inputs(
     if plan.catalog_dir.is_none() || root != &unpacked {
         // chmod is insufficient. The validator requires an actual read-only mount.
         bind(cmd, root, "/output/RuntimeRoot", "ro")?;
+    }
+    if let Some(installed) = previous {
+        bind(cmd, installed, "/input/previous", "ro")?;
+        cmd.args(["--env", "XSIM_REFRESH=1"]);
     }
     bind(cmd, power, "/input/iokit-power-bridge", "ro")?;
     if let Some(cache) = &plan.dyld_cache_dir {
@@ -632,6 +637,7 @@ fn image_command(
     output: &Path,
     env: &BTreeMap<String, String>,
     unpack: bool,
+    previous: Option<&Path>,
 ) -> Result<Command, String> {
     let Preparation::Image { image_id, power } = &plan.backend else {
         return Err("missing image worker".into());
@@ -685,7 +691,7 @@ fn image_command(
             bind(&mut cmd, &resources, dyld_cache::RESOURCES_MOUNT, "rw,z")?;
         }
     } else {
-        bind_preparation_inputs(&mut cmd, plan, output, power, env)?;
+        bind_preparation_inputs(&mut cmd, plan, output, power, env, previous)?;
     }
     cmd.args([
         image,
@@ -708,6 +714,7 @@ pub(crate) fn run_image_worker(
     plan: &DmgPreflightPlan,
     input: &RuntimeAddInput<'_>,
     staging: &Path,
+    previous: Option<&Path>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     let root = staging.join(RUNTIME_ROOT);
@@ -720,6 +727,7 @@ pub(crate) fn run_image_worker(
             staging,
             input.env_vars,
             unpack,
+            previous,
         )
     };
     // Refuse unusable inputs before the long extraction.
@@ -766,7 +774,7 @@ fn with_shared_cache(
     let kept = staging.join(dyld_cache::RESOURCES_DIR);
     let builder = plan.cache_builder.as_deref().unwrap_or(&kept);
     if let Some(builder) = dyld_cache::complete_resources(builder) {
-        plan.dyld_cache_dir = dyld_cache::build_shared_cache(
+        let built = dyld_cache::build_shared_cache(
             &plan,
             input,
             runtime_files,
@@ -774,6 +782,12 @@ fn with_shared_cache(
             staging,
             progress,
         );
+        match built {
+            Ok(cache) => plan.dyld_cache_dir = Some(cache),
+            Err(error) => progress(&format!(
+                "Continuing without a shared library cache, so starting simulators and apps takes longer: {error}"
+            )),
+        }
     } else {
         progress(dyld_cache::NO_CACHE_HINT);
     }
@@ -833,7 +847,7 @@ fn run_prepare_script(
         llvm,
     } = &plan.backend
     else {
-        return run_image_worker(plan, input, staging, on_progress);
+        return run_image_worker(plan, input, staging, None, on_progress);
     };
     let mut cmd = Command::new(python);
     cmd.args(["-I", "-B"])
@@ -1063,7 +1077,11 @@ fn resolve_llvm_preflight(
         let missing: Vec<&str> = REQUIRED_LLVM_TOOLS
             .iter()
             .copied()
-            .filter(|tool| trimmed.is_empty() || !is_executable(&dir.join(tool)))
+            .filter(|tool| {
+                trimmed.is_empty()
+                    || !(is_executable(&dir.join(format!("{tool}-21")))
+                        || is_executable(&dir.join(tool)))
+            })
             .collect();
         if missing.is_empty() {
             return Some(dir.to_path_buf());
@@ -1077,19 +1095,21 @@ fn resolve_llvm_preflight(
     let mut missing = Vec::new();
     let mut found_dir = None;
     for tool in REQUIRED_LLVM_TOOLS {
-        if find_on_path(env_vars, tool).is_some() {
+        if find_on_path(env_vars, &format!("{tool}-21")).is_some()
+            || (*tool == "ld64.lld" && find_on_path(env_vars, tool).is_some())
+        {
             continue;
         }
-        let sys_cand = Path::new("/usr/lib/llvm-19/bin").join(tool);
+        let sys_cand = Path::new("/usr/lib/llvm-21/bin").join(tool);
         if is_executable(&sys_cand) {
-            found_dir.get_or_insert_with(|| PathBuf::from("/usr/lib/llvm-19/bin"));
+            found_dir.get_or_insert_with(|| PathBuf::from("/usr/lib/llvm-21/bin"));
         } else {
             missing.push(*tool);
         }
     }
     if !missing.is_empty() {
         issues.push(format!(
-            "missing LLVM 19 bridge toolchain binaries on PATH or `/usr/lib/llvm-19/bin`: {}",
+            "missing LLVM 21 bridge toolchain binaries on PATH or `/usr/lib/llvm-21/bin`: {}",
             missing.join(", ")
         ));
         return None;
@@ -1131,7 +1151,7 @@ pub(crate) fn format_dmg_preflight_failure(issues: &[String]) -> String {
         msg.push('\n');
     }
     msg.push_str(
-        "Images without catalog generation require --catalog-dir. Legacy host preparation needs Python 3 and LLVM 19.",
+        "Images without catalog generation require --catalog-dir. Legacy host preparation needs Python 3 and LLVM 21.",
     );
     msg
 }
@@ -1676,6 +1696,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn llvm_preflight_accepts_both_ubuntu_tool_layouts() {
+        let dir = fresh_dir("llvm-bin");
+        let env = BTreeMap::from([("XSIM_LLVM_BIN_DIR".to_owned(), dir.display().to_string())]);
+        for tool in ["clang", "ld64.lld", "llvm-objdump"] {
+            seed_exec(&dir, tool, "#!/bin/sh\nexit 0\n");
+        }
+        let mut issues = Vec::new();
+        assert_eq!(resolve_llvm_preflight(&env, &mut issues), Some(dir.clone()));
+        assert_eq!(issues, Vec::<String>::new());
+        fs::remove_file(dir.join("ld64.lld")).unwrap();
+        assert_eq!(resolve_llvm_preflight(&env, &mut issues), None);
+        assert!(issues[0].contains("ld64.lld"));
+        for tool in ["clang-21", "ld64.lld-21", "llvm-objdump-21"] {
+            seed_exec(&dir, tool, "#!/bin/sh\nexit 0\n");
+        }
+        issues.clear();
+        assert_eq!(resolve_llvm_preflight(&env, &mut issues), Some(dir.clone()));
+        assert_eq!(issues, Vec::<String>::new());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn dmg_preflight_fails_fast_without_leaving_partial_dirs_or_forged_catalogs() {
         let root = fresh_dir("preflight-fail");
         let runtimes = root.join("runtimes");
@@ -1896,8 +1938,16 @@ print("{}")
                 },
             };
             for unpack in [false, true] {
-                let cmd = image_command(&plan, engine, "pinned", &root, &BTreeMap::new(), unpack)
-                    .unwrap();
+                let cmd = image_command(
+                    &plan,
+                    engine,
+                    "pinned",
+                    &root,
+                    &BTreeMap::new(),
+                    unpack,
+                    None,
+                )
+                .unwrap();
                 let args = cmd
                     .get_args()
                     .map(|arg| arg.to_string_lossy())
@@ -1906,12 +1956,21 @@ print("{}")
                 assert_eq!(args.contains(":/output/RuntimeRoot:ro"), !unpack);
                 assert_eq!(args.contains("--generate-catalog"), !unpack);
                 assert!(!args.contains("/input/catalog"));
+                assert!(!args.contains("/input/previous") && !args.contains("XSIM_REFRESH"));
                 let own = DmgPreflightPlan {
                     coresim_root: None,
                     ..plan.clone()
                 };
-                let cmd =
-                    image_command(&own, engine, "pinned", &root, &BTreeMap::new(), unpack).unwrap();
+                let cmd = image_command(
+                    &own,
+                    engine,
+                    "pinned",
+                    &root,
+                    &BTreeMap::new(),
+                    unpack,
+                    None,
+                )
+                .unwrap();
                 assert!(
                     cmd.get_args()
                         .all(|arg| !arg.to_string_lossy().contains("/input/coresim"))
@@ -2127,6 +2186,7 @@ mod worker_tests {
                     &root,
                     &BTreeMap::new(),
                     unpack,
+                    None,
                 )
                 .unwrap();
                 let args = cmd
@@ -2134,6 +2194,7 @@ mod worker_tests {
                     .map(|arg| arg.to_string_lossy())
                     .collect::<Vec<_>>()
                     .join(" ");
+                assert!(!args.contains("/input/previous") && !args.contains("XSIM_REFRESH"));
                 assert!(args.contains("--network=none"));
                 assert!(args.contains("--read-only"));
                 assert!(args.contains("--cap-drop=ALL"));

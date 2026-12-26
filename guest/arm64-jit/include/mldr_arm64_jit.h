@@ -162,7 +162,7 @@ private:
     std::string cache_dir_;
 };
 
-/// ELF64 EM_AARCH64 static PT_LOAD loader for running clang-19 differential binaries unchanged.
+/// ELF64 EM_AARCH64 static PT_LOAD loader for running clang-21 differential binaries unchanged.
 struct LoadedElf {
     u64 entry_pc = 0;
     u64 stack_top = kDefaultStackTop;
