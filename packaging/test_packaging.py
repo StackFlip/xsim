@@ -243,6 +243,18 @@ class PackagingTests(unittest.TestCase):
 class ReleaseVerificationTests(unittest.TestCase):
     """Sign inconsistent releases to exercise checks beyond signature verification."""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        # Build both real packages once, including the native preparation helper.
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()
+        cls.packages = root / "packages"
+        for binary in build_release.HOST_BINARIES:
+            shutil.copy2("/bin/true", root / binary)
+        args = argparse.Namespace(version=build_release._workspace_version(), target_dir=root, out_dir=cls.packages)
+        with contextlib.redirect_stdout(io.StringIO()):
+            build_release.cmd_package_host(args)
+            build_release.cmd_package_deb(args)
+
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.dist = self.root / "dist"
@@ -252,11 +264,8 @@ class ReleaseVerificationTests(unittest.TestCase):
         self.sums = self.dist / "SHA256SUMS"
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         build_release.cmd_keygen(argparse.Namespace(out_dir=self.root, force=False))
-        for binary in build_release.HOST_BINARIES:
-            shutil.copy2("/bin/true", self.root / binary)
-        args = argparse.Namespace(version=self.version, target_dir=self.root, out_dir=self.dist)
-        build_release.cmd_package_host(args)
-        build_release.cmd_package_deb(args)
+        # Some tests rewrite or delete packages. Give each a private copy, never a hard link.
+        shutil.copytree(self.packages, self.dist)
         pins = tomllib.loads(build_release.FORKS_TOML_PATH.read_text())
         oci = tomllib.loads(build_release.OCI_TOML_PATH.read_text())
         self.files = build_release._release_files(self.dist, self.version, pins["milestone"], oci["tag"])

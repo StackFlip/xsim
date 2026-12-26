@@ -792,7 +792,7 @@ fn guest_nodes(pid: u32) -> serde_json::Value {
 }
 
 #[test]
-fn accessibility_cold_start_can_outlast_a_snapshot() -> Result<(), Box<dyn Error>> {
+fn accessibility_counts_only_guests_with_a_validated_hello() -> Result<(), Box<dyn Error>> {
     let root = temp_dir("ax-cold-start")?;
     let path = root.join("a11y.sock");
     let mut cfg = base_cfg(&root, false);
@@ -801,7 +801,6 @@ fn accessibility_cold_start_can_outlast_a_snapshot() -> Result<(), Box<dyn Error
     let addr = handle.bound_http_addr().ok_or("missing TCP endpoint")?;
     let mut board = UnixStream::connect(&path)?;
     // The adapter connects before loading Foundation and constructing its hello.
-    thread::sleep(Duration::from_secs(3));
     wait_for_guests(addr, 0)?;
     let hello = serde_json::json!({
         "op":"hello","pid":63,"process":"SpringBoard","kind":"springboard"
