@@ -1078,7 +1078,8 @@ fn flush_pending_offline_apps(
         );
     };
     for (bundle_dir, app_path) in pending {
-        let out = exec_install_booted(record, &data_dir, &appctl, &app_path, ctx.engine);
+        let prepared = crate::ipa::PreparedInstallApp::borrowed(&app_path);
+        let out = exec_install_booted(record, &data_dir, &appctl, &prepared, ctx.engine);
         if out.exit_code != 0 {
             let detail = if out.stderr.trim().is_empty() {
                 format!("exit code {}", out.exit_code)
@@ -1977,14 +1978,13 @@ fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlO
             Ok(prepared) => prepared,
             Err(err) => return SimctlOutcome::err(1, format!("simctl install: {err}")),
         };
-        let app_path = prepared.app_path();
         if let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt)) {
-            return exec_install_booted(&record, &data_dir, &appctl, app_path, ctx.engine);
+            return exec_install_booted(&record, &data_dir, &appctl, &prepared, ctx.engine);
         }
         if sess_state != SessionState::Dead {
             return SimctlOutcome::err(EXIT_UNSUPPORTED, "in-guest appctl bridge is unavailable");
         }
-        if let Err(err) = crate::session::install_app(&data_dir, app_path, ctx.engine) {
+        if let Err(err) = crate::session::install_prepared_app(&data_dir, &prepared, ctx.engine) {
             return SimctlOutcome::err(1, err);
         }
         SimctlOutcome::ok_text(String::new())
@@ -1996,15 +1996,15 @@ fn exec_install_booted(
     record: &SessionRecord,
     data_dir: &Path,
     appctl: &str,
-    app_path: &Path,
+    prepared: &crate::ipa::PreparedInstallApp,
     engine: ContainerEngine,
 ) -> SimctlOutcome {
-    let (bundle_id, _exec) = match crate::store::read_bundle_plist(app_path) {
+    let (bundle_id, _exec) = match crate::store::read_bundle_plist(prepared.app_path()) {
         Ok(info) => info,
         Err(err) => return SimctlOutcome::err(1, err),
     };
     let (stage_dir, darwin_app) =
-        match crate::session::stage_bundle_for_appctl(data_dir, app_path, engine) {
+        match crate::session::stage_prepared_bundle_for_appctl(data_dir, prepared, engine) {
             Ok(staged) => staged,
             Err(err) => return SimctlOutcome::err(1, err),
         };

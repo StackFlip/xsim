@@ -35,6 +35,7 @@ use xsim_runtime::{
 };
 
 use crate::device_types::has_60hz_screen;
+use crate::ipa::PreparedInstallApp;
 use crate::runtime_cmd::check_pinned_platform;
 use crate::store::{
     DeviceLayout, FileLock, SessionRecord, StoredDevice, device_layout, generate_uuid_v4_upper,
@@ -3923,6 +3924,19 @@ pub fn install_app(
     app_path: &Path,
     engine: ContainerEngine,
 ) -> Result<String, String> {
+    install_prepared_app(
+        device_data_dir,
+        &PreparedInstallApp::borrowed(app_path),
+        engine,
+    )
+}
+
+pub(crate) fn install_prepared_app(
+    device_data_dir: &Path,
+    prepared: &PreparedInstallApp,
+    engine: ContainerEngine,
+) -> Result<String, String> {
+    let app_path = prepared.app_path();
     if app_path.extension().and_then(|s| s.to_str()) != Some("app") || !app_path.is_dir() {
         return Err(format!(
             "invalid .app bundle path: `{}`",
@@ -3943,21 +3957,26 @@ pub fn install_app(
     let container_uuid = generate_uuid_v4_upper()?;
     let uuid_dir = bundle_root.join(container_uuid);
     let dest = uuid_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(device_data_dir, &bundle_root, app_path, &dest) {
+    if let Err(err) = install_bundle_on_host(
+        device_data_dir,
+        &bundle_root,
+        &PreparedInstallApp::borrowed(app_path),
+        &dest,
+    ) {
         if engine == ContainerEngine::Podman {
             podman_install_bundle(device_data_dir, app_path, &uuid_dir)?;
         } else {
             return Err(err);
         }
     }
-    stage_pending_offline_install(device_data_dir, &bundle_id, app_path, app_name, engine)?;
+    stage_pending_offline_install(device_data_dir, &bundle_id, prepared, app_name, engine)?;
     Ok(bundle_id)
 }
 
 fn stage_pending_offline_install(
     device_data_dir: &Path,
     bundle_id: &str,
-    app_path: &Path,
+    prepared: &PreparedInstallApp,
     app_name: &std::ffi::OsStr,
     engine: ContainerEngine,
 ) -> Result<(), String> {
@@ -3969,10 +3988,10 @@ fn stage_pending_offline_install(
         remove_dir_tree(&pending_dir, engine)?;
     }
     let pending_dest = pending_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(device_data_dir, &pending_dir, app_path, &pending_dest)
+    if let Err(err) = install_bundle_on_host(device_data_dir, &pending_dir, prepared, &pending_dest)
     {
         if engine == ContainerEngine::Podman {
-            podman_install_bundle(device_data_dir, app_path, &pending_dir)?;
+            podman_install_bundle(device_data_dir, prepared.app_path(), &pending_dir)?;
         } else {
             return Err(err);
         }
@@ -3983,14 +4002,15 @@ fn stage_pending_offline_install(
 fn install_bundle_on_host(
     confined_root: &Path,
     bundle_root: &Path,
-    app_path: &Path,
+    prepared: &PreparedInstallApp,
     dest: &Path,
 ) -> Result<(), String> {
+    let app_path = prepared.app_path();
     crate::safe_path::create_dir_all_confined(confined_root, bundle_root)?;
     if let Some(parent) = dest.parent() {
         crate::safe_path::create_dir_all_confined(confined_root, parent)?;
         crate::safe_path::reject_symlink_ancestors(confined_root, dest)?;
-        if reflink_copy_bundle(app_path, parent) {
+        if prepared.try_move_to(dest) || reflink_copy_bundle(app_path, parent) {
             return Ok(());
         }
     }
@@ -4094,6 +4114,19 @@ pub fn stage_bundle_for_appctl(
     app_path: &Path,
     engine: ContainerEngine,
 ) -> Result<(PathBuf, String), String> {
+    stage_prepared_bundle_for_appctl(
+        device_data_dir,
+        &PreparedInstallApp::borrowed(app_path),
+        engine,
+    )
+}
+
+pub(crate) fn stage_prepared_bundle_for_appctl(
+    device_data_dir: &Path,
+    prepared: &PreparedInstallApp,
+    engine: ContainerEngine,
+) -> Result<(PathBuf, String), String> {
+    let app_path = prepared.app_path();
     if app_path.extension().and_then(|s| s.to_str()) != Some("app") || !app_path.is_dir() {
         return Err(format!(
             "invalid .app bundle path: `{}`",
@@ -4107,7 +4140,7 @@ pub fn stage_bundle_for_appctl(
     let stage_dir = device_data_dir.join("tmp").join(&nonce);
     crate::safe_path::reject_symlink_ancestors(device_data_dir, &stage_dir)?;
     let staged_host = stage_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(device_data_dir, &stage_dir, app_path, &staged_host) {
+    if let Err(err) = install_bundle_on_host(device_data_dir, &stage_dir, prepared, &staged_host) {
         if engine == ContainerEngine::Podman {
             crate::safe_path::reject_symlink_ancestors(device_data_dir, &stage_dir)?;
             podman_stage_tmp_bundle(app_path, &stage_dir)?;
