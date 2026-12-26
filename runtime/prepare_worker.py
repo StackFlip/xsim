@@ -86,7 +86,7 @@ def build_shared_cache(runtime: Path, cache: Path) -> None:
     arch = prep.sysroot_arch(DARLING)
     print("Building the shared library cache...", file=sys.stderr)
     run = subprocess.run(
-        ["bash", "-c", prep.dyld_cache_script(arch, verbose=False)],
+        ["bash", "-c", prep.dyld_cache_script(arch, darling_root=DARLING, verbose=False)],
         env={**os.environ, "DPREFIX": prep.DYLD_CACHE_PREFIX, "DSERVER_LOG_LEVEL": "warning"},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,

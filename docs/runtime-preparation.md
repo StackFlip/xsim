@@ -110,9 +110,13 @@ to the new cache directory.
 
 Three system libraries of a simulator come from the host: the kernel,
 platform and pthread libraries, here from Darling in the runtime image. On
-`x86_64` the cache holds them too. Otherwise the loader patches every use of
-them in every library, in every process: 60 percent of the work of a program
-start. The manifest records the UUID of each, and how the cache names it. Each
+`x86_64` the cache holds them too when the image's kernel library does not
+interpose functions. Apple's builder excludes interposing libraries and their
+dependents. For an interposing kernel, preparation uses stand-ins for all three
+libraries so the rest of the cache can still be built. With stand-ins, the
+loader patches every use of those libraries in every process. This accounts
+for 60 percent of the work of a program start. When the cache holds the real
+libraries, the manifest records their UUIDs and how the cache names them. Each
 boot compares the UUIDs with the image it runs in, and tells the loader about
 the cached libraries only if all three are the same. With another image the
 simulator works, but its programs start slower. A refresh therefore builds a
