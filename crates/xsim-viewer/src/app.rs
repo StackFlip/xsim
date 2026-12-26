@@ -187,7 +187,20 @@ enum PointerMode {
     Pinch,
 }
 
+#[derive(Default)]
+struct Visibility {
+    occluded: bool,
+    minimized: bool,
+}
+
+impl Visibility {
+    fn hidden(&self, (width, height): (u32, u32)) -> bool {
+        self.occluded || self.minimized || width == 0 || height == 0
+    }
+}
+
 struct ViewerApp {
+    visibility: Visibility,
     cfg: ViewerCliConfig,
     base_shm_path: PathBuf,
     active_display_id: Arc<AtomicU32>,
@@ -253,6 +266,7 @@ impl ViewerApp {
         let active_display = cfg.display_id;
         let initial_shm = resolve_display_shm_path(&shm_path, active_display);
         Self {
+            visibility: Visibility::default(),
             cfg,
             base_shm_path: shm_path,
             active_display_id: Arc::new(AtomicU32::new(active_display)),
@@ -384,7 +398,19 @@ impl ViewerApp {
         }
     }
 
+    fn is_minimized(&self) -> bool {
+        // X11 unmapping need not produce Occluded. Avoid a synchronous X11
+        // property query on the focused path. Unknown state stays drawable.
+        self.window
+            .as_ref()
+            .is_some_and(|win| !win.has_focus() && win.is_minimized() == Some(true))
+    }
+
     fn handle_redraw(&mut self, event_loop: &ActiveEventLoop) {
+        self.visibility.minimized = self.is_minimized();
+        if self.visibility.hidden(self.window_size) {
+            return;
+        }
         if let Err(err) = self.poll_next_frame() {
             self.shutdown_with_error(event_loop, err);
             return;
@@ -404,9 +430,6 @@ impl ViewerApp {
 
     fn present_pending(&mut self) -> Result<(), String> {
         let (win_w, win_h) = self.window_size;
-        if win_w == 0 || win_h == 0 {
-            return Ok(());
-        }
         // Every RedrawRequested replays the current source. Dirty only controls rasterization.
         self.refresh_toolbar_strip(win_w);
         let top_inset_px = if self.cfg.show_toolbar {
@@ -473,7 +496,9 @@ impl ViewerApp {
     }
 
     fn request_redraw(&self) {
-        if let Some(win) = &self.window {
+        if !self.visibility.hidden(self.window_size)
+            && let Some(win) = &self.window
+        {
             win.request_redraw();
         }
     }
@@ -969,6 +994,10 @@ impl ApplicationHandler<ViewerUserEvent> for ViewerApp {
     ) {
         match event {
             WindowEvent::CloseRequested => self.shutdown_clean(event_loop),
+            WindowEvent::Occluded(occluded) => {
+                self.visibility.occluded = occluded;
+                self.request_redraw();
+            }
             WindowEvent::Resized(new_size) => {
                 self.window_size = (new_size.width, new_size.height);
                 if let Some(presenter) = self.presenter.as_mut() {
@@ -1018,15 +1047,24 @@ impl ApplicationHandler<ViewerUserEvent> for ViewerApp {
             self.shutdown_clean(event_loop);
             return;
         }
-        match self.poll_next_frame() {
-            Ok(true) if self.window_size.0 > 0 && self.window_size.1 > 0 => self.request_redraw(),
-            Ok(_) => {}
-            Err(err) => {
-                self.shutdown_with_error(event_loop, err);
-                return;
+        // Recheck even on a still screen. The WM can clear its hidden
+        // property after the expose event, with no subsequent frame pending.
+        if self.visibility.minimized && !self.is_minimized() {
+            self.visibility.minimized = false;
+            self.request_redraw();
+        }
+        let hidden = self.visibility.hidden(self.window_size);
+        if !hidden {
+            match self.poll_next_frame() {
+                Ok(true) => self.request_redraw(),
+                Ok(_) => {}
+                Err(err) => {
+                    self.shutdown_with_error(event_loop, err);
+                    return;
+                }
             }
         }
-        let flow = if self.has_dmabuf() {
+        let flow = if !self.visibility.minimized && (hidden || self.has_dmabuf()) {
             self.cfg
                 .exit_after_ms
                 .map_or(ControlFlow::Wait, |limit_ms| {
@@ -1134,6 +1172,22 @@ const fn hotkey_action(code: KeyCode, shift: bool) -> Option<ToolbarAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_requires_all_hidden_signals_to_clear() {
+        let mut visibility = Visibility::default();
+        let size = (420, 910);
+        assert!(!visibility.hidden(size));
+        visibility.occluded = true;
+        assert!(visibility.hidden(size));
+        visibility.minimized = true;
+        visibility.occluded = false;
+        assert!(visibility.hidden(size));
+        visibility.minimized = false;
+        assert!(visibility.hidden((0, 910)));
+        assert!(visibility.hidden((420, 0)));
+        assert!(!visibility.hidden(size));
+    }
 
     #[test]
     fn mailbox_coalesces_owned_frames_and_wakes_for_disconnect() {
