@@ -1,6 +1,9 @@
 //! Integration tests for Milestone 3 (`simctl xctest`: `.xctestrun`, `.xcresult`,
 //! `JUnit` XML, LCOV/profdata coverage, and Stage G fleet-aligned pool sharding).
 
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -626,14 +629,13 @@ fn shard_caps_deduplicated_devices_only_when_requested() {
 }
 
 fn write_stub_xsim_script(path: &Path, log_path: &Path, leases_dir: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
     let script = format!(
         "#!/bin/sh\nset -eu\nudid=\"$3\"\n[ -f \"{}/${{udid}}.json\" ]\nprintf '%s\\n' \"$*\" >> \"{}\"\necho \"Test Case '-[Shard testPass]' passed (0.005 seconds).\"\n",
         leases_dir.display(),
         log_path.display()
     );
     assert!(fs::write(path, script).is_ok());
-    assert!(fs::set_permissions(path, fs::Permissions::from_mode(0o755)).is_ok());
+    assert!(test_support::make_executable(path).is_ok());
 }
 
 fn assert_single_pool_device(ctx: &SimctlContext, xcr: &Path, expected: &str) {
@@ -828,7 +830,6 @@ Test Case 'Module.MathTests.testBad' failed (0.004 seconds).
 
 #[test]
 fn xctest_live_swift_stream_without_coverage_and_failed_exit() {
-    use std::os::unix::fs::PermissionsExt as _;
     let root = fresh_temp_dir("swift-stream");
     let ctx = make_ctx(&root);
     seed_pool_devices(&ctx, "D1", "D2");
@@ -843,7 +844,7 @@ test "$7 $8 $9 ${10}" = "--event-stream-version 0 --filter Suite/test"
 echo '{"kind":"event","payload":{"kind":"testCaseEnded","testID":"Suite/test"}}' > "$6"
 "#;
         fs::write(&stub, format!("{script}exit {code}\n")).unwrap();
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        test_support::make_executable(&stub).unwrap();
         let run = run_cmd(
             &ctx,
             &[
@@ -891,7 +892,6 @@ fn seed_fleet_lease(ctx: &SimctlContext, udid: &str, owner_kind: &str) -> PathBu
 
 #[test]
 fn xctest_explicit_booted_device_reuses_active_simctl_lease_and_blocks_xctest_lease() {
-    use std::os::unix::fs::PermissionsExt as _;
     let root = fresh_temp_dir("simctl-lease");
     let ctx = make_ctx(&root);
     let d1 = "11111111-1111-4111-8111-111111111111";
@@ -921,7 +921,7 @@ fn xctest_explicit_booted_device_reuses_active_simctl_lease_and_blocks_xctest_le
         )
         .is_ok()
     );
-    assert!(fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).is_ok());
+    assert!(test_support::make_executable(&stub).is_ok());
 
     let run = run_cmd(
         &ctx,
@@ -998,7 +998,6 @@ fn staged_run(
     script: &str,
     extra: &[&str],
 ) -> std::io::Result<SimctlOutcome> {
-    use std::os::unix::fs::PermissionsExt as _;
     let bin = root.join("xsim");
     fs::write(
         &bin,
@@ -1006,7 +1005,7 @@ fn staged_run(
             "#!/bin/sh\nset -eu\ncd \"$XSIM_STATE_DIR\"\nbase=devices/D/session/device/data/tmp\n{script}\n"
         ),
     )?;
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    test_support::make_executable(&bin)?;
     let plan = root.join("plan.xctestrun");
     let result = root.join("result.xcresult");
     let junit = root.join("result.xml");
@@ -1292,7 +1291,6 @@ fn hosted_outer_watchdog_terminates_and_collects_partial_artifacts() -> std::io:
     reason = "isolate the fake engine PATH and capture stderr in a child test"
 )]
 fn hosted_timeout_case(outer: bool) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     const ROOT: &str = "XSIM_TEST_HOSTED_ROOT";
     if let Some(root) = std::env::var_os(ROOT) {
         return run_hosted_timeout_fixture(Path::new(&root), outer);
@@ -1325,7 +1323,7 @@ exit 124
 "#
         ),
     )?;
-    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755))?;
+    test_support::make_executable(&engine)?;
     let result = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", name, "--nocapture"])
         .env(ROOT, &root)
@@ -1409,12 +1407,11 @@ fn run_ci_fixture(
     script: &str,
     flags: &[&str],
 ) -> std::io::Result<SimctlOutcome> {
-    use std::os::unix::fs::PermissionsExt as _;
     let plan = root.join("plan.xctestrun");
     write_two_case_xctestrun(&plan);
     let stub = root.join("runner");
     fs::write(&stub, format!("#!/bin/sh\nset -eu\n{script}\n"))?;
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+    test_support::make_executable(&stub)?;
     let mut args = vec![
         "xctest",
         "run",

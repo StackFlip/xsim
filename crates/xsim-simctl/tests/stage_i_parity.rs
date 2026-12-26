@@ -254,6 +254,114 @@ fn clone_copies_data_dir_and_rejects_booted_device() {
     assert!(fs::remove_dir_all(&root).is_ok());
 }
 
+#[test]
+fn diagnose_takes_the_booted_devices_and_no_secret_settings() {
+    let root = fresh_temp_dir("diagnose");
+    let mut ctx = make_ctx(&root);
+    for (key, value) in [
+        ("XSIM_CI_PROFILE", "lavapipe-2x"),
+        ("XSIM_SERVE_AUTH_TOKEN", "hunter2"),
+        ("PASSWORD", "hunter2"),
+    ] {
+        ctx.env_vars.insert(key.to_owned(), value.to_owned());
+    }
+    let (on, off) = (
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+    );
+    let set = DeviceSet {
+        devices: [on, off]
+            .map(|udid| {
+                stored_dev(
+                    udid,
+                    "Phone",
+                    "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+                    "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+                )
+            })
+            .to_vec(),
+        ..DeviceSet::default()
+    };
+    assert!(save_device_set(&ctx.paths, &set).is_ok());
+    for udid in [on, off] {
+        let logs = device_layout(&ctx.paths, udid).logs_dir;
+        assert!(fs::create_dir_all(&logs).is_ok());
+        assert!(fs::write(logs.join("a.log"), udid).is_ok());
+    }
+    let mut number = 0;
+    let mut diagnose = |ctx: &SimctlContext, extra: &[&str]| {
+        number += 1;
+        let out = root.join(format!("report{number}"));
+        let output = format!("--output={}", out.display());
+        let args = [&["diagnose", "--no-archive", &output], extra].concat();
+        let outcome = run_cmd(ctx, &args);
+        assert_eq!(outcome.exit_code, EXIT_OK, "stderr: {}", outcome.stderr);
+        assert_eq!(outcome.stdout, format!("{}\n", out.display()));
+        assert!(outcome.stderr.contains("before you share"));
+        let has = |udid: &str| out.join(udid).join("logs/a.log").is_file();
+        let facts = fs::read_to_string(out.join("host.txt")).unwrap_or_default();
+        assert!(facts.contains("XSIM_CI_PROFILE=lavapipe-2x"), "{facts}");
+        assert!(!facts.contains("hunter2"), "{facts}");
+        assert!(out.join("list.json").is_file());
+        (has(on), has(off))
+    };
+    assert_eq!(diagnose(&ctx, &[]), (true, true), "none is booted");
+    assert_eq!(diagnose(&ctx, &["--udid", off]), (false, true));
+    let (stop, handle, _) = seed_booted_session(&ctx, &root, on);
+    assert_eq!(diagnose(&ctx, &[]), (true, false));
+    assert_eq!(diagnose(&ctx, &["--all-logs"]), (true, true));
+    let unknown = run_cmd(&ctx, &["diagnose", "--udid=nobody"]);
+    assert_ne!(unknown.exit_code, EXIT_OK);
+    stop_mock_serve(&stop, handle);
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+#[test]
+fn rename_changes_only_the_name_and_also_while_booted() {
+    let root = fresh_temp_dir("rename");
+    let ctx = make_ctx(&root);
+    let (udid, other) = (
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+    );
+    let phone = |udid: &str, name: &str| {
+        stored_dev(
+            udid,
+            name,
+            "com.apple.CoreSimulator.SimDeviceType.iPhone-16",
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+        )
+    };
+    let set = DeviceSet {
+        devices: vec![phone(udid, "Old Name"), phone(other, "Other")],
+        ..DeviceSet::default()
+    };
+    assert!(save_device_set(&ctx.paths, &set).is_ok());
+    let devices = || load_device_set(&ctx.paths).unwrap_or_default().devices;
+
+    let renamed = run_cmd(&ctx, &["rename", "Old Name", "New Name"]);
+    assert_eq!(renamed.exit_code, EXIT_OK, "stderr: {}", renamed.stderr);
+    assert_eq!(renamed.stdout, "");
+    assert_eq!(
+        devices(),
+        vec![phone(udid, "New Name"), phone(other, "Other")]
+    );
+
+    let (stop, handle, _) = seed_booted_session(&ctx, &root, udid);
+    let booted = run_cmd(&ctx, &["rename", "booted", "Running"]);
+    stop_mock_serve(&stop, handle);
+    assert_eq!(booted.exit_code, EXIT_OK, "stderr: {}", booted.stderr);
+    assert_eq!(devices().first().map(|d| d.name.as_str()), Some("Running"));
+
+    let before = devices();
+    assert_ne!(
+        run_cmd(&ctx, &["rename", "Missing", "X"]).exit_code,
+        EXIT_OK
+    );
+    assert_eq!(devices(), before);
+    assert!(fs::remove_dir_all(&root).is_ok());
+}
+
 fn seed_pair_devices(ctx: &SimctlContext, watch: &str, p1: &str, p2: &str) {
     let set = DeviceSet {
         devices: vec![
@@ -670,6 +778,22 @@ fn keychain_adds_pem_der_certs_and_resets_cleanly() {
     assert!(fs::remove_dir_all(&root).is_ok());
 }
 
+fn verify_appinfo(ctx: &SimctlContext, udid: &str) {
+    let info = run_cmd(ctx, &["appinfo", udid, "com.example.SampleApp"]);
+    assert_eq!(info.exit_code, EXIT_OK, "stderr: {}", info.stderr);
+    assert!(info.stdout.starts_with("{\n    ApplicationType = User;\n"));
+    assert!(info.stdout.ends_with(";\n}\n"));
+    assert!(info.stdout.contains("    CFBundleName = SampleApp;\n"));
+    assert!(
+        info.stdout
+            .contains("        \"group.com.example.shared\" = ")
+    );
+    let unknown = run_cmd(ctx, &["appinfo", udid, "com.example.Absent"]);
+    assert_eq!(unknown.exit_code, 1);
+    assert_eq!(unknown.stdout, "");
+    assert!(unknown.stderr.contains("com.example.Absent"));
+}
+
 fn verify_listapps_and_env(ctx: &SimctlContext, udid: &str, session_dir: &Path) {
     let list_json = run_cmd(ctx, &["listapps", udid, "--json"]);
     assert_eq!(list_json.exit_code, EXIT_OK, "stderr: {}", list_json.stderr);
@@ -718,7 +842,6 @@ fn verify_listapps_and_env(ctx: &SimctlContext, udid: &str, session_dir: &Path) 
         data_darwin: "/data".to_owned(),
         logs_darwin: "/logs".to_owned(),
         env: env_map,
-        audio_dylib_darwin: None,
     };
     assert!(
         fs::write(
@@ -766,6 +889,10 @@ fn listapps_and_getenv_enforce_booted_state_and_match_fixtures() {
         EXIT_INVALID_STATE
     );
     assert_eq!(
+        run_cmd(&ctx, &["appinfo", udid, "com.example.SampleApp"]).exit_code,
+        EXIT_INVALID_STATE
+    );
+    assert_eq!(
         run_cmd(&ctx, &["getenv", udid, "XSIM_VAR"]).exit_code,
         EXIT_INVALID_STATE
     );
@@ -788,10 +915,62 @@ fn listapps_and_getenv_enforce_booted_state_and_match_fixtures() {
         &data_dir.join("Containers/Shared/AppGroup/GRP1"),
         "group.com.example.shared",
     );
+    write_mcm_metadata(
+        &data_dir.join("Containers/Shared/AppGroup/GRP2"),
+        "group.com.example.other",
+    );
+    let program = app_dir.join("SampleApp");
+    assert!(fs::write(program, program_with_groups(&["group.com.example.shared"])).is_ok());
 
     verify_listapps_and_env(&ctx, udid, &session_dir);
+    verify_appinfo(&ctx, udid);
+    verify_group_containers(&ctx, udid, &data_dir);
     stop_mock_serve(&stop, handle);
     assert!(fs::remove_dir_all(&root).is_ok());
+}
+
+/// The smallest program with entitlements: a header and one segment with one section.
+fn program_with_groups(groups: &[&str]) -> Vec<u8> {
+    let list = groups.join("</string><string>");
+    let xml = format!(
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.application-groups</key><array><string>{list}</string></array></dict></plist>"
+    );
+    let words =
+        |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let mut out = words(&[0xfeed_facf, 0x0100_0007, 3, 2, 1, 152, 0, 0, 0x19, 152]);
+    out.resize(104, 0);
+    out.extend(b"__entitlements\0\0__TEXT\0\0\0\0\0\0\0\0\0\0");
+    out.extend(words(&[
+        0,
+        0,
+        u32::try_from(xml.len()).unwrap_or(0),
+        0,
+        184,
+    ]));
+    out.resize(184, 0);
+    out.extend(xml.into_bytes());
+    out
+}
+
+fn verify_group_containers(ctx: &SimctlContext, udid: &str, data_dir: &Path) {
+    let app = "com.example.SampleApp";
+    let shared = data_dir.join("Containers/Shared/AppGroup/GRP1");
+    let groups = run_cmd(ctx, &["get_app_container", udid, app, "groups"]);
+    assert_eq!(groups.exit_code, EXIT_OK, "stderr: {}", groups.stderr);
+    let line = format!("group.com.example.shared\t{}\n", shared.display());
+    assert_eq!(groups.stdout, line, "only the groups of this app");
+    let one = ["get_app_container", udid, app, "group.com.example.shared"];
+    assert_eq!(run_cmd(ctx, &one).stdout, format!("{}\n", shared.display()));
+    let other = ["get_app_container", udid, app, "group.com.example.other"];
+    let refused = run_cmd(ctx, &other);
+    assert_eq!((refused.exit_code, refused.stdout.as_str()), (1, ""));
+    assert!(refused.stderr.contains("group.com.example.other"));
+    let listed = parse_json(&run_cmd(ctx, &["listapps", udid, "--json"]).stdout);
+    let listed = listed.pointer("/com.example.SampleApp/GroupContainers");
+    assert_eq!(
+        listed.and_then(Value::as_object).map(serde_json::Map::len),
+        Some(1)
+    );
 }
 
 fn parse_err_for(args: &[&str]) -> bool {
@@ -805,6 +984,11 @@ fn rejects_invalid_args_and_negative_space_states_across_stage_i_verbs() {
         &["clone"][..],
         &["clone", "dev", "  "],
         &["clone", "dev", "name", "extra"],
+        &["rename", "dev"],
+        &["rename", "dev", "  "],
+        &["rename", "dev", "name", "extra"],
+        &["appinfo", "dev"],
+        &["appinfo", "dev", "app", "extra"],
         &["pair", "watch"],
         &["pair", "w", "p", "extra"],
         &["unpair"],

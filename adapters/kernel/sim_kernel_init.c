@@ -16,6 +16,9 @@
 #define XSIM_LINUX_SYS_MPROTECT 10L
 #define XSIM_LINUX_SYS_MUNMAP 11L
 #define XSIM_LINUX_SYS_BRK 12L
+#define XSIM_LINUX_SYS_SETPRIORITY 141L
+#define XSIM_LINUX_SYS_IOPRIO_SET 251L
+#define XSIM_LINUX_SYS_READLINKAT 267L
 #define XSIM_LINUX_SYS_PRCTL 157L
 #define XSIM_LINUX_SYS_EXIT_GROUP 231L
 #define XSIM_LINUX_SYS_OPENAT 257L
@@ -25,6 +28,9 @@
 #define XSIM_LINUX_SYS_READ 63L
 #define XSIM_LINUX_SYS_WRITE 64L
 #define XSIM_LINUX_SYS_EXIT_GROUP 94L
+#define XSIM_LINUX_SYS_SETPRIORITY 140L
+#define XSIM_LINUX_SYS_IOPRIO_SET 30L
+#define XSIM_LINUX_SYS_READLINKAT 78L
 #define XSIM_LINUX_SYS_PRCTL 167L
 #define XSIM_LINUX_SYS_BRK 214L
 #define XSIM_LINUX_SYS_MUNMAP 215L
@@ -291,7 +297,47 @@ static const char *xsim_extract_cmd_str(const char *const apple[])
             }
         }
     }
-    return "/usr/libexec/xsim-sim";
+    /* The guest executable_path precedes the loader's Linux executable.
+     * Older loaders supply the path directly as apple[0]. */
+    if (apple && apple[0] && apple[0][0] == '/') return apple[0];
+    return NULL;
+}
+
+static void xsim_background_priority(const char *const envp[], const char *path)
+{
+    static const char key[] = "XSIM_BG_NICE_PROGS=";
+    const char *list = NULL;
+    for (size_t i = 0; envp && envp[i]; ++i) {
+        if (xsim_starts_with(envp[i], key)) {
+            list = envp[i] + sizeof(key) - 1;
+            break;
+        }
+    }
+    if (!list || !*list) return;
+    char exe[4096];
+    if (!path) {
+        long n = __linux_syscall(XSIM_LINUX_SYS_READLINKAT, XSIM_AT_FDCWD,
+            (long)"/proc/self/exe", (long)exe, sizeof(exe), 0, 0);
+        if (n <= 0 || (size_t)n >= sizeof(exe)) return;
+        exe[n] = 0;
+        path = exe;
+    }
+    const char *name = path;
+    for (; *path; ++path) if (*path == '/') name = path + 1;
+    if (!*name) return;
+    size_t len = xsim_str_len(name);
+    while (*list) {
+        const char *end = list;
+        while (*end && *end != ',') ++end;
+        if ((size_t)(end - list) == len && xsim_starts_with(list, name)) {
+            /* Before worker threads inherit base_nice. Both hints are best effort. */
+            (void)__linux_syscall(XSIM_LINUX_SYS_SETPRIORITY, 0 /* PRIO_PROCESS */, 0, 10, 0, 0, 0);
+            (void)__linux_syscall(XSIM_LINUX_SYS_IOPRIO_SET, 1 /* WHO_PROCESS */, 0,
+                                  (2L /* CLASS_BE */ << 13) | 7, 0, 0, 0);
+            return;
+        }
+        list = *end ? end + 1 : end;
+    }
 }
 
 static int xsim_apply_proc_mm_map(
@@ -369,6 +415,7 @@ static void xsim_repair_proc_env_if_needed(const char *const envp[], const char 
     }
 
     const char *cmd_str = xsim_extract_cmd_str(apple);
+    if (!cmd_str) cmd_str = "/usr/libexec/xsim-sim";
     size_t cmd_bytes = chk.cmdline_ok ? 0U : (xsim_str_len(cmd_str) + 1U);
     size_t map_size = (cmd_bytes + env_bytes + 4095U) & ~(size_t)4095U;
     long mrc = __linux_syscall(
@@ -409,6 +456,7 @@ void __init_libsystem_sim_kernel(const void *functions, const char *const envp[]
         (void)__linux_syscall(XSIM_LINUX_SYS_EXIT_GROUP, 1, 0, 0, 0, 0, 0);
         __builtin_trap();
     }
+    xsim_background_priority(envp, xsim_extract_cmd_str(apple));
     xsim_seal_shared_cache_gaps();
     xsim_repair_proc_env_if_needed(envp, apple);
 }
@@ -789,3 +837,75 @@ static const struct xsim_interpose_tuple xsim_interpose_workqueue_setup = {
     (const void *)xsim_interposed_workqueue_setup,
     (const void *)xsim_orig_workqueue_setup,
 };
+
+#ifdef __APPLE__
+extern uint64_t xsim_orig_mach_boottime_usec(void) __asm__("_mach_boottime_usec");
+extern int xsim_orig_sysctl(int *, unsigned int, void *, size_t *, void *, size_t)
+    __asm__("___sysctl");
+#else
+extern uint64_t xsim_orig_mach_boottime_usec(void);
+extern int xsim_orig_sysctl(int *, unsigned int, void *, size_t *, void *, size_t);
+#endif
+
+struct xsim_boottime_tv {
+    int64_t tv_sec;
+    int32_t tv_usec;
+    int32_t pad;
+};
+_Static_assert(sizeof(struct xsim_boottime_tv) == 16, "LP64 timeval ABI");
+
+static uint64_t xsim_cached_boottime_usec;
+static struct xsim_boottime_tv xsim_cached_boottime_tv;
+static int xsim_cached_boottime_tv_ready;
+
+static uint64_t xsim_interposed_mach_boottime_usec(void)
+{
+    uint64_t cached = __atomic_load_n(&xsim_cached_boottime_usec, __ATOMIC_RELAXED);
+    if (cached != 0ULL) {
+        return cached;
+    }
+    uint64_t val = xsim_orig_mach_boottime_usec();
+    if (val != 0ULL) {
+        __atomic_store_n(&xsim_cached_boottime_usec, val, __ATOMIC_RELAXED);
+    }
+    return val;
+}
+
+static int xsim_interposed_sysctl(int *name, unsigned int namelen, void *oldp,
+                                  size_t *oldlenp, void *newp, size_t newlen)
+{
+    if (namelen == 2U && name != NULL && name[0] == 1 && name[1] == 21 &&
+        newp == NULL && newlen == 0U && oldp != NULL && oldlenp != NULL &&
+        *oldlenp >= sizeof(struct xsim_boottime_tv)) {
+        if (__atomic_load_n(&xsim_cached_boottime_tv_ready, __ATOMIC_ACQUIRE) != 0) {
+            xsim_copy_bytes(oldp, &xsim_cached_boottime_tv, sizeof(struct xsim_boottime_tv));
+            *oldlenp = sizeof(struct xsim_boottime_tv);
+            return 0;
+        }
+        int rc = xsim_orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+        if (rc == 0 && *oldlenp == sizeof(struct xsim_boottime_tv)) {
+            struct xsim_boottime_tv tv;
+            xsim_copy_bytes(&tv, oldp, sizeof(tv));
+            if (tv.tv_sec > 0) {
+                xsim_cached_boottime_tv = tv;
+                __atomic_store_n(&xsim_cached_boottime_tv_ready, 1, __ATOMIC_RELEASE);
+            }
+        }
+        return rc;
+    }
+    return xsim_orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+}
+
+#ifdef __APPLE__
+__attribute__((used, section("__DATA,__interpose")))
+static const struct xsim_interpose_tuple xsim_interpose_mach_boottime_usec = {
+    (const void *)xsim_interposed_mach_boottime_usec,
+    (const void *)xsim_orig_mach_boottime_usec,
+};
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct xsim_interpose_tuple xsim_interpose_sysctl = {
+    (const void *)xsim_interposed_sysctl,
+    (const void *)xsim_orig_sysctl,
+};
+#endif

@@ -1,21 +1,29 @@
 #![forbid(unsafe_code)]
 //! Two-tier boot budget contracts and upstream OCI container engine specification (ADR-0002, ADR-0004).
 
-pub mod fex;
+mod cache_order;
+pub mod clipboard;
+mod dyld_cache;
 pub mod guest_abi;
+pub mod host_check;
 pub mod jetsam;
 pub mod manifest;
 pub mod multi_os;
 pub mod onboarding;
 pub mod pool;
 pub mod prepare;
+pub mod refresh;
 pub mod supervisor;
+#[cfg(test)]
+mod test_support;
 pub mod tz;
 
+pub use dyld_cache::shared_cache_hint;
 pub use manifest::{
     BridgePathMeta, BridgesMeta, CONTAINER_BOOT_SCRIPT_MOUNT, CONTAINER_DYLD_CACHE_MOUNT,
-    CatalogMeta, CoreSimMeta, DiscoveredRuntime, DyldCacheMeta, EMBEDDED_IN_CONTAINER_BOOT_PY,
-    GuestDiagnostics, OverlayMeta, PreparedRuntimeManifest, PreparedSessionLaunch, SpawnEnv,
+    CacheMatch, CatalogMeta, CoreSimMeta, DiscoveredRuntime, DyldCacheMeta,
+    EMBEDDED_IN_CONTAINER_BOOT_PY, GuestDiagnostics, LibraryIdentity, OverlayMeta,
+    PreparedRuntimeManifest, PreparedSessionLaunch, STALE_CACHE_HINT, SpawnEnv,
     build_exec_spawn_argv, build_exec_spawn_argv_with_env, device_type_identifier_for_name,
     discover_prepared_runtimes, ensure_runtimes_dir_complete_for_pruning, resolve_guest_binary,
     runtime_identifier_for_version,
@@ -26,9 +34,10 @@ pub use onboarding::{
     probe_filesystem_type, probe_host_engines, probe_host_engines_with_env,
 };
 pub use prepare::{
-    DmgPreflightPlan, RuntimeAddInput, RuntimeStageResult, add_runtime, preflight_dmg_add,
-    remove_prepared_runtime_tree, validate_catalog_dir, validate_coresim_root,
+    DmgPreflightPlan, RuntimeAddInput, RuntimeSource, RuntimeStageResult, add_runtime,
+    preflight_dmg_add, remove_prepared_runtime_tree, validate_catalog_dir, validate_coresim_root,
 };
+pub use refresh::{RuntimeRefreshInput, refresh_runtime};
 
 use std::fmt;
 use std::path::PathBuf;
@@ -433,7 +442,7 @@ mod tests {
                     .any(|arg| arg == "/tmp/prefix:/var/lib/xsim/session:rw")
             );
             assert!(!argv.iter().any(|arg| arg == "--privileged"
-                || arg == "--userns=keep-id"
+                || arg.starts_with("--userns")
                 || arg.contains("/dev/dri")
                 || arg.contains("nvidia")));
 

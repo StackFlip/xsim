@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
@@ -392,9 +392,9 @@ fn exec_lldb_config(
     ctx: &SimctlContext,
     device: &str,
     port: u16,
-    binary: Option<&std::path::Path>,
+    binary: Option<&Path>,
     arch: DebugArch,
-    out: Option<&std::path::Path>,
+    out: Option<&Path>,
     json_out: bool,
 ) -> SimctlOutcome {
     let (dev, _rec, _rts) = match resolve_booted_session(ctx, device) {
@@ -470,11 +470,7 @@ fn exec_serve(
 
 /// Render an `lldb` remote-iOS-simulator attach command script.
 #[must_use]
-pub fn render_lldb_attach_script(
-    port: u16,
-    binary: Option<&std::path::Path>,
-    arch: DebugArch,
-) -> String {
+pub fn render_lldb_attach_script(port: u16, binary: Option<&Path>, arch: DebugArch) -> String {
     let mut lines = vec![
         "platform select remote-ios".to_owned(),
         format!("settings set target.default-arch {}", arch.as_str()),
@@ -482,6 +478,8 @@ pub fn render_lldb_attach_script(
     if let Some(bin) = binary {
         lines.push(format!("target create \"{}\"", bin.display()));
     }
+    // The names of Apple's libraries come from the memory of the program. This makes LLDB read them faster.
+    lines.push("settings set target.process.memory-cache-line-size 65536".to_owned());
     lines.push(format!("gdb-remote 127.0.0.1:{port}"));
     format!("{}\n", lines.join("\n"))
 }
@@ -621,8 +619,12 @@ impl RspTargetState {
 }
 
 const HELPER: &str = include_str!("../../../runtime/ptrace_target.py");
-const PACKET_SIZE: usize = 0x4000;
+/// Room for a table of names: `UIKit` alone has 4 MB of them.
+const PACKET_SIZE: usize = 0x4_0000;
 const MAX_HELPER_REPLY: u64 = 16 * 1024 * 1024;
+/// LLDB reads the names of functions in hundreds of thousands of small pieces. We fetch whole blocks for it.
+const BLOCK_SIZE: usize = 0x1_0000;
+const MAX_BLOCKS: usize = 1024;
 type Selector<'a> = (Option<u32>, Option<&'a str>);
 
 #[derive(Debug)]
@@ -717,6 +719,8 @@ struct RspSession<'a> {
     stopped: u32,
     resume_tid: Option<u32>,
     finished: bool,
+    session_dir: PathBuf,
+    blocks: BTreeMap<u64, Vec<u8>>,
 }
 
 const X86_REGS: [&str; 24] = [
@@ -790,19 +794,48 @@ fn libraries_xml(images: &[LoadedImage]) -> String {
     format!(r#"<library-list-svr4 version="1.0">{entries}</library-list-svr4>"#)
 }
 
-fn dynamic_libraries_json(images: &[LoadedImage], cmd: &str) -> String {
-    let requested: Option<BTreeSet<u64>> = cmd
-        .strip_prefix("jGetLoadedDynamicLibrariesInfos:")
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|val| {
-            val.get("solib_addresses")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
-        });
+/// What a debugger asks of `jGetLoadedDynamicLibrariesInfos`.
+#[derive(Deserialize)]
+struct LibrariesQuery {
+    solib_addresses: Option<Vec<u64>>,
+    #[serde(default = "yes")]
+    report_load_commands: bool,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+impl LibrariesQuery {
+    fn parse(cmd: &str) -> Self {
+        cmd.strip_prefix("jGetLoadedDynamicLibrariesInfos:")
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or(Self {
+                solib_addresses: None,
+                report_load_commands: true,
+            })
+    }
+
+    /// The debugger first asks where everything is, then for the details in smaller parts.
+    fn addresses_only(&self) -> bool {
+        self.solib_addresses.is_none() && !self.report_load_commands
+    }
+}
+
+fn library_addresses_json(addresses: &[u64]) -> String {
+    let entries: Vec<Value> = addresses
+        .iter()
+        .map(|addr| json!({"load_address": addr}))
+        .collect();
+    json!({"images": entries}).to_string()
+}
+
+fn dynamic_libraries_json(images: &[LoadedImage], query: &LibrariesQuery) -> String {
     let entries: Vec<Value> = images
         .iter()
         .filter(|img| {
-            requested
+            query
+                .solib_addresses
                 .as_ref()
                 .is_none_or(|addrs| addrs.contains(&img.base_addr))
         })
@@ -824,6 +857,17 @@ fn dynamic_libraries_json(images: &[LoadedImage], cmd: &str) -> String {
         })
         .collect();
     json!({"images": entries}).to_string()
+}
+
+/// The host's copy of a file that the simulator names, so that the debugger finds the symbols of an app's frameworks.
+/// A link that leads out of the simulator's folder does not count.
+fn host_file(session: &Path, name: &str) -> Option<String> {
+    let inside = Path::new(name)
+        .strip_prefix(xsim_runtime::CONTAINER_SESSION_MOUNT)
+        .ok()?;
+    let file = session.join(inside).canonicalize().ok()?;
+    (file.starts_with(session.canonicalize().ok()?) && file.is_file())
+        .then(|| file.to_string_lossy().into_owned())
 }
 
 fn range(spec: &str) -> Result<(u64, usize), String> {
@@ -857,6 +901,8 @@ impl<'a> RspSession<'a> {
             stopped: 1,
             resume_tid: None,
             finished: false,
+            session_dir: PathBuf::new(),
+            blocks: BTreeMap::new(),
         }
     }
 
@@ -871,7 +917,9 @@ impl<'a> RspSession<'a> {
         if state.arch != DebugArch::X86_64 {
             return Err("live ptrace requires x86_64".into());
         }
-        Self::attach(state, PtraceBackend::spawn(rec)?, (pid, bundle))
+        let mut session = Self::attach(state, PtraceBackend::spawn(rec)?, (pid, bundle))?;
+        session.session_dir.clone_from(&rec.session_dir);
+        Ok(session)
     }
 
     fn attach(
@@ -965,7 +1013,7 @@ impl<'a> RspSession<'a> {
                 ""
             };
             return Ok(format!(
-                "PacketSize=4000;{features}qXfer:libraries-svr4:read+;vContSupported+;QStartNoAckMode+;QThreadSuffixSupported+"
+                "PacketSize={PACKET_SIZE:x};{features}qXfer:libraries-svr4:read+;vContSupported+;QStartNoAckMode+;QThreadSuffixSupported+"
             ));
         }
         if arch == DebugArch::X86_64 {
@@ -978,20 +1026,48 @@ impl<'a> RspSession<'a> {
                 return transfer(&target_xml(), spec);
             }
         }
+        self.libraries(cmd)
+    }
+
+    /// What the simulator's program has loaded. An empty answer means "not supported".
+    fn libraries(&mut self, cmd: &str) -> Result<String, String> {
         if let Some(spec) = cmd.strip_prefix("qXfer:libraries-svr4:read:") {
-            self.refresh_images()?;
+            self.refresh_images(None)?;
             return transfer(&libraries_xml(&self.state.images), spec);
         }
         if cmd.starts_with("jGetLoadedDynamicLibrariesInfos") {
-            self.refresh_images()?;
-            return Ok(dynamic_libraries_json(&self.state.images, cmd));
+            let query = LibrariesQuery::parse(cmd);
+            if query.addresses_only() {
+                return Ok(library_addresses_json(&self.image_addresses()?));
+            }
+            self.refresh_images(query.solib_addresses.as_deref())?;
+            return Ok(dynamic_libraries_json(&self.state.images, &query));
+        }
+        // Here LLDB finds the function that dyld calls after it has loaded something.
+        if cmd == "qShlibInfoAddr"
+            && let Some(backend) = &mut self.backend
+            && let Some(addr) = backend.call::<Option<u64>>(&json!({"op":"image_infos"}))?
+        {
+            return Ok(format!("{addr:x}"));
         }
         Ok(String::new())
     }
 
-    fn refresh_images(&mut self) -> Result<(), String> {
+    fn image_addresses(&mut self) -> Result<Vec<u64>, String> {
+        match &mut self.backend {
+            Some(backend) => backend.call(&json!({"op":"image_addresses"})),
+            None => Ok(self.state.images.iter().map(|img| img.base_addr).collect()),
+        }
+    }
+
+    fn refresh_images(&mut self, addresses: Option<&[u64]>) -> Result<(), String> {
         if let Some(backend) = &mut self.backend {
-            self.state.images = backend.call(&json!({"op":"images"}))?;
+            self.state.images = backend.call(&json!({"op":"images","addresses":addresses}))?;
+            for image in &mut self.state.images {
+                if let Some(file) = host_file(&self.session_dir, &image.name) {
+                    image.name = file;
+                }
+            }
         }
         Ok(())
     }
@@ -1054,12 +1130,13 @@ impl<'a> RspSession<'a> {
 
     fn read_memory(&mut self, spec: &str) -> Result<Vec<u8>, String> {
         let (addr, len) = range(spec)?;
-        if len > PACKET_SIZE / 2 {
-            return Err("read exceeds packet size".into());
-        }
-        if let Some(backend) = &mut self.backend {
-            let hex: String = backend.call(&json!({"op":"read","addr":addr,"length":len}))?;
-            return decode_hex(&hex);
+        // An answer may be shorter than asked. The debugger then asks for the rest.
+        let len = len.min(PACKET_SIZE / 2 - 1);
+        if self.backend.is_some() {
+            return match self.read_from_block(addr, len) {
+                Some(data) => Ok(data),
+                None => self.fetch_memory(addr, len),
+            };
         }
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
@@ -1075,6 +1152,27 @@ impl<'a> RspSession<'a> {
         Ok(out)
     }
 
+    fn fetch_memory(&mut self, addr: u64, len: usize) -> Result<Vec<u8>, String> {
+        let backend = self.backend.as_mut().ok_or("no program")?;
+        let hex: String = backend.call(&json!({"op":"read","addr":addr,"length":len}))?;
+        decode_hex(&hex)
+    }
+
+    /// `None` when the range is not within one readable block.
+    fn read_from_block(&mut self, addr: u64, len: usize) -> Option<Vec<u8>> {
+        let start = usize::try_from(addr % BLOCK_SIZE as u64).ok()?;
+        let end = start.checked_add(len).filter(|end| *end <= BLOCK_SIZE)?;
+        let base = addr - start as u64;
+        if !self.blocks.contains_key(&base) {
+            if self.blocks.len() >= MAX_BLOCKS {
+                self.blocks.clear();
+            }
+            let block = self.fetch_memory(base, BLOCK_SIZE).unwrap_or_default();
+            self.blocks.insert(base, block);
+        }
+        Some(self.blocks.get(&base)?.get(start..end)?.to_vec())
+    }
+
     fn write_memory(&mut self, spec: &str) -> Result<String, String> {
         let (span, data) = spec.split_once(':').ok_or("missing bytes")?;
         let (addr, len) = range(span)?;
@@ -1082,6 +1180,7 @@ impl<'a> RspSession<'a> {
         if bytes.len() != len || addr.checked_add(len as u64).is_none() {
             return Err("invalid memory write".into());
         }
+        self.blocks.clear();
         if let Some(backend) = &mut self.backend {
             backend.call::<()>(&json!({"op":"write","addr":addr,"data":data}))?;
         } else {
@@ -1093,6 +1192,7 @@ impl<'a> RspSession<'a> {
     fn breakpoint(&mut self, cmd: &str) -> Result<String, String> {
         let (addr, kind) = range(cmd.get(3..).ok_or("missing breakpoint")?)?;
         let insert = cmd.starts_with('Z');
+        self.blocks.clear();
         if let Some(backend) = &mut self.backend {
             if kind != 1 {
                 return Err("expected INT3".into());
@@ -1116,17 +1216,27 @@ impl<'a> RspSession<'a> {
             self.resume_tid
         };
         let mut single = false;
+        let mut deliver = 0;
         for action in actions.split(';') {
             let (op, id) = action
                 .split_once(':')
                 .map_or((action, None), |(op, id)| (op, Some(id)));
-            if !matches!(op, "s" | "c") {
-                return Ok(String::new());
-            }
+            // `C1e` and `S1e` go on with a signal.
+            let (step, signal) = match op.split_at_checked(1) {
+                Some(("c" | "s", "")) => (op == "s", 0),
+                Some((letter @ ("C" | "S"), hex)) => (
+                    letter == "S",
+                    linux_signal(u8::from_str_radix(hex, 16).map_err(|e| e.to_string())?),
+                ),
+                _ => return Ok(String::new()),
+            };
             if single {
                 continue;
             }
-            single = op == "s";
+            single = step;
+            if signal != 0 {
+                deliver = signal;
+            }
             if let Some(id) = id {
                 selected = if id == "-1" {
                     None
@@ -1136,10 +1246,13 @@ impl<'a> RspSession<'a> {
             }
         }
         let tid = selected.unwrap_or(self.stopped);
+        self.blocks.clear();
         let Some(backend) = &mut self.backend else {
             return Ok(self.stop_reply());
         };
-        let req = json!({"op":"resume","tid":tid,"only":selected.is_some(),"single":single});
+        let req = json!({
+            "op":"resume","tid":tid,"only":selected.is_some(),"single":single,"deliver":deliver
+        });
         let mut reply: Option<Stop> = backend.call(&req)?;
         if reply.is_none() {
             let stream = stream.ok_or("missing debugger socket")?;
@@ -1189,7 +1302,7 @@ impl<'a> RspSession<'a> {
             "x0,0" => return Ok("OK".into()),
             "QStartNoAckMode" => self.state.no_ack_mode = true,
             "QThreadSuffixSupported" => {}
-            "vCont?" => return Ok("vCont;c;s".into()),
+            "vCont?" => return Ok("vCont;c;C;s;S".into()),
             "k" | "D" => self.close(cmd == "k")?,
             _ if cmd.starts_with("D;") => self.close(false)?,
             _ if cmd.starts_with("Hg") || cmd.starts_with("Hc") => {
@@ -1209,7 +1322,10 @@ impl<'a> RspSession<'a> {
                     .map(|data| encode_hex(&data));
             }
             _ if cmd.starts_with('M') => return self.write_memory(cmd.get(1..).unwrap_or("")),
-            _ if cmd.starts_with("vCont;") || matches!(cmd, "c" | "s") => {
+            _ if cmd.starts_with("vCont;")
+                || matches!(cmd, "c" | "s")
+                || cmd.starts_with(['C', 'S']) =>
+            {
                 return self.resume(cmd, stream);
             }
             _ => return Ok(String::new()),
@@ -1241,6 +1357,15 @@ fn gdb_signal(sig: u8) -> u8 {
         31 => 12,
         _ => sig,
     }
+}
+
+/// The Linux number of a signal that the debugger names, the reverse of [`gdb_signal`]. 0 if there is none.
+fn linux_signal(gdb: u8) -> u8 {
+    // Darwin has no SIGSTKFLT (16) and no SIGPWR (30), whose numbers mean something else to the debugger.
+    (1..32)
+        .filter(|sig| !matches!(sig, 16 | 30))
+        .find(|sig| gdb_signal(*sig) == gdb)
+        .unwrap_or(0)
 }
 
 fn wait_for_stop(backend: &mut PtraceBackend, stream: &mut TcpStream) -> Result<Stop, String> {
@@ -1371,10 +1496,49 @@ fn serve_rsp_stream(
     Ok(served)
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(test)]
 #[test]
-#[ignore = "requires a local LLDB executable and Linux ptrace"]
-fn attach_local_lldb() -> Result<(), Box<dyn std::error::Error>> {
+fn signals_translate_both_ways() {
+    for sig in (1..32).filter(|sig| !matches!(sig, 16 | 30)) {
+        assert_eq!(linux_signal(gdb_signal(sig)), sig);
+    }
+    assert_eq!(linux_signal(0), 0);
+    assert_eq!(linux_signal(0x91), 0);
+}
+
+#[cfg(test)]
+#[test]
+#[expect(clippy::disallowed_methods, reason = "a test makes its own folder")]
+fn only_files_of_the_simulator_get_a_host_path() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("xsim-host-file-{}", std::process::id()));
+    let session = root.join("session");
+    fs::create_dir_all(session.join("device/App.app"))?;
+    fs::write(session.join("device/App.app/App"), "app")?;
+    fs::write(root.join("secret"), "other")?;
+    std::os::unix::fs::symlink(root.join("secret"), session.join("device/link"))?;
+    let ask = |name: &str| host_file(&session, name);
+    let app = session.canonicalize()?.join("device/App.app/App");
+    assert_eq!(
+        ask("/var/lib/xsim/session/device/App.app/App"),
+        Some(app.to_string_lossy().into_owned())
+    );
+    for name in [
+        "/var/lib/xsim/session/device/link",
+        "/var/lib/xsim/session/../secret",
+        "/var/lib/xsim/session/device",
+        "/var/lib/xsim/session/none",
+        "/usr/lib/dyld",
+        "",
+    ] {
+        assert_eq!(ask(name), None, "{name}");
+    }
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// A program that sleeps, and the helper that can debug it.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+fn sleeping_program() -> Result<(u32, PtraceBackend), Box<dyn std::error::Error>> {
     let mut child = Command::new("python3")
         .args(["-I", "-q", "-i", "-u", "-"])
         .stdin(Stdio::piped())
@@ -1390,6 +1554,43 @@ fn attach_local_lldb() -> Result<(), Box<dyn std::error::Error>> {
     let mut line = String::new();
     backend.reader.read_line(&mut line)?;
     let pid = line.trim().parse::<u32>()?;
+    Ok((pid, backend))
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn memory_read_ahead_shows_what_the_debugger_changed() -> Result<(), Box<dyn std::error::Error>> {
+    let (pid, backend) = sleeping_program()?;
+    let mut state = RspTargetState::new(pid, DebugArch::X86_64);
+    let mut session = RspSession::attach(&mut state, backend, (Some(pid), None))?;
+    let stack = u64::from_str_radix(&session.command("p7", None)?, 16)?.swap_bytes();
+    let before = session.command(&format!("m{stack:x},4"), None)?;
+    assert_eq!(before.len(), 8);
+    assert_eq!(session.blocks.len(), 1);
+    assert_eq!(
+        session.command(&format!("M{stack:x},4:01020304"), None)?,
+        "OK"
+    );
+    let after = session.command(&format!("m{stack:x},4"), None)?;
+    assert_eq!(after, "01020304");
+    // A piece that lies in two blocks, and more than a whole block.
+    let edge = (stack & !0xffff) - 2;
+    let (first, second) = (format!("m{edge:x},2"), format!("m{:x},2", edge + 2));
+    let two = session.command(&first, None)? + &session.command(&second, None)?;
+    assert_eq!(session.command(&format!("m{edge:x},4"), None)?, two);
+    session.command(&format!("vCont;s:{pid:x}"), None)?;
+    assert!(session.blocks.is_empty());
+    // Nothing is there.
+    assert!(session.command("m10,4", None).is_err());
+    session.close(false)?;
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires a local LLDB executable and Linux ptrace"]
+fn attach_local_lldb() -> Result<(), Box<dyn std::error::Error>> {
+    let (pid, backend) = sleeping_program()?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let server = std::thread::spawn(move || {

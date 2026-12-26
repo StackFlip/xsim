@@ -17,9 +17,25 @@ use crate::frame_store::FrameStore;
 
 /// One deadline covers SpringBoard, the foreground process and all web views.
 const CAPTURE_TIMEOUT: Duration = Duration::from_millis(2500);
+/// A guest answers with this error while it loads its accessibility bundles.
+const ACCESSIBILITY_STARTING: &str = "accessibility_starting";
+const SNAPSHOT_TIMED_OUT: &str = "guest snapshot timed out";
+/// A guest whose main thread could not take the request in time.
+const MAIN_THREAD_ERRORS: [&str; 2] = ["main_thread_timeout", "main_thread_busy"];
+/// How long a snapshot waits for a busy guest. Longer than the grace period
+/// after which a guest that is starting accessibility answers regardless.
+const GUEST_BUSY_TIMEOUT: Duration = Duration::from_secs(100);
+const ACCESSIBILITY_START_POLL: Duration = Duration::from_millis(100);
+/// How long a client should wait for one snapshot, including the first after boot.
+pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Cold guests connect before loading Foundation. Allow time for the initial
+/// hello even when paging in the runtime takes longer than a snapshot.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_CLIENTS: usize = 256;
 const TEXT_FIELD_TRAIT: u64 = 1 << 18;
+/// An app icon on the Home Screen, which also carries the static text trait.
+const LAUNCH_ICON_TRAIT: u64 = 1 << 22;
 const STATUS_BAR_BOTTOM_PT: f64 = 60.0;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -88,6 +104,9 @@ struct Node {
     enabled: bool,
     #[serde(default)]
     traits: u64,
+    /// Part of an alert or action sheet.
+    #[serde(default)]
+    alert: bool,
     #[serde(flatten)]
     rect: Rect,
 }
@@ -176,6 +195,20 @@ impl Client {
         self.ready.notify_all();
     }
 
+    /// Ask for a snapshot without waiting. The reader drops the unclaimed reply.
+    fn prime(&self, req_id: u64) {
+        let msg = json!({"op":"snapshot","req_id":req_id,"candidate_pids":[]});
+        let inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
+        if inbox.closed {
+            return;
+        }
+        let mut stream = &self.stream;
+        let sent = stream
+            .set_write_timeout(Some(ACCESSIBILITY_START_POLL))
+            .and_then(|()| stream.write_all(format!("{msg}\n").as_bytes()));
+        drop((sent, inbox));
+    }
+
     fn request(&self, req_id: u64, candidates: &[u32], deadline: Instant) -> Result<Reply, String> {
         let msg = json!({"op":"snapshot","req_id":req_id,"candidate_pids":candidates});
         let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
@@ -203,7 +236,7 @@ impl Client {
             if inbox.closed {
                 "guest disconnected during snapshot".to_owned()
             } else {
-                "guest snapshot timed out".to_owned()
+                SNAPSHOT_TIMED_OUT.to_owned()
             }
         })?;
         if let Some(err) = reply.error {
@@ -233,7 +266,7 @@ impl A11yHub {
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
-            if stream.set_read_timeout(Some(CAPTURE_TIMEOUT)).is_err() {
+            if stream.set_read_timeout(Some(HELLO_TIMEOUT)).is_err() {
                 continue;
             }
             let client = Arc::new(Client {
@@ -302,17 +335,70 @@ impl A11yHub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let guests = clients
+        let guests: Vec<Guest<'_>> = clients
             .iter()
             .rev()
             .filter_map(|c| Some((c.hello.get()?, c.as_ref())))
             .collect();
-        let capture = Capture {
-            guests,
-            deadline: start + CAPTURE_TIMEOUT,
-            sequence: &self.sequence,
-        };
-        let (hello, reply) = capture.foreground()?;
+        // Accessibility starts in the guest with the first snapshot.
+        let mut primed = false;
+        retry_while_busy(GUEST_BUSY_TIMEOUT, || {
+            let capture = Capture {
+                guests: guests.clone(),
+                deadline: Instant::now() + CAPTURE_TIMEOUT,
+                sequence: &self.sequence,
+            };
+            let result = capture.compose(frame_store, device_udid, start);
+            if !primed && result.as_ref().is_err_and(|e| e == ACCESSIBILITY_STARTING) {
+                primed = true;
+                capture.prime_other_guests();
+            }
+            result
+        })
+    }
+}
+
+/// Repeat `attempt` while the guest says it is too busy to answer: it is loading
+/// its accessibility bundles, or its main thread is occupied, as it often is right
+/// after Home appears on a slow host. A guest that has said so can also miss a
+/// deadline; one that only stays silent is not retried.
+fn retry_while_busy<T>(
+    budget: Duration,
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let give_up = Instant::now() + budget;
+    let mut busy = false;
+    loop {
+        match attempt() {
+            Err(err)
+                if Instant::now() < give_up
+                    && (err == ACCESSIBILITY_STARTING
+                        || MAIN_THREAD_ERRORS.contains(&err.as_str())
+                        || (busy && err == SNAPSHOT_TIMED_OUT)) =>
+            {
+                busy = true;
+                thread::sleep(ACCESSIBILITY_START_POLL);
+            }
+            result => return result,
+        }
+    }
+}
+
+type Guest<'a> = (&'a Hello, &'a Client);
+struct Capture<'a> {
+    guests: Vec<Guest<'a>>,
+    deadline: Instant,
+    sequence: &'a AtomicU64,
+}
+
+impl<'a> Capture<'a> {
+    fn compose(
+        &self,
+        frame_store: &FrameStore,
+        device_udid: &str,
+        start: Instant,
+    ) -> Result<Value, String> {
+        let (hello, reply) = self.foreground()?;
         let (width, height, scale) = dimensions(frame_store, &reply)?;
         let mut nodes = Vec::with_capacity(reply.nodes.len());
         let mut emit = |node: &Node, rect: Rect| {
@@ -324,7 +410,9 @@ impl A11yHub {
         for node in &reply.nodes {
             emit(node, node.rect);
         }
-        capture.visit_web_nodes(&reply.webviews, emit);
+        if self.visit_web_nodes(&reply.webviews, emit) {
+            return Err(ACCESSIBILITY_STARTING.to_owned());
+        }
         let mut snapshot = json!({
             "schema":"xsim-a11y-snapshot-v1", "source":"live_a11y", "device_udid":device_udid,
             "screen_width_px":width, "screen_height_px":height, "scale":scale,
@@ -339,22 +427,25 @@ impl A11yHub {
             .insert("nodes".to_owned(), Value::Array(nodes));
         Ok(snapshot)
     }
-}
 
-type Guest<'a> = (&'a Hello, &'a Client);
-struct Capture<'a> {
-    guests: Vec<Guest<'a>>,
-    deadline: Instant,
-    sequence: &'a AtomicU64,
-}
-
-impl<'a> Capture<'a> {
-    fn query(&self, guest: Guest<'a>, candidates: &[u32]) -> Result<Reply, String> {
-        let id = self
-            .sequence
+    fn next_id(&self) -> u64 {
+        self.sequence
             .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        guest.1.request(id, candidates, self.deadline)
+            .wrapping_add(1)
+    }
+
+    fn query(&self, guest: Guest<'a>, candidates: &[u32]) -> Result<Reply, String> {
+        guest.1.request(self.next_id(), candidates, self.deadline)
+    }
+
+    /// SpringBoard answers first. Asking the apps and web views now lets every
+    /// process load its accessibility bundles at the same time.
+    fn prime_other_guests(&self) {
+        for (hello, client) in &self.guests {
+            if hello.kind != Kind::SpringBoard {
+                client.prime(self.next_id());
+            }
+        }
     }
 
     fn foreground(&self) -> Result<(&'a Hello, Reply), String> {
@@ -383,6 +474,11 @@ impl<'a> Capture<'a> {
             return Ok((board.0, home));
         }
         let by_pid = |pid| self.guests.iter().copied().find(|(h, _)| h.pid == pid);
+        // SpringBoard draws permission requests and other system alerts above the app.
+        if drop_behind_alert(&mut home.nodes) {
+            let app = by_pid(home.front_pid).unwrap_or(board);
+            return Ok((app.0, home));
+        }
         if let Some(modal) = by_pid(home.modal_pid) {
             if modal.0.pid == board.0.pid {
                 return Ok((board.0, home));
@@ -403,6 +499,9 @@ impl<'a> Capture<'a> {
             return Ok((board.0, home));
         };
         let mut reply = self.query(app, &[])?;
+        if drop_behind_alert(&mut reply.nodes) {
+            reply.webviews.clear();
+        }
         home.nodes.retain(|n| {
             n.is_status_bar()
                 && !reply
@@ -414,7 +513,9 @@ impl<'a> Capture<'a> {
         Ok((app.0, reply))
     }
 
-    fn visit_web_nodes(&self, views: &[WebView], mut emit: impl FnMut(&Node, Rect)) {
+    /// Returns whether a web process is still starting accessibility.
+    fn visit_web_nodes(&self, views: &[WebView], mut emit: impl FnMut(&Node, Rect)) -> bool {
+        let mut starting = false;
         // Guests are newest first. Preserve that order for fallback views
         // and use only the newest connection for a given PID.
         let mut seen = std::collections::BTreeSet::new();
@@ -434,8 +535,9 @@ impl<'a> Capture<'a> {
                 }
                 // Remember failures too, only for this snapshot's shared deadline.
                 let nodes = replies.entry(pid).or_insert_with(|| {
-                    self.query(guest, &[])
-                        .map_or_else(|_| Vec::new(), |reply| reply.nodes)
+                    let reply = self.query(guest, &[]);
+                    starting |= reply.as_ref().is_err_and(|e| e == ACCESSIBILITY_STARTING);
+                    reply.map_or_else(|_| Vec::new(), |reply| reply.nodes)
                 });
                 for (node, rect) in nodes
                     .iter()
@@ -445,7 +547,19 @@ impl<'a> Capture<'a> {
                 }
             }
         }
+        starting
     }
+}
+
+/// Leave out what an alert keeps out of reach, and tell whether there is an alert.
+///
+/// Guests list their windows and views from back to front.
+fn drop_behind_alert(nodes: &mut Vec<Node>) -> bool {
+    let Some(first) = nodes.iter().position(|node| node.alert) else {
+        return false;
+    };
+    nodes.drain(..first);
+    true
 }
 
 fn remap_letterbox(
@@ -513,6 +627,8 @@ impl Node {
     fn to_json(&self, index: usize, scale: f64, rect: Rect) -> Value {
         let role = if self.traits & TEXT_FIELD_TRAIT != 0 {
             "textfield"
+        } else if self.traits & LAUNCH_ICON_TRAIT != 0 {
+            "icon"
         } else if matches!(self.role.as_str(), "" | "unknown" | "element") {
             match self.traits & 3 {
                 1 | 3 => "button",
@@ -526,10 +642,13 @@ impl Node {
             || matches!(
                 role,
                 "button"
+                    | "icon"
                     | "link"
                     | "textfield"
                     | "securetextfield"
                     | "searchfield"
+                    | "search-field"
+                    | "adjustable"
                     | "switch"
                     | "toggle"
                     | "slider"
@@ -540,6 +659,7 @@ impl Node {
             );
         let Rect { x, y, w, h } = rect;
         json!({
+            "alert":self.alert,
             "ref_id":format!("@e{index}"), "role":role, "label":self.label.as_deref().unwrap_or(""),
             "value":self.value, "identifier":self.identifier, "hint":self.hint,
             "enabled":self.enabled, "interactive":interactive, "trait_bits":self.traits,
@@ -572,6 +692,131 @@ mod tests {
             webviews: Vec::new(),
             nodes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn start_budget_covers_a_slow_guest_and_fits_the_client_wait() -> std::io::Result<()> {
+        // SpringBoard limited to two CPUs needed 31 s to load its accessibility bundles.
+        let slow_guest = Duration::from_secs(31);
+        // Translated arm64 programs needed 40 s and more than 50 s, on six CPUs without a GPU.
+        let translated_guest = Duration::from_secs(50);
+        let source = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../adapters/display/a11y_host_sim.c"
+        ))?;
+        let grace = source
+            .split("AccessibilityGraceMs = ")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .and_then(|ms| ms.trim().parse().ok())
+            .map(Duration::from_millis);
+        assert!(grace.is_some_and(|grace| grace > slow_guest && grace < GUEST_BUSY_TIMEOUT));
+        assert!(GUEST_BUSY_TIMEOUT >= 2 * translated_guest);
+        assert!(SNAPSHOT_TIMEOUT > GUEST_BUSY_TIMEOUT + CAPTURE_TIMEOUT);
+        Ok(())
+    }
+
+    #[test]
+    fn home_screen_icons_and_search_fields_are_controls() {
+        let described = |role: &str, traits| {
+            let rect = Rect {
+                x: 26.0,
+                y: 261.0,
+                w: 68.0,
+                h: 90.0,
+            };
+            let node = Node {
+                role: role.to_owned(),
+                label: Some("Maps".to_owned()),
+                value: None,
+                identifier: None,
+                hint: None,
+                enabled: true,
+                traits,
+                alert: false,
+                rect,
+            };
+            let json = node.to_json(1, 3.0, rect);
+            (json["role"].clone(), json["interactive"].clone())
+        };
+        let static_text = 1 << 9;
+        let control = |role: &str| (json!(role), json!(true));
+        assert_eq!(
+            described("static-text", static_text | (1 << 22)),
+            control("icon")
+        );
+        assert_eq!(described("search-field", 1 << 10), control("search-field"));
+        assert_eq!(described("adjustable", 1 << 12), control("adjustable"));
+        assert_eq!(
+            described("static-text", static_text),
+            (json!("static-text"), json!(false))
+        );
+    }
+
+    #[test]
+    fn a_busy_guest_is_retried_within_the_budget_only() {
+        let starting = || Err::<u8, _>(ACCESSIBILITY_STARTING.to_owned());
+        let mut calls = 0;
+        let ready = retry_while_busy(Duration::from_secs(5), || {
+            calls += 1;
+            if calls < 3 { starting() } else { Ok(7) }
+        });
+        assert_eq!((ready, calls), (Ok(7), 3));
+
+        // A main thread that is briefly busy answers a later attempt, also in a
+        // guest whose accessibility was on from launch and never reports starting.
+        for busy in ["main_thread_timeout", "main_thread_busy"] {
+            calls = 0;
+            let late = retry_while_busy(Duration::from_secs(5), || {
+                calls += 1;
+                match calls {
+                    1 => Err(busy.to_owned()),
+                    // A guest that has said it is busy can also miss a deadline.
+                    2 => Err(SNAPSHOT_TIMED_OUT.to_owned()),
+                    _ => Ok(9),
+                }
+            });
+            assert_eq!((late, calls), (Ok(9), 3), "{busy}");
+        }
+
+        // A guest that never said it was busy is simply not answering.
+        calls = 0;
+        let silent = retry_while_busy(Duration::from_secs(5), || {
+            calls += 1;
+            Err::<u8, _>(SNAPSHOT_TIMED_OUT.to_owned())
+        });
+        assert_eq!((silent, calls), (Err(SNAPSHOT_TIMED_OUT.to_owned()), 1));
+
+        // Other failures are reported at once.
+        calls = 0;
+        let failed = retry_while_busy(Duration::from_secs(5), || {
+            calls += 1;
+            Err::<u8, _>("snapshot_encoding_failed".to_owned())
+        });
+        assert_eq!(
+            (failed, calls),
+            (Err("snapshot_encoding_failed".to_owned()), 1)
+        );
+
+        // A guest that stays busy ends the wait with its own error.
+        for busy in [ACCESSIBILITY_STARTING, "main_thread_timeout"] {
+            calls = 0;
+            let begun = Instant::now();
+            let stuck = retry_while_busy(Duration::from_millis(250), || {
+                calls += 1;
+                Err::<u8, _>(busy.to_owned())
+            });
+            assert_eq!(stuck, Err(busy.to_owned()));
+            assert!((2..=4).contains(&calls), "{calls}");
+            assert!(begun.elapsed() < Duration::from_secs(2));
+        }
+
+        calls = 0;
+        let none = retry_while_busy(Duration::ZERO, || {
+            calls += 1;
+            starting()
+        });
+        assert_eq!((none, calls), (Err(ACCESSIBILITY_STARTING.to_owned()), 1));
     }
 
     #[test]

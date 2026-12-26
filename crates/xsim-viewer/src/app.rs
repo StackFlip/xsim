@@ -16,10 +16,10 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
+use xsim_runtime::clipboard::ClipboardTool;
 use xsim_serve::{HardwareButton, InputEvent};
 
 use crate::TargetFpsTier;
-use crate::clipboard::ClipboardTool;
 use crate::config::{SwapchainPresentMode, ViewerBackend, ViewerCliConfig, ViewportRect};
 use crate::dmabuf::{DmaBufClient, DmaBufFrameDesc, DmaBufHandle, WaitNext};
 use crate::input_client::{

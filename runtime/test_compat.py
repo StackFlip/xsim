@@ -160,7 +160,7 @@ void* __bsd_syscall_table[600] = {
         self.assertIn(0, cmd_opcodes)
 
         rust_compat = (REPO_ROOT / "crates/xsim-core/src/compat.rs").read_text(encoding="utf-8")
-        rust_tier3 = {int(m.group(1)) for m in re.finditer(r"rule_bsd\(\s*(\d+),", rust_compat)}
+        rust_tier3 = {int(m.group(1)) for m in re.finditer(r"rule_bsd(?:_errno)?\(\s*(\d+),", rust_compat)}
         rust_tier2 = {int(m.group(1)) for m in re.finditer(r"rule_bsd_tier2\(\s*(\d+),", rust_compat)}
         self.assertEqual(scan_ios_symbols.TIER3_BSD_SYSCALLS, rust_tier3)
         self.assertEqual(scan_ios_symbols.TIER2_BSD_SYSCALLS, rust_tier2)
@@ -257,7 +257,7 @@ void* __bsd_syscall_table[600] = {
             '"tier3_truthful_total":0,"cases":[{"name":"bsd.getpid_ppid",'
             '"tier":"Tier1ReleaseBlocking","passed":true,"expected":"ok","actual":"pid=1"}]}\n'
             f"{run_compat_suite.CONTRACT_END}\n"
-            "Unimplemented syscall (242)\n"
+            "Unimplemented syscall (446)\n"
         )
         parsed = run_compat_suite.parse_contract_probe_output(sample)
         self.assertEqual(parsed["backend"], "nvidia")
@@ -390,22 +390,65 @@ void* __bsd_syscall_table[600] = {
         self.assertEqual(len(in_container_boot.DEFERRED_SYMLINK_JOBS), 7)
         self.assertEqual(set(in_container_boot.DEFERRED_SYMLINK_JOBS), expected_deferred)
         self.assertEqual(in_container_boot.FULL_ONLY_SYMLINK_JOBS, expected_full_only)
-        self.assertEqual(in_container_boot.FULL_EAGER_SYMLINK_JOBS, ())
         self.assertEqual(
             in_container_boot.FULL_ONDEMAND_EAGER_JOBS,
-            ("com.apple.geod", "com.apple.chronod", "com.apple.navd", "com.apple.fontservicesd", "com.apple.sleepd"),
+            ("com.apple.fontservicesd",),
         )
-        self.assertEqual(in_container_boot.DEFERRED_ONDEMAND_JOBS, ("com.apple.locationd",))
+        self.assertEqual(
+            in_container_boot.DEFERRED_ONDEMAND_JOBS,
+            ("com.apple.geod", "com.apple.locationd", "com.apple.navd", "com.apple.sleepd"),
+        )
         self.assertEqual(
             in_container_boot.FULL_OPTIONAL_ONDEMAND_JOBS,
-            ("com.apple.CoreAuthentication.daemon", "com.apple.usernotificationsd", "com.apple.logd"),
+            (
+                "com.apple.CoreAuthentication.daemon",
+                "com.apple.logd",
+                "com.apple.logd_helper",
+                "com.apple.liveactivitiesd",
+                "com.apple.splashboard",
+            ),
+        )
+        self.assertEqual(
+            in_container_boot.DEFERRED_OPTIONAL_ONDEMAND_JOBS,
+            (
+                "com.apple.usernotificationsd",
+                "com.apple.AuthenticationServicesCore.AuthenticationServicesAgent",
+                "com.apple.DragUI.druid",
+                "com.apple.FamilyControlsAgent",
+                "com.apple.FileProvider",
+                "com.apple.ManagedSettingsAgent",
+                "com.apple.UsageTrackingAgent",
+                "com.apple.accessibility.axassetsd",
+                "com.apple.akd",
+                "com.apple.calaccessd",
+                "com.apple.corespotlightservice",
+                "com.apple.devicecheckd",
+                "com.apple.financed",
+                "com.apple.gamed",
+                "com.apple.healthd",
+                "com.apple.linkd",
+                "com.apple.mediaanalysisd",
+                "com.apple.mediaremoted",
+                "com.apple.midiserver.sim",
+                "com.apple.mobiletimerd",
+                "com.apple.nsurlsessiond",
+                "com.apple.passd",
+                "com.apple.quicklook.ThumbnailsAgent",
+                "com.apple.remindd",
+                "com.apple.sharingd",
+                "com.apple.siriactionsd",
+                "com.apple.storekitd",
+                "com.apple.syncdefaultsd",
+                "com.apple.telephonyutilities.callservicesd",
+                "com.apple.translationd",
+            ),
         )
         self.assertIn("com.apple.diagnosticd", in_container_boot.REWRITTEN_BASE_JOBS)
         self.assertCountEqual(
-            in_container_boot.FULL_EAGER_SYMLINK_JOBS
-            + in_container_boot.FULL_ONDEMAND_EAGER_JOBS
+            in_container_boot.FULL_ONDEMAND_EAGER_JOBS
             + in_container_boot.FULL_DEFERRED_SYMLINK_JOBS
-            + in_container_boot.DEFERRED_ONDEMAND_JOBS,
+            + in_container_boot.DEFERRED_ONDEMAND_JOBS
+            + (in_container_boot.FIRST_FRAME_JOB,),
             expected_full_only,
         )
         self.assertIn("var/db/lsd", in_container_boot.DEVICE_DATA_DIRS)
@@ -513,6 +556,19 @@ void* __bsd_syscall_table[600] = {
             entitlements={"dev.stackflip.test": True},
         )
         self.assertEqual(signed, resigned)
+
+        # __LINKEDIT has to cover whole pages, which are 16 KiB for arm64 images.
+        for cpu, page in ((0x01000007, 0x1000), (0x0100000C, 0x4000)):
+            image = bytearray(padded)
+            struct.pack_into("<I", image, 4, cpu)
+            image = bytearray(adhoc_codesign.sign_macho_adhoc_bytes(bytes(image), identifier="dev.stackflip.unit-test"))
+            self.assertEqual(struct.unpack_from("<I", image, 4)[0], cpu)
+            self.assertEqual(struct.unpack_from("<Q", image, 32 + 72 + 32)[0] % page, 0)
+        for cpu in (7, 0x0200000C):
+            image = bytearray(padded)
+            struct.pack_into("<I", image, 4, cpu)
+            with self.assertRaisesRegex(ValueError, "cputype"):
+                adhoc_codesign.sign_macho_adhoc_bytes(bytes(image), identifier="dev.stackflip.unit-test")
 
     def test_corpus_manifest_integrity_and_specs_parity(self) -> None:
         manifest = json.loads((REPO_ROOT / "runtime/corpus_manifest.json").read_text(encoding="utf-8"))

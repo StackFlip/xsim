@@ -6,7 +6,7 @@ pkgdesc="StackFlip iOS Simulator runtime and simctl platform for Linux"
 arch=('x86_64')
 url="https://stackflip.dev"
 license=('MIT' 'Apache-2.0' 'LGPL-3.0-or-later' 'GPL-2.0-or-later')
-depends=('glibc')
+depends=('glibc' 'systemd-libs')
 optdepends=(
   'podman: default rootless OCI container engine (recommended)'
   'docker: optional OCI container engine'
@@ -18,6 +18,8 @@ package() {
   install -Dm755 "${srcdir}/bin/xsim-serve" "${pkgdir}/usr/bin/xsim-serve"
   install -Dm755 "${srcdir}/bin/xsim-viewer" "${pkgdir}/usr/bin/xsim-viewer"
   install -Dm755 "${srcdir}/bin/xsim-gpud" "${pkgdir}/usr/bin/xsim-gpud"
+  install -Dm755 "${srcdir}/share/xsim/iokit-power-bridge" "${pkgdir}/usr/share/xsim/iokit-power-bridge"
+  cp -R "${srcdir}/share/xsim/runtime" "${srcdir}/share/xsim/adapters" "${pkgdir}/usr/share/xsim/"
   install -Dm644 "${srcdir}/share/xsim/packaging/polkit/dev.stackflip.xsim.policy" \
     "${pkgdir}/usr/share/polkit-1/actions/dev.stackflip.xsim.policy"
   install -Dm644 -t "${pkgdir}/usr/share/licenses/${pkgname}/" "${srcdir}"/share/xsim/licenses/*

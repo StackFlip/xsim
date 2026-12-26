@@ -512,9 +512,14 @@ static void start_proxy(void)
     static const char *const excluded[] = {
         "launchd_sim", "xpcproxy", "xpcproxy_sim", "SpringBoard", "backboardd", "runningboardd", "lsd", "installd",
         "containermanagerd", "cfprefsd", "notifyd", "trustd", "securityd", "PosterBoard",
+        "WidgetRenderer_Default", "MercuryPosterExtension", "MTLCompilerService",
+        "geod", "navd", "assetsd", "searchd", "contactsd",
         "iconservicesagent", "xsim-appctl", "syslogd", "aslmanager", "distnoted", "UserEventAgent",
         "fseventsd", "deleted", "mobileactivationd", "CommCenter", "mediaremoted", "audiomxd",
-        "corespeechd", "biometrickitd", "MobileGestaltHelper"
+        "corespeechd", "biometrickitd", "MobileGestaltHelper", "chronod", "localizationswitcherd",
+        "sleepd", "fontservicesd", "usernotificationsd", "configd_sim", "logd", "diagnosticd",
+        "pkd", "extensionkitservice", "containermanagerd_system", "systemstatusd", "datamigrator",
+        "xsim_configd_host"
     };
     const char *name = getprogname();
     for (size_t i = 0; name && i < sizeof(excluded) / sizeof(*excluded); ++i)

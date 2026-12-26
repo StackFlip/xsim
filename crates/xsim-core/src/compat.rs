@@ -9,6 +9,8 @@ pub const MAX_LEDGER_RECORDS: usize = 4096;
 
 /// Truthful Darwin `ENOSYS` errno emitted for unimplemented BSD syscalls.
 pub const DARWIN_ENOSYS: i32 = 78;
+/// Darwin `EPERM`.
+pub const DARWIN_EPERM: i32 = 1;
 /// Truthful Darwin `ENOTSUP` errno emitted for unsupported operations.
 pub const DARWIN_ENOTSUP: i32 = 45;
 /// Truthful XNU `KERN_FAILURE` Mach return code.
@@ -156,8 +158,6 @@ impl RefusalLedger {
 }
 
 const TIER3_BSD_RULES: &[CatalogRule] = &[
-    rule_bsd(242, "fsctl", "HFS/APFS volume control (host Linux VFS)"),
-    rule_bsd(245, "ffsctl", "HFS/APFS fd volume control (host Linux VFS)"),
     rule_bsd(479, "openbyid_np", "APFS inode-ID open (host Linux VFS)"),
     rule_bsd(518, "fs_snapshot", "APFS snapshot control (Rule 2 Tier 3)"),
     rule_bsd(549, "graftdmg", "macOS runtime DMG grafting"),
@@ -167,16 +167,14 @@ const TIER3_BSD_RULES: &[CatalogRule] = &[
         "vm_pressure_monitor",
         "XNU jetsam pressure monitor (no Jetsam kernel daemon)",
     ),
-    rule_bsd(323, "process_policy", "XNU Darwin process_policy"),
     rule_bsd(373, "ledger", "XNU Mach resource ledger"),
-    rule_bsd(433, "pid_suspend", "RunningBoard XNU jetsam pid_suspend"),
-    rule_bsd(434, "pid_resume", "RunningBoard XNU jetsam pid_resume"),
     rule_bsd(435, "pid_hibernate", "XNU app nap/hibernation syscall"),
     rule_bsd(436, "pid_shutdown_sockets", "XNU jetsam socket shutdown"),
-    rule_bsd(
+    rule_bsd_errno(
         440,
         "memorystatus_control",
-        "XNU jetsam memorystatus policy (intentional ENOSYS)",
+        "XNU jetsam memorystatus policy",
+        DARWIN_EPERM,
     ),
     rule_bsd(
         446,
@@ -192,11 +190,6 @@ const TIER3_BSD_RULES: &[CatalogRule] = &[
     rule_bsd(455, "vfs_purge", "XNU global buffer cache purge"),
     rule_bsd(456, "sfi_ctl", "XNU Selective Forced Idle policy"),
     rule_bsd(457, "sfi_pidctl", "XNU per-PID SFI throttling"),
-    rule_bsd(
-        534,
-        "memorystatus_available_memory",
-        "XNU jetsam available budget query",
-    ),
     rule_bsd(51, "acct", "BSD process accounting"),
     rule_bsd(56, "revoke", "BSD TTY device revoke"),
     rule_bsd(67, "oslog_coproc_reg", "Apple Silicon coprocessor oslog"),
@@ -208,21 +201,17 @@ const TIER3_BSD_RULES: &[CatalogRule] = &[
     rule_bsd(155, "nfssvc", "Kernel NFS server daemon"),
     rule_bsd(161, "getfh", "Kernel NFS file handle"),
     rule_bsd(164, "funmount", "Kernel filesystem unmount"),
-    rule_bsd(165, "quotactl", "Kernel filesystem quota control"),
+    rule_bsd_errno(
+        165,
+        "quotactl",
+        "Kernel filesystem quota control",
+        DARWIN_ENOTSUP,
+    ),
     rule_bsd(167, "mount", "Privileged kernel VFS mount"),
     rule_bsd(177, "kdebug_typefilter", "XNU kdebug trace filter"),
     rule_bsd(178, "kdebug_trace_string", "XNU kdebug trace string"),
-    rule_bsd(179, "kdebug_trace64", "XNU kdebug 64-bit tracepoint"),
-    rule_bsd(180, "kdebug_trace", "XNU kdebug tracepoint"),
     rule_bsd(185, "sys_panic_with_data", "Kernel panic trigger"),
-    rule_bsd(
-        186,
-        "thread_selfcounts",
-        "XNU PMU thread cycle/instruction hardware counters",
-    ),
     rule_bsd(293, "identitysvc", "macOS DirectoryService identity"),
-    rule_bsd(350, "audit", "Darwin BSM kernel audit"),
-    rule_bsd(351, "auditon", "Darwin BSM audit control"),
     rule_bsd(353, "getauid", "Darwin BSM audit UID query"),
     rule_bsd(354, "setauid", "Darwin BSM audit UID mutation"),
     rule_bsd(359, "auditctl", "Darwin BSM audit daemon config"),
@@ -243,29 +232,12 @@ const TIER3_BSD_RULES: &[CatalogRule] = &[
     rule_bsd(451, "telemetry", "XNU hardware telemetry PMI"),
     rule_bsd(477, "proc_trace_log", "XNU trace logging"),
     rule_bsd(
-        489,
-        "mremap_encrypted",
-        "FairPlay encrypted segment paging unavailable on Simulator",
-    ),
-    rule_bsd(
         491,
         "stack_snapshot_with_config",
         "XNU kernel microstackshot",
     ),
     rule_bsd(494, "persona", "Darwin multi-persona credential container"),
-    rule_bsd(
-        520,
-        "terminate_with_payload",
-        "XNU os_reason_t payload termination; runningboardd falls back to POSIX SIGKILL",
-    ),
     rule_bsd(526, "fmount", "Privileged fd mount"),
-    rule_bsd(527, "ntp_adjtime", "Privileged kernel NTP PLL adjustment"),
-    rule_bsd(528, "ntp_gettime", "Privileged kernel NTP status"),
-    rule_bsd(
-        529,
-        "os_fault_with_payload",
-        "XNU os_reason_t kernel fault payload reporter",
-    ),
     rule_bsd(
         531,
         "__mach_bridge_remote_time",
@@ -273,12 +245,6 @@ const TIER3_BSD_RULES: &[CatalogRule] = &[
     ),
     rule_bsd(533, "log_data", "XNU kdebug log_data"),
     rule_bsd(537, "pivot_root", "Container pivot_root"),
-    rule_bsd(
-        538,
-        "task_inspect_for_pid",
-        "Cross-process task inspection port",
-    ),
-    rule_bsd(539, "task_read_for_pid", "Cross-process task read port"),
     rule_bsd(547, "debug_syscall_reject", "XNU syscall reject test trap"),
     rule_bsd(
         548,
@@ -290,12 +256,6 @@ const TIER3_BSD_RULES: &[CatalogRule] = &[
 
 const TIER2_BSD_RULES: &[CatalogRule] = &[
     rule_bsd_tier2(264, "shmdt", "Targeted v1.x SysV shared memory detach"),
-    rule_bsd_tier2(314, "aio_return", "Targeted v1.x POSIX async I/O return"),
-    rule_bsd_tier2(315, "aio_suspend", "Targeted v1.x POSIX async I/O wait"),
-    rule_bsd_tier2(316, "aio_cancel", "Targeted v1.x POSIX async I/O cancel"),
-    rule_bsd_tier2(317, "aio_error", "Targeted v1.x POSIX async I/O status"),
-    rule_bsd_tier2(318, "aio_read", "Targeted v1.x POSIX async I/O read"),
-    rule_bsd_tier2(319, "aio_write", "Targeted v1.x POSIX async I/O write"),
     rule_bsd_tier2(
         450,
         "socket_delegate",
@@ -306,23 +266,10 @@ const TIER2_BSD_RULES: &[CatalogRule] = &[
         "necp_match_policy",
         "Targeted v1.x NetworkExtension policy match",
     ),
-    rule_bsd_tier2(480, "recvmsg_x", "Targeted v1.x batch UDP recvmsg_x"),
-    rule_bsd_tier2(481, "sendmsg_x", "Targeted v1.x batch UDP sendmsg_x"),
     rule_bsd_tier2(
         490,
         "netagent_trigger",
         "Targeted v1.x NetworkExtension agent trigger",
-    ),
-    rule_bsd_tier2(496, "mach_eventlink_signal", "Targeted v1.x eventlink IPC"),
-    rule_bsd_tier2(
-        497,
-        "mach_eventlink_wait_until",
-        "Targeted v1.x eventlink wait",
-    ),
-    rule_bsd_tier2(
-        498,
-        "mach_eventlink_signal_wait_until",
-        "Targeted v1.x eventlink signal+wait",
     ),
     rule_bsd_tier2(
         522,
@@ -338,16 +285,6 @@ const TIER2_BSD_RULES: &[CatalogRule] = &[
         525,
         "net_qos_guideline",
         "Targeted v1.x network QoS guideline",
-    ),
-    rule_bsd_tier2(
-        553,
-        "mkfifoat",
-        "Targeted v1.x libarchive FIFO *at creation",
-    ),
-    rule_bsd_tier2(
-        554,
-        "mknodat",
-        "Targeted v1.x libarchive device node *at creation",
     ),
 ];
 
@@ -426,13 +363,23 @@ const ADDITIONAL_CATALOG_RULES: &[CatalogRule] = &[
 ];
 
 const fn rule_bsd(nr: u32, symbol: &'static str, rationale: &'static str) -> CatalogRule {
+    rule_bsd_errno(nr, symbol, rationale, DARWIN_ENOSYS)
+}
+
+/// A call that Darling refuses with a more exact answer than `ENOSYS`.
+const fn rule_bsd_errno(
+    nr: u32,
+    symbol: &'static str,
+    rationale: &'static str,
+    expected_errno: i32,
+) -> CatalogRule {
     CatalogRule {
         kind: RefusalKind::Syscall,
         code: Some(nr),
         symbol,
         tier: CompatTier::Tier3IntentionalUnsupported,
         status: CompatStatus::IntentionalUnsupported,
-        expected_errno: DARWIN_ENOSYS,
+        expected_errno,
         rationale,
     }
 }
@@ -623,13 +570,18 @@ mod tests {
 
     #[test]
     fn classifies_observed_syscalls_and_fails_closed_on_unknowns() {
-        for nr in [242, 433, 434, 440, 446, 494, 520, 529] {
+        for nr in [435, 446, 494, 518] {
             let (_sym, tier, errno) = classify_bsd_syscall(nr);
             assert_eq!(tier, CompatTier::Tier3IntentionalUnsupported);
             assert_eq!(errno, DARWIN_ENOSYS);
         }
-        let (_sym480, tier480, _) = classify_bsd_syscall(480);
-        assert_eq!(tier480, CompatTier::Tier2V1x);
+        for (nr, expected) in [(165, DARWIN_ENOTSUP), (440, DARWIN_EPERM)] {
+            let (_sym, tier, errno) = classify_bsd_syscall(nr);
+            assert_eq!(tier, CompatTier::Tier3IntentionalUnsupported);
+            assert_eq!(errno, expected);
+        }
+        let (_sym264, tier264, _) = classify_bsd_syscall(264);
+        assert_eq!(tier264, CompatTier::Tier2V1x);
 
         let (_sym_unk, tier_unk, _) = classify_bsd_syscall(999);
         assert_eq!(tier_unk, CompatTier::Tier1ReleaseBlocking);

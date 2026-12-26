@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::guest_abi::{AbiGuestArch, AbiHostArch};
 use crate::{
     CONTAINER_CORESIM_MOUNT, CONTAINER_OVERLAY_MOUNT, CONTAINER_PREFIX_MOUNT,
     CONTAINER_PREPARED_MOUNT, CONTAINER_RUNTIME_MOUNT, CONTAINER_SESSION_MOUNT,
@@ -78,7 +80,8 @@ pub fn adaptive_container_cpu_millicores(host_cpus: Option<u32>) -> u32 {
 
 /// Pick `(memory_limit, memory_reservation)` bytes for one device container from host RAM.
 ///
-/// `>= 16 GiB` gets `(8, 6)` GiB, `12..16 GiB` gets `(6, 4)`, `8..12 GiB` gets `(4, 3)`, and
+/// Allow 1 GiB for reserved memory missing from Linux `MemTotal` on nominal 16/12/8 GiB hosts.
+/// `>= 15 GiB` gets `(8, 6)` GiB, `11..15 GiB` gets `(6, 4)`, `7..11 GiB` gets `(4, 3)`, and
 /// smaller hosts get half of RAM (at least `2 GiB`). Unknown RAM keeps the `4/3 GiB` defaults.
 #[must_use]
 pub fn adaptive_container_memory_caps(host_total_ram: Option<u64>) -> (u64, u64) {
@@ -89,9 +92,9 @@ pub fn adaptive_container_memory_caps(host_total_ram: Option<u64>) -> (u64, u64)
         );
     };
     match host {
-        h if h >= 16 * GIB => (8 * GIB, 6 * GIB),
-        h if h >= 12 * GIB => (6 * GIB, 4 * GIB),
-        h if h >= 8 * GIB => (4 * GIB, 3 * GIB),
+        h if h >= 15 * GIB => (8 * GIB, 6 * GIB),
+        h if h >= 11 * GIB => (6 * GIB, 4 * GIB),
+        h if h >= 7 * GIB => (4 * GIB, 3 * GIB),
         h => {
             let mem = (2 * GIB).max(h / 2).max(MIN_CONTAINER_MEMORY_BYTES);
             let reservation = (1536 * MIB).max(mem / 4 * 3).min(mem);
@@ -121,6 +124,9 @@ const _: () = assert!(
 pub const CONTAINER_BOOT_READINESS_MOUNT: &str =
     "/usr/local/libexec/xsim/in_container_boot_readiness.py";
 
+/// Reports whether `SELinux` enforces its policy.
+pub(crate) const SELINUX_ENFORCE: &str = "/sys/fs/selinux/enforce";
+
 /// In-container read-only mount point for staged `dyld_sim_shared_cache` files.
 pub const CONTAINER_DYLD_CACHE_MOUNT: &str = "/var/lib/xsim/dyld-cache";
 /// In-container path where `in_container_boot.py` is bind-mounted read-only.
@@ -141,6 +147,22 @@ pub struct CoreSimMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DyldCacheMeta {
     pub path: PathBuf,
+    #[serde(default)]
+    pub verified_against_runtime: Option<CacheMatch>,
+}
+
+/// Libraries of the runtime that the shared cache was compared with.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheMatch {
+    #[serde(default)]
+    pub checked: BTreeMap<String, LibraryIdentity>,
+}
+
+/// How `dyld` recognizes the file that a cached library was made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryIdentity {
+    pub inode: u64,
+    pub mtime: i64,
 }
 
 /// Launchd catalog + entitlements hashes recorded in `prepared-manifest.json`.
@@ -182,6 +204,9 @@ pub struct PreparedRuntimeManifest {
     pub runtime_root: PathBuf,
     pub runtime_version: String,
     pub runtime_build: String,
+    /// Architecture of the simulator's programs. Manifests written before ARM64 support do not name it.
+    #[serde(default = "default_simulator_arch")]
+    pub simulator_arch: AbiGuestArch,
     #[serde(default)]
     pub launchd_sim_sha256: Option<String>,
     #[serde(default)]
@@ -195,7 +220,34 @@ pub struct PreparedRuntimeManifest {
     pub bridges: Option<BridgesMeta>,
 }
 
+const fn default_simulator_arch() -> AbiGuestArch {
+    AbiGuestArch::X86_64
+}
+
+/// Shown for a runtime with [`PreparedRuntimeManifest::has_stale_dyld_cache`].
+pub const STALE_CACHE_HINT: &str = "The files of a runtime were moved or copied, so its shared library cache no longer matches them. Its simulators start slower and need more memory. Build the cache again with `xsim setup --refresh-runtimes`. This does not need the DMG.";
+
 impl PreparedRuntimeManifest {
+    /// Whether `dyld` refuses the shared cache because the runtime's files are not the ones it was made from.
+    ///
+    /// `dyld` compares the inode number and modification time of every library. A copy, or a move to another
+    /// disk, changes the numbers. Then each program loads and keeps its own copy of the system libraries.
+    #[must_use]
+    pub fn has_stale_dyld_cache(&self) -> bool {
+        let checked = self
+            .dyld_cache
+            .as_ref()
+            .and_then(|cache| cache.verified_against_runtime.as_ref());
+        checked.is_some_and(|matched| {
+            matched.checked.iter().any(|(library, expected)| {
+                // A missing library is a damaged runtime, which a new cache does not repair.
+                fs::metadata(self.runtime_root.join(library.trim_start_matches('/'))).is_ok_and(
+                    |file| (file.ino(), file.mtime()) != (expected.inode, expected.mtime),
+                )
+            })
+        })
+    }
+
     /// Read and validate `prepared-manifest.json`.
     ///
     /// # Errors
@@ -346,6 +398,9 @@ fn check_no_incomplete_runtime_subdirs(dir: &Path, depth: u8) -> Result<(), Stri
     for entry_res in entries {
         let entry =
             entry_res.map_err(|e| format!("read_dir `{}` entry failed: {e}", dir.display()))?;
+        if depth == 0 && entry.file_name() == "lost+found" {
+            continue;
+        }
         let path = entry.path();
         if !path.is_dir() || has_manifest_entry(&path) {
             continue;
@@ -391,6 +446,18 @@ fn collect_prepared_manifest_dirs(runtimes_dir: &Path) -> Result<Vec<PathBuf>, S
     for entry_res in entries {
         let entry = entry_res
             .map_err(|e| format!("read_dir `{}` entry failed: {e}", runtimes_dir.display()))?;
+        // An ext4 mount root can contain a root-only recovery directory.
+        if entry.file_name() == "lost+found" {
+            continue;
+        }
+        // Active or interrupted imports are invisible until the final rename.
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".staging-")
+        {
+            continue;
+        }
         let dir = entry.path();
         if is_broken_symlink(&dir)? {
             return Err(format!("broken runtime symlink `{}`", dir.display()));
@@ -417,6 +484,14 @@ fn collect_nested_manifest_dirs(
     for entry_res in entries {
         let entry = entry_res
             .map_err(|e| format!("read_dir `{}` entry failed: {e}", platform_dir.display()))?;
+        // Active or interrupted imports are invisible until the final rename.
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b".staging-")
+        {
+            continue;
+        }
         let sub = entry.path();
         if is_broken_symlink(&sub)? {
             return Err(format!("broken runtime symlink `{}`", sub.display()));
@@ -447,15 +522,44 @@ impl ContainerUidGid {
         Self { uid: 0, gid: 0 }
     }
 
-    /// Resolve the current host user UID/GID, substituting `1000:1000` if running as `0:0`.
+    /// Select a non-root Docker identity from the caller's UID and group memberships.
     #[must_use]
     pub fn from_host_non_root() -> Self {
         let uid = rustix::process::getuid().as_raw();
         let gid = rustix::process::getgid().as_raw();
+        let groups = rustix::process::getgroups();
         Self {
             uid: if uid == 0 { DEFAULT_CONTAINER_UID } else { uid },
             gid: if gid == 0 { DEFAULT_CONTAINER_GID } else { gid },
         }
+        .docker_identity(groups.iter().flatten().map(|group| group.as_raw()))
+    }
+
+    // Images before Preview 4 start only as 1000:1000. Some installers
+    // assign that group to autologin. Only select it for an existing member.
+    fn docker_identity(self, groups: impl IntoIterator<Item = u32>) -> Self {
+        if self.uid == DEFAULT_CONTAINER_UID
+            && groups.into_iter().any(|gid| gid == DEFAULT_CONTAINER_GID)
+        {
+            Self::default()
+        } else {
+            self
+        }
+    }
+
+    /// Whether the image's own account files lack this user. Darling refuses to start without a name.
+    #[must_use]
+    pub const fn needs_account(self) -> bool {
+        self.uid != 0 && self.uid != DEFAULT_CONTAINER_UID
+    }
+
+    /// Maps the host user to this identity, so that the container sees `1000:1000`, the user the
+    /// image is built for, whatever ID the host user has.
+    fn keep_id_argument(self) -> String {
+        if self.uid == 0 {
+            return "--userns=keep-id".to_owned();
+        }
+        format!("--userns=keep-id:uid={},gid={}", self.uid, self.gid)
     }
 
     fn validate(self) -> Result<(), String> {
@@ -509,16 +613,28 @@ pub enum MacPosture {
     AppArmorUnconfined,
 }
 
+/// Container labeling is independent of the engine's `AppArmor` profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelinuxPosture {
+    #[default]
+    EngineDefault,
+    /// Opt the Darling boot container out of `SELinux` labeling on enforcing hosts.
+    LabelDisabled,
+}
+
 /// Container networking namespace mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ContainerNetworkMode {
     /// Share the host network namespace (`--network=host`) so guest `127.0.0.1` matches host loopback.
-    #[default]
     Host,
     /// Use Podman's isolated netns with `pasta` forwarding host TCP loopback ports into `127.0.0.1`
     /// (`--network=pasta:-T,auto,-t,none,-u,none`) without sharing host `/sys` mounts.
     PastaLoopback,
+    /// Use Podman's isolated `pasta` netns with host loopback forwarding and gateway mapping disabled
+    /// (`--network=pasta:-T,none,-U,none,-t,none,-u,none,--no-map-gw`).
+    PastaIsolated,
     /// Use the OCI engine's default isolated network (`slirp4netns` / Docker bridge).
+    #[default]
     EngineDefault,
 }
 
@@ -533,32 +649,30 @@ pub struct ContainerIsolationProfile {
     pub no_new_privileges: bool,
     pub seccomp: ContainerSeccompPosture,
     pub mac: MacPosture,
+    pub selinux: SelinuxPosture,
     pub network: ContainerNetworkMode,
 }
 
 impl ContainerIsolationProfile {
-    /// Construct ADR-0002-aligned defaults for `Podman` (`--userns=keep-id` + rootless container
-    /// bootstrap `0:0` mapped to host subuid while `1000:1000` device data maps to the host user)
-    /// or `Docker` (strict non-root host UID/GID).
+    /// Construct ADR-0002-aligned defaults for `Podman` (`1000:1000`, mapped to the host user
+    /// so guest apps run unprivileged and files stay owned by that user) or `Docker`
+    /// (non-root host UID and an authorized host group), isolated from host loopback by default.
     #[must_use]
     pub fn for_engine(engine: ContainerEngine) -> Self {
-        match engine {
-            ContainerEngine::Podman => {
-                Self::for_engine_with_uid(engine, ContainerUidGid::rootless_keep_id_bootstrap())
-            }
-            ContainerEngine::Docker => {
-                Self::for_engine_with_uid(engine, ContainerUidGid::from_host_non_root())
-            }
-        }
+        let identity = match engine {
+            ContainerEngine::Podman => ContainerUidGid::default(),
+            ContainerEngine::Docker => ContainerUidGid::from_host_non_root(),
+        };
+        Self::for_engine_with_uid(engine, identity)
     }
 
     /// Construct ADR-0002-aligned defaults for `engine` using explicit `identity`.
     ///
     /// Keeps `no_new_privileges: false` so setuid `/usr/bin/darling` (`chmod 4755`) can establish
-    /// Darling namespaces while `--cap-drop ALL` + scoped minimal capabilities (`SYS_ADMIN` for
-    /// `unshare(CLONE_NEWUTS)`/`overlay`/`/dev/shm`, `SYS_CHROOT` for `setns(CLONE_NEWNS)`,
-    /// `SYS_PTRACE`, `SYS_NICE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`) and
-    /// `AppArmorUnconfined` on Docker maintain least privilege without disabling seccomp.
+    /// Darling namespaces and drop privileges to the non-root user before starting `launchd_sim`,
+    /// while `--cap-drop ALL` + minimal Darling startup capabilities (`SYS_ADMIN`, `SYS_CHROOT`,
+    /// `SYS_PTRACE`, `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETUID`, `SETGID`) and isolated default
+    /// networking keep guest apps unprivileged and cut off from host loopback.
     #[must_use]
     pub fn for_engine_with_uid(engine: ContainerEngine, identity: ContainerUidGid) -> Self {
         match engine {
@@ -570,7 +684,6 @@ impl ContainerIsolationProfile {
                     "SYS_ADMIN".to_owned(),
                     "SYS_CHROOT".to_owned(),
                     "SYS_PTRACE".to_owned(),
-                    "SYS_NICE".to_owned(),
                     "SETUID".to_owned(),
                     "SETGID".to_owned(),
                     "CHOWN".to_owned(),
@@ -581,7 +694,8 @@ impl ContainerIsolationProfile {
                 no_new_privileges: false,
                 seccomp: ContainerSeccompPosture::EngineDefault,
                 mac: MacPosture::EngineDefault,
-                network: ContainerNetworkMode::PastaLoopback,
+                selinux: SelinuxPosture::EngineDefault,
+                network: ContainerNetworkMode::PastaIsolated,
             },
             ContainerEngine::Docker => Self {
                 identity,
@@ -591,7 +705,6 @@ impl ContainerIsolationProfile {
                     "SYS_ADMIN".to_owned(),
                     "SYS_CHROOT".to_owned(),
                     "SYS_PTRACE".to_owned(),
-                    "SYS_NICE".to_owned(),
                     "SETUID".to_owned(),
                     "SETGID".to_owned(),
                     "CHOWN".to_owned(),
@@ -602,9 +715,76 @@ impl ContainerIsolationProfile {
                 no_new_privileges: false,
                 seccomp: ContainerSeccompPosture::EngineDefault,
                 mac: MacPosture::AppArmorUnconfined,
-                network: ContainerNetworkMode::Host,
+                selinux: SelinuxPosture::EngineDefault,
+                network: ContainerNetworkMode::EngineDefault,
             },
         }
+    }
+
+    /// Append the engine options of this profile.
+    pub(crate) fn push_flags(&self, engine: ContainerEngine, argv: &mut Vec<String>) {
+        match self.network {
+            ContainerNetworkMode::Host => argv.push("--network=host".to_owned()),
+            ContainerNetworkMode::PastaLoopback if engine == ContainerEngine::Podman => {
+                argv.push("--network=pasta:-T,auto,-t,none,-u,none".to_owned());
+            }
+            ContainerNetworkMode::PastaIsolated if engine == ContainerEngine::Podman => {
+                argv.push("--network=pasta:-T,none,-U,none,-t,none,-u,none,--no-map-gw".to_owned());
+            }
+            ContainerNetworkMode::PastaLoopback
+            | ContainerNetworkMode::PastaIsolated
+            | ContainerNetworkMode::EngineDefault => {}
+        }
+        if engine == ContainerEngine::Podman && self.userns == PodmanUsernsMode::KeepId {
+            argv.push(self.identity.keep_id_argument());
+        }
+        argv.push("--user".to_owned());
+        argv.push(format!("{}:{}", self.identity.uid, self.identity.gid));
+        if self.fuse_device {
+            argv.push("--device".to_owned());
+            argv.push("/dev/fuse".to_owned());
+        }
+        if self.drop_all_caps {
+            argv.push("--cap-drop".to_owned());
+            argv.push("ALL".to_owned());
+        }
+        for cap in &self.added_caps {
+            argv.push("--cap-add".to_owned());
+            argv.push(cap.clone());
+        }
+        if self.no_new_privileges {
+            argv.push("--security-opt".to_owned());
+            argv.push("no-new-privileges:true".to_owned());
+        }
+        if self.mac == MacPosture::AppArmorUnconfined {
+            argv.push("--security-opt".to_owned());
+            argv.push("apparmor=unconfined".to_owned());
+        }
+        if self.selinux == SelinuxPosture::LabelDisabled {
+            argv.push("--security-opt".to_owned());
+            argv.push("label=disable".to_owned());
+        }
+        match &self.seccomp {
+            ContainerSeccompPosture::EngineDefault => {}
+            ContainerSeccompPosture::CustomProfile(path) => {
+                argv.push("--security-opt".to_owned());
+                argv.push(format!("seccomp={}", path.display()));
+            }
+            ContainerSeccompPosture::UnconfinedDebug => {
+                argv.push("--security-opt".to_owned());
+                argv.push("seccomp=unconfined".to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn configure_selinux(&mut self, enforce: &Path) {
+        // The container domain cannot mount Darling's procfs or connect to host mDNS.
+        // Keep engine defaults unless selinuxfs explicitly reports enforcing mode.
+        self.selinux = if fs::read_to_string(enforce).is_ok_and(|value| value.trim() == "1") {
+            SelinuxPosture::LabelDisabled
+        } else {
+            SelinuxPosture::EngineDefault
+        };
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -839,12 +1019,12 @@ impl<'a> CiProfile<'a> {
             None | Some("default") => None,
             Some("lavapipe-1x") => Some(LavapipePreset {
                 scale: 1,
-                memory: 4 * GIB,
+                memory: 6 * GIB,
                 reservation: 2 * GIB,
             }),
             Some("lavapipe-2x") => Some(LavapipePreset {
                 scale: 2,
-                memory: 4 * GIB,
+                memory: 6 * GIB,
                 reservation: 2560 * MIB,
             }),
             Some(raw) => {
@@ -912,12 +1092,69 @@ impl ContainerLaunchOptions {
     /// whether the caller's Linux cgroup delegates the `io`/`blkio` controller.
     #[must_use]
     pub fn for_engine(engine: ContainerEngine) -> Self {
-        Self::for_engine_with_host_resources(
+        Self::for_runtime(engine, detect_host_total_memory_bytes(), false)
+    }
+
+    /// Cache-free boots need more file-backed pages on nominal 12 GiB hosts.
+    /// Apply CI presets and explicit limits after these defaults.
+    #[must_use]
+    pub fn for_runtime(engine: ContainerEngine, host_ram: Option<u64>, cache_free: bool) -> Self {
+        let mut options = Self::for_engine_with_host_resources(
             engine,
             current_cgroup_has_io_controller(),
-            detect_host_total_memory_bytes(),
+            host_ram,
             detect_host_cpu_count(),
-        )
+        );
+        options
+            .isolation
+            .configure_selinux(Path::new(SELINUX_ENFORCE));
+        if cache_free && host_ram.is_some_and(|bytes| bytes >= 11 * GIB) {
+            // Cache-free app launches overlap cold SpringBoard extension startup.
+            // Swap-cached pages can count against both the RAM and swap limits.
+            const CACHE_FREE_SWAP_BYTES: u64 = 8 * GIB;
+            const CACHE_FREE_RAM_BYTES: u64 = 8 * GIB;
+            options.resources = options.resources.with_memory(CACHE_FREE_RAM_BYTES, 6 * GIB);
+            options.resources.memory_swap_bytes =
+                Some(CACHE_FREE_RAM_BYTES + CACHE_FREE_SWAP_BYTES);
+        }
+        options
+    }
+
+    /// Raise the memory ceiling for `arm64` programs that an `x86_64` host translates, and let
+    /// them swap.
+    ///
+    /// Every program keeps its own translated code. The Home Screen has about 110 programs, and
+    /// with three apps they used up to 12 GiB. Under 8 GiB the kernel kills `SpringBoard`.
+    /// Smaller hosts keep their limit. Apply CI presets and explicit limits after this.
+    ///
+    /// Most of that code runs once, at boot. Without swap it stays in RAM, and the kernel evicts
+    /// the files that running programs need instead: at the limit, Maps only waited for the disk.
+    #[must_use]
+    pub fn with_guest(
+        mut self,
+        host: AbiHostArch,
+        guest: AbiGuestArch,
+        host_ram: Option<u64>,
+    ) -> Self {
+        const TRANSLATED_RAM_BYTES: u64 = 12 * GIB;
+        const TRANSLATED_RESERVATION_BYTES: u64 = 8 * GIB;
+        const TRANSLATED_SWAP_BYTES: u64 = 8 * GIB;
+        // A nominal 24 GiB host, less the memory that Linux does not count.
+        const MIN_HOST_RAM_BYTES: u64 = 23 * GIB;
+        if host != AbiHostArch::X86_64 || guest != AbiGuestArch::Arm64 {
+            return self;
+        }
+        if host_ram.is_some_and(|bytes| bytes >= MIN_HOST_RAM_BYTES) {
+            self.resources = self
+                .resources
+                .with_memory(TRANSLATED_RAM_BYTES, TRANSLATED_RESERVATION_BYTES);
+        }
+        self.resources.memory_swap_bytes = Some(
+            self.resources
+                .memory_bytes
+                .saturating_add(TRANSLATED_SWAP_BYTES),
+        );
+        self
     }
 
     /// Construct default options with explicit host `io`/`blkio` delegation knowledge and the
@@ -1384,12 +1621,20 @@ pub fn write_seccomp_profile(dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dir)
         .map_err(|e| format!("create seccomp dir {} failed: {e}", dir.display()))?;
     let path = dir.join("xsim-seccomp.json");
+    let profile = default_xsim_seccomp_profile_json();
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == profile.len() as u64)
+        && fs::read(&path).is_ok_and(|bytes| bytes == profile.as_bytes())
+    {
+        return Ok(path);
+    }
     let nonce = NEXT_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(
         ".xsim-seccomp.json.tmp.{}.{nonce}",
         std::process::id()
     ));
-    fs::write(&tmp, default_xsim_seccomp_profile_json())
+    fs::write(&tmp, profile)
         .map_err(|e| format!("write seccomp profile {} failed: {e}", tmp.display()))?;
     fs::rename(&tmp, &path)
         .map_err(|e| format!("rename seccomp profile {} failed: {e}", path.display()))?;
@@ -1437,7 +1682,11 @@ impl PreparedSessionLaunch {
     /// Returns [`RuntimeSpecError`] for invalid launch fields or a missing boot script companion.
     pub fn to_detached_run_argv(&self) -> Result<(&'static str, Vec<String>), RuntimeSpecError> {
         self.validate()?;
-        let opts = ContainerLaunchOptions::for_engine(self.engine);
+        let opts = ContainerLaunchOptions::for_runtime(
+            self.engine,
+            detect_host_total_memory_bytes(),
+            self.manifest.dyld_cache.is_none(),
+        );
         self.build_argv(&opts)
     }
 
@@ -1464,9 +1713,9 @@ impl PreparedSessionLaunch {
             "--name".to_owned(),
             format!("xsim-{}", self.session_id),
         ];
-        self.push_isolation_flags(&mut argv, &opts.isolation);
+        opts.isolation.push_flags(self.engine, &mut argv);
         push_resource_cap_flags(&mut argv, &opts.resources);
-        self.push_bind_mounts(&mut argv, opts.etc_overlay_dir.as_deref())?;
+        self.push_bind_mounts(&mut argv, opts)?;
         self.push_env_vars(&mut argv);
         if let Some(scale) = opts.display_scale {
             argv.extend(["-e".to_owned(), format!("XSIM_DISPLAY_SCALE={scale}")]);
@@ -1474,52 +1723,6 @@ impl PreparedSessionLaunch {
         argv.push(self.manifest.image.clone());
         self.push_container_cmd(&mut argv);
         Ok((self.engine.binary_name(), argv))
-    }
-
-    fn push_isolation_flags(&self, argv: &mut Vec<String>, iso: &ContainerIsolationProfile) {
-        match iso.network {
-            ContainerNetworkMode::Host => argv.push("--network=host".to_owned()),
-            ContainerNetworkMode::PastaLoopback if self.engine == ContainerEngine::Podman => {
-                argv.push("--network=pasta:-T,auto,-t,none,-u,none".to_owned());
-            }
-            ContainerNetworkMode::PastaLoopback | ContainerNetworkMode::EngineDefault => {}
-        }
-        if self.engine == ContainerEngine::Podman && iso.userns == PodmanUsernsMode::KeepId {
-            argv.push("--userns=keep-id".to_owned());
-        }
-        argv.push("--user".to_owned());
-        argv.push(format!("{}:{}", iso.identity.uid, iso.identity.gid));
-        if iso.fuse_device {
-            argv.push("--device".to_owned());
-            argv.push("/dev/fuse".to_owned());
-        }
-        if iso.drop_all_caps {
-            argv.push("--cap-drop".to_owned());
-            argv.push("ALL".to_owned());
-        }
-        for cap in &iso.added_caps {
-            argv.push("--cap-add".to_owned());
-            argv.push(cap.clone());
-        }
-        if iso.no_new_privileges {
-            argv.push("--security-opt".to_owned());
-            argv.push("no-new-privileges:true".to_owned());
-        }
-        if iso.mac == MacPosture::AppArmorUnconfined {
-            argv.push("--security-opt".to_owned());
-            argv.push("apparmor=unconfined".to_owned());
-        }
-        match &iso.seccomp {
-            ContainerSeccompPosture::EngineDefault => {}
-            ContainerSeccompPosture::CustomProfile(path) => {
-                argv.push("--security-opt".to_owned());
-                argv.push(format!("seccomp={}", path.display()));
-            }
-            ContainerSeccompPosture::UnconfinedDebug => {
-                argv.push("--security-opt".to_owned());
-                argv.push("seccomp=unconfined".to_owned());
-            }
-        }
     }
 
     fn validate(&self) -> Result<(), RuntimeSpecError> {
@@ -1573,21 +1776,24 @@ impl PreparedSessionLaunch {
         }
     }
 
+    fn writable_mount_options(&self) -> (&'static str, &'static str) {
+        // Only the managed per-device session can be labeled for this container.
+        if self.in_session_boot_script_rel().is_some() {
+            return ("rw,Z", "rw,Z");
+        }
+        match self.engine {
+            ContainerEngine::Podman => ("rw,Z", "rw"),
+            ContainerEngine::Docker => ("rw", "rw"),
+        }
+    }
+
     fn push_bind_mounts(
         &self,
         argv: &mut Vec<String>,
-        etc_overlay_dir: Option<&Path>,
+        opts: &ContainerLaunchOptions,
     ) -> Result<(), RuntimeSpecError> {
-        if let Some(etc_dir) = etc_overlay_dir {
-            for name in ["hostname", "hosts", "resolv.conf"] {
-                argv.push("-v".to_owned());
-                argv.push(format!("{}:/etc/{name}:ro", etc_dir.join(name).display()));
-            }
-        }
-        let sock_opts = match self.engine {
-            ContainerEngine::Podman => "rw,Z",
-            ContainerEngine::Docker => "rw",
-        };
+        push_etc_mounts(argv, opts);
+        let (sock_opts, session_opts) = self.writable_mount_options();
         let sys_overlay_host = self.manifest.overlay.overlay_dir.join("usr/lib/system");
         let sys_overlay_target = format!("{CONTAINER_OVERLAY_MOUNT}/usr/lib/system");
         let mut mounts: Vec<(String, &str, &str)> = vec![
@@ -1617,7 +1823,11 @@ impl PreparedSessionLaunch {
                 CONTAINER_CORESIM_MOUNT,
                 "ro",
             ),
-            (path_str(&self.session_dir), CONTAINER_SESSION_MOUNT, "rw"),
+            (
+                path_str(&self.session_dir),
+                CONTAINER_SESSION_MOUNT,
+                session_opts,
+            ),
         ];
         if self.in_session_boot_script_rel().is_none() {
             mounts.push((
@@ -1644,8 +1854,7 @@ impl PreparedSessionLaunch {
             mounts.push((path_str(&dyld.path), CONTAINER_DYLD_CACHE_MOUNT, "ro"));
         }
         for (host, target, mode) in mounts {
-            argv.push("-v".to_owned());
-            argv.push(format!("{host}:{target}:{mode}"));
+            argv.extend(["-v".to_owned(), format!("{host}:{target}:{mode}")]);
         }
         Ok(())
     }
@@ -1753,6 +1962,21 @@ fn format_shm_size(bytes: u64) -> String {
     }
 }
 
+/// Mount the staged `/etc` files of a Docker container.
+fn push_etc_mounts(argv: &mut Vec<String>, opts: &ContainerLaunchOptions) {
+    if let Some(etc_dir) = &opts.etc_overlay_dir {
+        let accounts: &[&str] = if opts.isolation.identity.needs_account() {
+            &["passwd", "group"]
+        } else {
+            &[]
+        };
+        for name in ["hostname", "hosts", "resolv.conf"].iter().chain(accounts) {
+            argv.push("-v".to_owned());
+            argv.push(format!("{}:/etc/{name}:ro", etc_dir.join(name).display()));
+        }
+    }
+}
+
 fn push_resource_cap_flags(argv: &mut Vec<String>, res: &ContainerResourceCaps) {
     argv.extend([
         "--memory".to_owned(),
@@ -1818,8 +2042,6 @@ pub struct SpawnEnv {
     pub data_darwin: String,
     pub logs_darwin: String,
     pub env: BTreeMap<String, String>,
-    #[serde(default)]
-    pub audio_dylib_darwin: Option<String>,
 }
 
 /// Resolve a guest binary path inside Darling's rooted simulator overlay.
@@ -1942,6 +2164,7 @@ mod tests {
             runtime_root: PathBuf::from("/tmp/rt"),
             runtime_version: "26.5".to_owned(),
             runtime_build: "23F77".to_owned(),
+            simulator_arch: AbiGuestArch::X86_64,
             launchd_sim_sha256: None,
             ro_hash_index_sha256: None,
             coresim: CoreSimMeta {
@@ -1952,6 +2175,7 @@ mod tests {
             },
             dyld_cache: Some(DyldCacheMeta {
                 path: PathBuf::from("/tmp/dyld"),
+                verified_against_runtime: None,
             }),
             catalog: CatalogMeta {
                 catalog_sha256: "catsha".to_owned(),
@@ -1961,6 +2185,140 @@ mod tests {
                 overlay_dir: PathBuf::from("/tmp/ovl"),
             },
             bridges: None,
+        }
+    }
+
+    #[test]
+    fn a_copied_runtime_has_a_stale_shared_cache() -> std::io::Result<()> {
+        let root = PathBuf::from(format!("/tmp/xsim-stale-cache-{}", std::process::id()));
+        let (first, copy) = (root.join("first"), root.join("copy"));
+        for dir in [&first, &copy] {
+            fs::create_dir_all(dir.join("usr/lib"))?;
+            fs::write(dir.join("usr/lib/libobjc.A.dylib"), b"objc")?;
+        }
+        let file = fs::metadata(first.join("usr/lib/libobjc.A.dylib"))?;
+        let mut manifest = sample_manifest();
+        manifest.runtime_root.clone_from(&first);
+        assert!(!manifest.has_stale_dyld_cache(), "nothing was recorded");
+        let json = |inode: u64, mtime: i64| {
+            serde_json::from_value::<DyldCacheMeta>(serde_json::json!({
+                "path": "/tmp/dyld",
+                "files": { "dyld_sim_shared_cache_x86_64": 1 },
+                "verified_against_runtime": {
+                    "images_count": 1,
+                    "checked": { "/usr/lib/libobjc.A.dylib": { "inode": inode, "mtime": mtime } }
+                }
+            }))
+        };
+        manifest.dyld_cache = Some(json(file.ino(), file.mtime())?);
+        assert!(!manifest.has_stale_dyld_cache());
+        manifest.runtime_root.clone_from(&copy);
+        assert!(manifest.has_stale_dyld_cache(), "another inode");
+        manifest.runtime_root.clone_from(&first);
+        manifest.dyld_cache = Some(json(file.ino(), file.mtime() + 1)?);
+        assert!(manifest.has_stale_dyld_cache(), "another time");
+        manifest.runtime_root = root.join("missing");
+        assert!(!manifest.has_stale_dyld_cache(), "damaged, not moved");
+        manifest.dyld_cache = None;
+        assert!(!manifest.has_stale_dyld_cache());
+        fs::remove_dir_all(&root)
+    }
+
+    #[test]
+    fn ext4_recovery_directory_is_skipped_only_at_mount_root() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(format!("/tmp/xsim-ext4-{}", std::process::id()));
+        let runtime = root.join("ios/26.5");
+        fs::create_dir_all(&runtime)?;
+        fs::write(
+            runtime.join("prepared-manifest.json"),
+            serde_json::to_vec(&sample_manifest())?,
+        )?;
+        let recovery = root.join("lost+found");
+        fs::create_dir_all(recovery.join("RuntimeRoot"))?;
+        fs::write(recovery.join("prepared-manifest.json"), "invalid")?;
+        fs::set_permissions(&recovery, fs::Permissions::from_mode(0o000))?;
+        let found = discover_prepared_runtimes(&root);
+        let complete = ensure_runtimes_dir_complete_for_pruning(&root);
+        fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700))?;
+        let readable = discover_prepared_runtimes(&root);
+        fs::rename(&recovery, root.join("ios/lost+found"))?;
+        let broken = discover_prepared_runtimes(&root);
+        fs::remove_file(root.join("ios/lost+found/prepared-manifest.json"))?;
+        let incomplete = ensure_runtimes_dir_complete_for_pruning(&root);
+        fs::remove_dir_all(root)?;
+        assert_eq!(found.map(|items| items.len()), Ok(1));
+        assert_eq!(complete, Ok(()));
+        assert_eq!(readable.map(|items| items.len()), Ok(1));
+        assert!(broken.is_err());
+        assert!(incomplete.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cache_free_limits_preserve_other_memory_tiers() {
+        for (ram, cache_free, limit, reservation, combined) in [
+            (Some(11 * GIB - 1), true, 4, 3, 4),
+            (Some(11 * GIB), true, 8, 6, 16),
+            (Some(11 * GIB), false, 6, 4, 6),
+            (Some(16 * GIB), false, 8, 6, 8),
+            (None, true, 4, 3, 4),
+        ] {
+            let caps =
+                ContainerLaunchOptions::for_runtime(ContainerEngine::Docker, ram, cache_free)
+                    .resources;
+            assert_eq!(caps.memory_bytes, limit * GIB);
+            assert_eq!(caps.memory_swap_bytes, Some(combined * GIB));
+            assert_eq!(caps.memory_reservation_bytes, Some(reservation * GIB));
+        }
+    }
+
+    #[test]
+    fn only_translated_arm64_programs_raise_the_memory_ceiling_and_swap() {
+        use AbiGuestArch::{Arm64, X86_64 as X86Guest};
+        for (host, guest, ram, cache_free, limit, reservation, combined) in [
+            (AbiHostArch::X86_64, Arm64, Some(23 * GIB), false, 12, 8, 20),
+            (AbiHostArch::X86_64, Arm64, Some(23 * GIB), true, 12, 8, 20),
+            (
+                AbiHostArch::X86_64,
+                Arm64,
+                Some(23 * GIB - 1),
+                false,
+                8,
+                6,
+                16,
+            ),
+            (AbiHostArch::X86_64, Arm64, Some(11 * GIB), false, 6, 4, 14),
+            (AbiHostArch::X86_64, Arm64, Some(11 * GIB), true, 8, 6, 16),
+            (AbiHostArch::X86_64, Arm64, None, false, 4, 3, 12),
+            (
+                AbiHostArch::X86_64,
+                X86Guest,
+                Some(64 * GIB),
+                false,
+                8,
+                6,
+                8,
+            ),
+            (AbiHostArch::Aarch64, Arm64, Some(64 * GIB), false, 8, 6, 8),
+            (
+                AbiHostArch::Aarch64,
+                X86Guest,
+                Some(64 * GIB),
+                false,
+                8,
+                6,
+                8,
+            ),
+        ] {
+            let caps =
+                ContainerLaunchOptions::for_runtime(ContainerEngine::Podman, ram, cache_free)
+                    .with_guest(host, guest, ram)
+                    .resources;
+            assert_eq!(caps.memory_bytes, limit * GIB, "{host:?} {guest:?} {ram:?}");
+            assert_eq!(caps.memory_reservation_bytes, Some(reservation * GIB));
+            assert_eq!(caps.memory_swap_bytes, Some(combined * GIB));
+            assert_eq!(caps.validate(), Ok(()));
         }
     }
 
@@ -2092,6 +2450,22 @@ mod tests {
     }
 
     #[test]
+    fn docker_bootstrap_group_requires_host_membership() {
+        let host = ContainerUidGid {
+            uid: 1000,
+            gid: 1001,
+        };
+        assert_eq!(host.docker_identity([27, 1000]), ContainerUidGid::default());
+        assert_eq!(host.docker_identity([27, 1002]), host);
+        assert_eq!(host.docker_identity([]), host);
+        let other = ContainerUidGid {
+            uid: 1002,
+            gid: 1001,
+        };
+        assert_eq!(other.docker_identity([1000]), other);
+    }
+
+    #[test]
     fn builds_podman_docker_detached_launch_and_exec_spawn_argv() {
         let Ok((prog, podman_argv)) = sample_launch(ContainerEngine::Podman).to_detached_run_argv()
         else {
@@ -2122,19 +2496,23 @@ mod tests {
         };
         assert_eq!(dprog, "docker");
         assert!(docker_argv.contains(&"/tmp/sock:/run/xsim:rw".to_owned()));
-        assert!(podman_argv.contains(&"--userns=keep-id".to_owned()));
-        assert!(!docker_argv.contains(&"--userns=keep-id".to_owned()));
-        let expected_id = ContainerUidGid::from_host_non_root();
-        let expected_docker_user = format!("{}:{}", expected_id.uid, expected_id.gid);
-        assert!(podman_argv.windows(2).any(|w| w == ["--user", "0:0"]));
-        assert!(
-            docker_argv
-                .windows(2)
-                .any(|w| w == ["--user", expected_docker_user.as_str()])
-        );
-        assert!(!docker_argv.iter().any(|a| a == "0:0"));
-        assert_common_hardened_flags(&podman_argv);
-        assert_common_hardened_flags(&docker_argv);
+        assert!(podman_argv.contains(&"--userns=keep-id:uid=1000,gid=1000".to_owned()));
+        assert!(!docker_argv.iter().any(|arg| arg.starts_with("--userns")));
+        let host = ContainerUidGid::from_host_non_root();
+        let host_user = format!("{}:{}", host.uid, host.gid);
+        for (argv, expected_user) in [
+            (&podman_argv, "1000:1000".to_owned()),
+            (&docker_argv, host_user),
+        ] {
+            assert!(
+                argv.windows(2)
+                    .any(|w| w == ["--user", expected_user.as_str()])
+            );
+            assert!(!argv.iter().any(|a| a == "0:0"));
+            assert!(!argv.windows(2).any(|w| w == ["--cap-add", "SYS_NICE"]));
+            assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_ADMIN"]));
+            assert_common_hardened_flags(argv);
+        }
         assert!(
             docker_argv
                 .windows(2)
@@ -2149,17 +2527,7 @@ mod tests {
         assert!(
             docker_argv
                 .windows(2)
-                .any(|w| w == ["--cap-add", "SYS_ADMIN"])
-        );
-        assert!(
-            docker_argv
-                .windows(2)
                 .any(|w| w == ["--security-opt", "apparmor=unconfined"])
-        );
-        assert!(
-            podman_argv
-                .windows(2)
-                .any(|w| w == ["--cap-add", "SYS_ADMIN"])
         );
     }
 
@@ -2300,7 +2668,7 @@ mod tests {
                 .is_err()
         );
         let mut keep_id_mixed = ContainerLaunchOptions::for_engine(ContainerEngine::Podman);
-        keep_id_mixed.isolation.identity.gid = 1000;
+        keep_id_mixed.isolation.identity = ContainerUidGid { uid: 0, gid: 1000 };
         assert!(keep_id_mixed.validate().is_err());
         opts = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
         opts.isolation.added_caps.push("bad-cap".to_owned());
@@ -2390,7 +2758,6 @@ mod tests {
             data_darwin: "/Volumes/SystemRoot/var/lib/xsim/session/device/data".to_owned(),
             logs_darwin: "/Volumes/SystemRoot/var/lib/xsim/session/logs".to_owned(),
             env: BTreeMap::from([("A_KEY".to_owned(), "1".to_owned())]),
-            audio_dylib_darwin: None,
         };
         let (exec_bin, exec_argv) = build_exec_spawn_argv(
             ContainerEngine::Podman,
@@ -2436,7 +2803,6 @@ mod tests {
                     "/base/libA.dylib".to_owned(),
                 ),
             ]),
-            audio_dylib_darwin: None,
         };
         let extra = BTreeMap::from([
             (
@@ -2539,28 +2905,40 @@ mod tests {
             (8 * GIB, 6 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(16 * GIB)),
+            adaptive_container_memory_caps(Some(15 * GIB)),
             (8 * GIB, 6 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(16 * GIB - 1)),
+            adaptive_container_memory_caps(Some(15 * GIB - 1)),
             (6 * GIB, 4 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(12 * GIB)),
+            adaptive_container_memory_caps(Some(11 * GIB)),
             (6 * GIB, 4 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(12 * GIB - 1)),
+            adaptive_container_memory_caps(Some(11 * GIB - 1)),
             (4 * GIB, 3 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(8 * GIB)),
+            adaptive_container_memory_caps(Some(7 * GIB)),
             (4 * GIB, 3 * GIB)
         );
         assert_eq!(
-            adaptive_container_memory_caps(Some(8 * GIB - 1)),
-            (4 * GIB - 1, (4 * GIB - 1) / 4 * 3)
+            adaptive_container_memory_caps(Some(7 * GIB - 1)),
+            (7 * GIB / 2 - 1, (7 * GIB / 2 - 1) / 4 * 3)
+        );
+    }
+
+    #[test]
+    fn usable_ram_accounts_for_reserved_vm_memory() {
+        assert_eq!(
+            adaptive_container_memory_caps(Some(116 * GIB / 10)),
+            (6 * GIB, 4 * GIB)
+        );
+        assert_eq!(
+            adaptive_container_memory_caps(Some(155 * GIB / 10)),
+            (8 * GIB, 6 * GIB)
         );
     }
 
@@ -2637,8 +3015,8 @@ mod tests {
                 Some(12),
             );
             for (name, scale, limit, reservation) in [
-                ("lavapipe-1x", 1, 4 * GIB, 2 * GIB),
-                ("lavapipe-2x", 2, 4 * GIB, 2560 * MIB),
+                ("lavapipe-1x", 1, 6 * GIB, 2 * GIB),
+                ("lavapipe-2x", 2, 6 * GIB, 2560 * MIB),
             ] {
                 let mut env = BTreeMap::from([("XSIM_CI_PROFILE".into(), name.into())]);
                 let opts = base.clone().with_ci_profile(&env).unwrap();
@@ -2786,17 +3164,40 @@ mod tests {
     }
 
     #[test]
-    fn emits_host_or_pasta_network_by_default_and_supports_etc_overlay() {
+    fn emits_isolated_network_by_default_and_supports_opt_in_host_and_etc_overlay() {
         let (_, podman_argv) = sample_launch(ContainerEngine::Podman)
             .to_detached_run_argv()
             .unwrap();
-        assert!(podman_argv.contains(&"--network=pasta:-T,auto,-t,none,-u,none".to_owned()));
+        assert!(
+            podman_argv.contains(
+                &"--network=pasta:-T,none,-U,none,-t,none,-u,none,--no-map-gw".to_owned()
+            )
+        );
         assert!(!podman_argv.contains(&"--network=host".to_owned()));
 
         let (_, docker_argv) = sample_launch(ContainerEngine::Docker)
             .to_detached_run_argv()
             .unwrap();
-        assert!(docker_argv.contains(&"--network=host".to_owned()));
+        assert!(!docker_argv.contains(&"--network=host".to_owned()));
+        assert!(
+            !docker_argv
+                .iter()
+                .any(|arg| arg.starts_with("--network=pasta:"))
+        );
+
+        let mut host_docker = ContainerLaunchOptions::for_engine(ContainerEngine::Docker);
+        host_docker.isolation.network = ContainerNetworkMode::Host;
+        let (_, host_docker_argv) = sample_launch(ContainerEngine::Docker)
+            .to_detached_run_argv_with_options(&host_docker)
+            .unwrap();
+        assert!(host_docker_argv.contains(&"--network=host".to_owned()));
+
+        let mut pasta_podman = ContainerLaunchOptions::for_engine(ContainerEngine::Podman);
+        pasta_podman.isolation.network = ContainerNetworkMode::PastaLoopback;
+        let (_, pasta_argv) = sample_launch(ContainerEngine::Podman)
+            .to_detached_run_argv_with_options(&pasta_podman)
+            .unwrap();
+        assert!(pasta_argv.contains(&"--network=pasta:-T,auto,-t,none,-u,none".to_owned()));
 
         for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
             let mut isolated = ContainerLaunchOptions::for_engine(engine);
@@ -2823,6 +3224,16 @@ mod tests {
             .unwrap();
         for name in ["hostname", "hosts", "resolv.conf"] {
             assert!(argv.contains(&format!("/run/user/1000/xs/dev/etc/{name}:/etc/{name}:ro")));
+        }
+        for (uid, mounted) in [(1000, false), (1001, true)] {
+            with_etc.isolation.identity = ContainerUidGid { uid, gid: 1000 };
+            let (_, argv) = sample_launch(ContainerEngine::Docker)
+                .to_detached_run_argv_with_options(&with_etc)
+                .unwrap();
+            for name in ["passwd", "group"] {
+                let mount = format!("/run/user/1000/xs/dev/etc/{name}:/etc/{name}:ro");
+                assert_eq!(argv.contains(&mount), mounted, "{uid} {name}");
+            }
         }
     }
 
@@ -2883,15 +3294,84 @@ mod tests {
         );
         assert!(external.windows(2).any(|w| w == ["-v", &script_mount]));
         assert!(external.windows(2).any(|w| w == ["-v", &mount]));
+        assert!(external.contains(&format!(
+            "{}:{CONTAINER_SESSION_MOUNT}:rw",
+            launch.session_dir.display()
+        )));
         launch.session_dir = root.clone();
         let (_, staged) = launch.to_detached_run_argv().unwrap();
-        assert!(staged.contains(&format!("{}:{CONTAINER_SESSION_MOUNT}:rw", root.display())));
+        assert!(staged.contains(&format!(
+            "{}:{CONTAINER_SESSION_MOUNT}:rw,Z",
+            root.display()
+        )));
         assert!(
             !staged
                 .iter()
                 .any(|arg| arg.contains(CONTAINER_BOOT_READINESS_MOUNT))
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn darling_disables_container_labels_only_on_enforcing_hosts() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = PathBuf::from(format!("/tmp/xsim-selinux-{nonce}"));
+        fs::create_dir(&dir).unwrap();
+        let enforce = dir.join("enforce");
+        for (value, disabled) in [
+            (None, false),
+            (Some("0"), false),
+            (Some("1"), true),
+            (Some("1\n"), true),
+            (Some(""), false),
+            (Some("10"), false),
+        ] {
+            if let Some(value) = value {
+                fs::write(&enforce, value).unwrap();
+            }
+            for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
+                let launch = sample_launch(engine);
+                let mut opts = ContainerLaunchOptions::for_engine_with_io_controller(engine, true);
+                opts.isolation.identity = ContainerUidGid::default();
+                opts.isolation.seccomp =
+                    ContainerSeccompPosture::CustomProfile("/tmp/sess/xsim-seccomp.json".into());
+                opts.isolation.configure_selinux(&enforce);
+                let (_, argv) = launch.to_detached_run_argv_with_options(&opts).unwrap();
+                let pair = |flag: &str, arg: &str| argv.windows(2).any(|w| w == [flag, arg]);
+                assert_eq!(pair("--security-opt", "label=disable"), disabled);
+                assert!(pair(
+                    "--security-opt",
+                    "seccomp=/tmp/sess/xsim-seccomp.json"
+                ));
+                assert!(pair("--cap-drop", "ALL"));
+                assert!(pair("--cap-add", "SYS_ADMIN"));
+                assert!(pair("--user", "1000:1000"));
+                assert!(pair("-v", "/tmp/rt:/var/lib/xsim/overlay:ro"));
+                assert!(pair(
+                    "-v",
+                    &format!("/tmp/prep:{CONTAINER_PREPARED_MOUNT}:ro")
+                ));
+                assert!(
+                    !argv
+                        .iter()
+                        .any(|arg| arg == "--privileged" || arg == "seccomp=unconfined")
+                );
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_docker_session_and_socket_are_private_on_selinux() {
+        let mut launch = sample_launch(ContainerEngine::Docker);
+        launch.boot_script_host_path = launch.session_dir.join("in_container_boot.py");
+        let (_, argv) = launch.to_detached_run_argv().unwrap();
+        assert!(argv.contains(&format!("/tmp/sess:{CONTAINER_SESSION_MOUNT}:rw,Z")));
+        assert!(argv.contains(&format!("/tmp/sock:{CONTAINER_SOCKET_MOUNT}:rw,Z")));
+        assert!(!argv.iter().any(|arg| arg.ends_with(":ro,Z")));
     }
 
     #[test]

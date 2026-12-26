@@ -27,7 +27,9 @@ fn version_and_doctor_and_simctl_list_emit_clean_json() {
     let doc_json: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
     assert_eq!(doc_json["ok"], false);
     assert_eq!(doc_json["prepared_runtimes_count"], 0);
-    assert!(doc_json["checks"].as_array().is_some_and(|c| c.len() == 4));
+    // An ARM64 host is also told whether it can run x86_64 simulators.
+    let checks = if cfg!(target_arch = "aarch64") { 6 } else { 5 };
+    assert_eq!(doc_json["checks"].as_array().map(Vec::len), Some(checks));
     assert_eq!(doc_json["real_boot_budget_ms"], 20_000);
     assert_eq!(doc_json["standby_resume_budget_ms"], 5_000);
     assert_eq!(doc_json["pinned_forks"], 8);
@@ -267,7 +269,7 @@ fn compat_audit_strict_enforces_tier1_and_fatal_faults() {
     assert!(
         std::fs::write(
             clean_logs.join("com.apple.SpringBoard.stdout.log"),
-            "Unimplemented syscall (440)\nUnimplemented syscall (242)\n",
+            "Unimplemented syscall (440)\nUnimplemented syscall (435)\n",
         )
         .is_ok()
     );
@@ -458,4 +460,84 @@ fn setup_persists_engine_config_and_doctor_reports_pinned_oci_digest() {
     assert_eq!(override_json["configured_engine"], "docker");
 
     assert!(std::fs::remove_dir_all(root).is_ok());
+}
+
+#[test]
+fn a_device_set_keeps_its_simulators_apart() {
+    use std::{fs, path::Path, process};
+
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("set-{}", process::id()));
+    let set = root.join("own");
+    fs::create_dir_all(set.join("devices")).unwrap();
+    let udid = "11111111-2222-3333-4444-555555555555";
+    let devices = serde_json::json!({"schema": "xsim-device-set-v1", "devices": [{
+        "udid": udid,
+        "name": "Apart",
+        "device_type_identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+        "runtime_identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+        "created_at_epoch_s": 1,
+    }]});
+    fs::write(set.join("devices/device_set.json"), devices.to_string()).unwrap();
+    let list = |options: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_xsim"))
+            .arg("simctl")
+            .args(options)
+            .args(["list", "devices", "-j"])
+            .env("XSIM_STATE_DIR", root.join("usual"))
+            .env("XSIM_RUNTIMES_DIR", root.join("runtimes"))
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(list(&["--set", set.to_str().unwrap()]).contains(udid));
+    assert!(
+        list(&["--set=own"]).contains(udid),
+        "relative to where simctl runs"
+    );
+    assert!(!list(&[]).contains(udid));
+    assert!(!list(&["--set", "testing"]).contains(udid));
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A stand-in for the clipboard tool, so that the clipboard of whoever runs the tests stays as it is.
+#[test]
+fn pbsync_reads_and_writes_the_clipboard_of_the_computer() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+    use std::{fs, process};
+
+    let tools = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pbsync-{}", process::id()));
+    fs::create_dir_all(&tools).unwrap();
+    let pbsync = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xsim"))
+            .args(["simctl", "pbsync"])
+            .args(args)
+            .env("PATH", &tools)
+            .env("CLIPBOARD", &tools)
+            .env("XSIM_STATE_DIR", tools.join("state"))
+            .env("XSIM_RUNTIMES_DIR", tools.join("runtimes"))
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap()
+    };
+    let none = pbsync(&["host", "host"]);
+    assert_eq!(none.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&none.stderr).contains("wl-clipboard"));
+
+    let tool = tools.join("xclip");
+    let script = "#!/bin/sh\ncase $1 in\n -o) printf 'Grüße\\n';;\n -i) /bin/cat >\"$CLIPBOARD/written\";;\nesac\n";
+    fs::write(&tool, script).unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let copied = pbsync(&["-v", "host", "host"]);
+    assert_eq!(copied.status.code(), Some(0), "{copied:?}");
+    assert_eq!(copied.stderr, b"public.utf8-plain-text\n");
+    assert_eq!(copied.stdout, b"");
+    assert_eq!(
+        fs::read_to_string(tools.join("written")).unwrap(),
+        "Grüße\n"
+    );
+    assert_ne!(pbsync(&["host", "booted"]).status.code(), Some(0));
+    fs::remove_dir_all(&tools).unwrap();
 }
