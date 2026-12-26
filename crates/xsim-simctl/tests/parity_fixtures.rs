@@ -359,10 +359,21 @@ fn captures_live_png_screenshot_from_xsim_serve() {
             thread::sleep(Duration::from_millis(80));
 
             let out_png = root.join("out.png");
-            let outcome = screenshot(&serve, &out_png, ImageType::Png);
+            let outcome = screenshot(
+                &serve,
+                &out_png,
+                ImageType::Png,
+                xsim_simctl::screen_mask::Mask::Ignored,
+            );
             assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
             assert!(out_png.is_file());
-            let raw = screenshot(&serve, Path::new("-"), ImageType::Png).raw_stdout;
+            let raw = screenshot(
+                &serve,
+                Path::new("-"),
+                ImageType::Png,
+                xsim_simctl::screen_mask::Mask::Ignored,
+            )
+            .raw_stdout;
             assert!(raw.is_some_and(|png| !png.is_empty()));
         }
         drop(handle);

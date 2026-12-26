@@ -1319,7 +1319,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_io",
         category: "media",
         summary: "Capture screenshots, compare PNGs, record video or add Files documents",
-        usage: "io <device> <screenshot [--type=<png|tiff|bmp|gif|jpeg>] <path|->|recordVideo [-f] [--codec=<codec>] [--duration=<seconds>] <path>> | io addfile <device> <path>... | io diff <before.png> <after.png> [--out <diff.png>] [--threshold <pct>] [--json]",
+        usage: "io <device> <screenshot [--type=<png|tiff|bmp|gif|jpeg>] [--mask=<ignored|alpha|black>] <path|->|recordVideo [-f] [--codec=<codec>] [--mask=<ignored|alpha|black>] [--duration=<seconds>] <path>> | io addfile <device> <path>... | io diff <before.png> <after.png> [--out <diff.png>] [--threshold <pct>] [--json]",
         fixed_prefix: &["io"],
         fixed_suffix: &[],
         is_primary_cli: true,

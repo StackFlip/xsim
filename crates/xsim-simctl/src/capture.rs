@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::execute::SimctlOutcome;
+use crate::screen_mask::{self, Mask};
 use crate::session::{unix_http_get, unix_http_post};
 use crate::{IoAction, SimctlParseError};
 
@@ -75,25 +76,27 @@ impl ImageType {
 
 /// Parse the arguments after `io <device> screenshot`.
 pub(crate) fn parse_screenshot(args: &[String]) -> Result<IoAction, SimctlParseError> {
-    let mut image_type = ImageType::default();
+    let (mut image_type, mut mask) = (ImageType::default(), Mask::default());
     let mut path = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if let Some(name) = option_value(arg, "--type", &mut args)? {
             image_type = ImageType::parse(name).ok_or_else(|| unknown(arg, name))?;
-        } else if !is_shared_option(arg, &mut args)? {
+        } else if !is_shared_option(arg, &mut mask, &mut args)? {
             take_path(&mut path, arg)?;
         }
     }
     Ok(IoAction::Screenshot {
         output_path: path.ok_or_else(|| missing("path"))?,
         image_type,
+        mask,
     })
 }
 
 /// Parse the arguments after `io <device> recordVideo`.
 pub(crate) fn parse_record_video(args: &[String]) -> Result<IoAction, SimctlParseError> {
     let (mut force, mut duration_secs, mut path) = (false, None, None);
+    let mut mask = Mask::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "-f" || arg == "--force" {
@@ -107,7 +110,7 @@ pub(crate) fn parse_record_video(args: &[String]) -> Result<IoAction, SimctlPars
             let secs = raw.parse::<u64>().ok();
             let secs = secs.filter(|secs| (1..=3600).contains(secs));
             duration_secs = Some(secs.ok_or_else(|| unknown(arg, raw))?);
-        } else if !is_shared_option(arg, &mut args)? {
+        } else if !is_shared_option(arg, &mut mask, &mut args)? {
             take_path(&mut path, arg)?;
         }
     }
@@ -115,6 +118,7 @@ pub(crate) fn parse_record_video(args: &[String]) -> Result<IoAction, SimctlPars
         output_path: path.ok_or_else(|| missing("path"))?,
         force,
         duration_secs,
+        mask,
     })
 }
 
@@ -137,21 +141,21 @@ fn option_value<'a>(
     Ok(Some(value))
 }
 
-/// Take `--display` and `--mask`. A simulator here has one display, and saves it without a mask.
+/// Take `--display` and `--mask`. A simulator here has one display.
 fn is_shared_option<'a>(
     arg: &'a str,
+    mask: &mut Mask,
     rest: &mut std::slice::Iter<'a, String>,
 ) -> Result<bool, SimctlParseError> {
-    for (name, supported) in [("--display", "internal"), ("--mask", "ignored")] {
-        if let Some(value) = option_value(arg, name, rest)? {
-            return if value == supported {
-                Ok(true)
-            } else {
-                Err(unknown(name, value))
-            };
-        }
+    if let Some(name) = option_value(arg, "--mask", rest)? {
+        *mask = Mask::parse(name).ok_or_else(|| unknown(arg, name))?;
+        return Ok(true);
     }
-    Ok(false)
+    match option_value(arg, "--display", rest)? {
+        Some("internal") => Ok(true),
+        Some(other) => Err(unknown(arg, other)),
+        None => Ok(false),
+    }
 }
 
 fn take_path(path: &mut Option<PathBuf>, arg: &str) -> Result<(), SimctlParseError> {
@@ -182,8 +186,8 @@ fn unknown(option: &str, value: &str) -> SimctlParseError {
 
 /// Save the screen to `path`. `-` returns the image for standard output.
 #[must_use]
-pub fn screenshot(socket: &Path, path: &Path, image_type: ImageType) -> SimctlOutcome {
-    let image = match screenshot_image(socket, image_type) {
+pub fn screenshot(socket: &Path, path: &Path, image_type: ImageType, mask: Mask) -> SimctlOutcome {
+    let image = match screenshot_image(socket, image_type, mask) {
         Ok(image) => image,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -198,7 +202,7 @@ pub fn screenshot(socket: &Path, path: &Path, image_type: ImageType) -> SimctlOu
     }
 }
 
-fn screenshot_image(socket: &Path, image_type: ImageType) -> Result<Vec<u8>, String> {
+fn screenshot_image(socket: &Path, image_type: ImageType, mask: Mask) -> Result<Vec<u8>, String> {
     let (code, png) = unix_http_get(socket, "/screenshot.png")?;
     if code != 200 {
         let text = String::from_utf8_lossy(&png);
@@ -207,6 +211,9 @@ fn screenshot_image(socket: &Path, image_type: ImageType) -> Result<Vec<u8>, Str
     if !png.starts_with(&PNG_MAGIC) {
         return Err("invalid PNG header returned from /screenshot.png".to_owned());
     }
+    // JPEG has no transparency.
+    let opaque = image_type == ImageType::Jpeg && mask == Mask::Alpha;
+    let png = screen_mask::apply(png, if opaque { Mask::Black } else { mask })?;
     if image_type == ImageType::Png {
         return Ok(png);
     }
@@ -264,8 +271,9 @@ fn ffmpeg() -> Command {
     command
 }
 
-/// When a recording ends, and who hears that it began.
+/// When a recording ends, who hears that it began, and what it does with the corners of the screen.
 struct Control<'a> {
+    mask: Mask,
     duration: Option<Duration>,
     stop: &'a dyn Fn() -> bool,
     started: &'a dyn Fn(),
@@ -276,7 +284,7 @@ pub(crate) fn record_video(
     socket: &Path,
     path: &Path,
     force: bool,
-    duration: Option<Duration>,
+    (duration, mask): (Option<Duration>, Mask),
     interactive: bool,
 ) -> SimctlOutcome {
     if !interactive && duration.is_none() {
@@ -292,6 +300,7 @@ pub(crate) fn record_video(
         }
     };
     let control = Control {
+        mask,
         duration,
         stop: &|| signalled.load(Ordering::Relaxed),
         started: &|| say("Recording started\n"),
@@ -328,7 +337,8 @@ fn record(socket: &Path, path: &Path, force: bool, control: &Control<'_>) -> Res
         .and_then(|()| File::create(path))
         .map_err(|err| format!("create `{}`: {err}", path.display()))?;
     (control.started)();
-    let mut movie = Movie::start(path)?;
+    let corners = Corners::new(path, control.mask, packets.size)?;
+    let mut movie = Movie::start(path, corners.as_ref())?;
     let streamed = movie.begin(&first).and_then(|()| {
         let begin = Instant::now();
         follow(&mut packets, &mut movie, begin, socket, control)
@@ -384,7 +394,11 @@ enum Next {
 }
 
 /// The simulator's stream of H.264 pictures.
-struct Packets(BufReader<UnixStream>);
+struct Packets {
+    stream: BufReader<UnixStream>,
+    /// Width and height of the last picture.
+    size: (u32, u32),
+}
 
 impl Packets {
     fn connect(socket: &Path) -> Result<Self, String> {
@@ -398,7 +412,10 @@ impl Packets {
             Ok(stream)
         };
         let stream = open().map_err(|err| format!("connect `{}`: {err}", socket.display()))?;
-        let mut packets = Self(BufReader::new(stream));
+        let mut packets = Self {
+            stream: BufReader::new(stream),
+            size: (0, 0),
+        };
         packets.read_head()?;
         Ok(packets)
     }
@@ -436,7 +453,7 @@ impl Packets {
     fn next(&mut self) -> Result<Next, String> {
         let mut header = [0_u8; PACKET_HEADER_LEN];
         let (begin, rest) = header.split_at_mut(1);
-        match self.0.read(begin) {
+        match self.stream.read(begin) {
             Ok(0) => return Ok(Next::End),
             Ok(_) => {}
             Err(err) if is_wait(&err) => return Ok(Next::Nothing),
@@ -446,7 +463,9 @@ impl Packets {
         if self.fill(rest, deadline)? != rest.len() {
             return Ok(Next::End);
         }
-        let mut frame = vec![0_u8; packet_len(&header)?];
+        let (size, len) = packet_shape(&header)?;
+        self.size = size;
+        let mut frame = vec![0_u8; len];
         if self.fill(&mut frame, deadline)? != frame.len() {
             return Ok(Next::End);
         }
@@ -457,7 +476,7 @@ impl Packets {
     fn fill(&mut self, buf: &mut [u8], deadline: Instant) -> Result<usize, String> {
         let mut filled = 0;
         while let Some(rest) = buf.get_mut(filled..).filter(|rest| !rest.is_empty()) {
-            match self.0.read(rest) {
+            match self.stream.read(rest) {
                 Ok(0) => break,
                 Ok(count) => filled += count,
                 Err(err) if is_wait(&err) && Instant::now() < deadline => {}
@@ -473,7 +492,8 @@ fn is_wait(err: &io::Error) -> bool {
     matches!(err.kind(), WouldBlock | TimedOut | Interrupted)
 }
 
-fn packet_len(header: &[u8; PACKET_HEADER_LEN]) -> Result<usize, String> {
+/// Width and height of the picture in a packet, and its length in bytes.
+fn packet_shape(header: &[u8; PACKET_HEADER_LEN]) -> Result<((u32, u32), usize), String> {
     let field = |at: usize| {
         let bytes = header.get(at..).and_then(|tail| tail.first_chunk());
         bytes.map_or(0, |bytes| u32::from_be_bytes(*bytes))
@@ -482,10 +502,11 @@ fn packet_len(header: &[u8; PACKET_HEADER_LEN]) -> Result<usize, String> {
         return Err("the video stream sent something other than H.264".to_owned());
     }
     let len = usize::try_from(field(21)).unwrap_or(usize::MAX);
-    if field(5) == 0 || field(9) == 0 || !(1..=MAX_PACKET_BYTES).contains(&len) {
+    let size = (field(5), field(9));
+    if size.0 == 0 || size.1 == 0 || !(1..=MAX_PACKET_BYTES).contains(&len) {
         return Err("the video stream sent a picture without a valid size".to_owned());
     }
-    Ok(len)
+    Ok((size, len))
 }
 
 /// Split a picture into its H.264 units. A big-endian 32-bit length precedes each.
@@ -520,13 +541,50 @@ struct Movie {
     last_ms: u32,
 }
 
+/// A picture file with the corners of the screen, which `ffmpeg` lays over a movie. It is there only as long as this.
+struct Corners(PathBuf);
+
+impl Corners {
+    fn new(movie: &Path, mask: Mask, (width, height): (u32, u32)) -> Result<Option<Self>, String> {
+        // A movie has no transparency, so `alpha` is black there, as Apple's help says.
+        if mask == Mask::Ignored {
+            return Ok(None);
+        }
+        let Some(image) = screen_mask::overlay(width, height)? else {
+            return Ok(None);
+        };
+        let mut name = movie.as_os_str().to_owned();
+        name.push(format!(".corners.{}.png", process::id()));
+        let corners = Self(PathBuf::from(name));
+        fs::write(&corners.0, image).map_err(|err| format!("write the corners: {err}"))?;
+        Ok(Some(corners))
+    }
+}
+
+impl Drop for Corners {
+    fn drop(&mut self) {
+        drop(fs::remove_file(&self.0));
+    }
+}
+
 impl Movie {
-    fn start(path: &Path) -> Result<Self, String> {
+    fn start(path: &Path, corners: Option<&Corners>) -> Result<Self, String> {
         let is_mov = path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"));
-        let mut ffmpeg = ffmpeg()
-            .args(["-f", "flv", "-i", "pipe:0", "-c:v", "copy"])
+        let mut command = ffmpeg();
+        command.args(["-f", "flv", "-i", "pipe:0"]);
+        if let Some(corners) = corners {
+            command.arg("-i").arg(&corners.0);
+            command.args([
+                "-filter_complex",
+                "[0:v][1:v]overlay=format=auto,format=yuv420p",
+            ]);
+            command.args(["-c:v", "h264", "-fps_mode", "passthrough"]);
+        } else {
+            command.args(["-c:v", "copy"]);
+        }
+        let mut ffmpeg = command
             .args(["-movflags", "+faststart", "-f"])
             .arg(if is_mov { "mov" } else { "mp4" })
             .arg(path)
@@ -624,21 +682,26 @@ mod tests {
 
     #[test]
     fn screenshot_takes_apples_options() {
-        for (list, image_type) in [
-            (&["a.png"][..], ImageType::Png),
-            (&["--type", "jpeg", "a.png"], ImageType::Jpeg),
+        for (list, image_type, mask) in [
+            (&["a.png"][..], ImageType::Png, Mask::Ignored),
+            (&["--type", "jpeg", "a.png"], ImageType::Jpeg, Mask::Ignored),
             (
                 &["--type=tiff", "--display=internal", "a.png"],
                 ImageType::Tiff,
+                Mask::Ignored,
             ),
             (
                 &["a.png", "--mask", "ignored", "--type=gif"],
                 ImageType::Gif,
+                Mask::Ignored,
             ),
+            (&["--mask=alpha", "a.png"], ImageType::Png, Mask::Alpha),
+            (&["--mask", "black", "a.png"], ImageType::Png, Mask::Black),
         ] {
             let expected = IoAction::Screenshot {
                 output_path: "a.png".into(),
                 image_type,
+                mask,
             };
             assert_eq!(parse_screenshot(&args(list)), Ok(expected), "{list:?}");
         }
@@ -646,7 +709,8 @@ mod tests {
             &[][..],
             &["--type"],
             &["--type=webp", "a.png"],
-            &["--mask=alpha", "a.png"],
+            &["--mask=round", "a.png"],
+            &["--mask"],
             &["--display=external", "a.png"],
             &["--typed=png", "a.png"],
             &["-x"],
@@ -662,13 +726,23 @@ mod tests {
             output_path: "a.mov".into(),
             force: true,
             duration_secs: Some(3),
+            mask: Mask::Black,
         };
         for list in [
-            &["-f", "--duration=3", "a.mov"][..],
-            &["--force", "--codec", "hevc", "--duration", "3", "a.mov"],
+            &["-f", "--duration=3", "--mask=black", "a.mov"][..],
+            &[
+                "--force",
+                "--codec",
+                "hevc",
+                "--mask",
+                "black",
+                "--duration",
+                "3",
+                "a.mov",
+            ],
             &[
                 "--codec=h264",
-                "--mask=ignored",
+                "--mask=black",
                 "--duration=3",
                 "-f",
                 "a.mov",
@@ -681,7 +755,7 @@ mod tests {
             &["--codec=vp9", "a.mov"],
             &["--duration=0", "a.mov"],
             &["--duration=3601", "a.mov"],
-            &["--mask=black", "a.mov"],
+            &["--mask=round", "a.mov"],
         ] {
             assert!(parse_record_video(&args(bad)).is_err(), "{bad:?}");
         }
@@ -697,21 +771,30 @@ mod tests {
     }
 
     fn picture(encoder: &mut H264StreamEncoder, seq: u64) -> Vec<u8> {
+        sized_picture(encoder, seq, (64, 64))
+    }
+
+    fn sized_picture(
+        encoder: &mut H264StreamEncoder,
+        seq: u64,
+        (width, height): (u32, u32),
+    ) -> Vec<u8> {
+        let bytes = usize::try_from(width * height * 4).unwrap();
         let frame = RawFrame {
             seq,
-            width: 64,
-            height: 64,
-            bytes_per_row: 64 * 4,
+            width,
+            height,
+            bytes_per_row: width * 4,
             pixel_format: XSIM_FRAME_BGRA,
             transport: FrameTransport::Inline,
             received_at: Instant::now(),
-            pixels: Arc::from(vec![0x80_u8; 64 * 64 * 4]),
+            pixels: Arc::from(vec![0x80_u8; bytes]),
         };
         let units = encoder.encode_frame_with_idr(&frame, true).unwrap();
         let header = FrameHeader {
             codec: VideoCodec::AvccH264,
-            width: 64,
-            height: 64,
+            width,
+            height,
             seq,
             payload_len: u32::try_from(units.len()).unwrap(),
         };
@@ -755,6 +838,7 @@ mod tests {
         let path = root.join("new/clip.mov");
         let begin = Instant::now();
         let control = Control {
+            mask: Mask::Ignored,
             duration: None,
             stop: &|| begin.elapsed() > Duration::from_secs(1),
             started: &|| assert!(path.exists(), "programs wait for the file"),
@@ -766,7 +850,7 @@ mod tests {
         let again = record(&socket, &path, false, &control).unwrap_err();
         assert!(again.contains("--force"), "{again}");
         let second = Some(Duration::from_secs(1));
-        let outcome = record_video(&socket, &path, true, second, false);
+        let outcome = record_video(&socket, &path, true, (second, Mask::Ignored), false);
         assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
         assert!((0.7..2.5).contains(&movie_secs(&path)));
         server.join().unwrap();
@@ -774,8 +858,55 @@ mod tests {
     }
 
     #[test]
+    fn a_movie_can_have_the_corners_of_the_screen() {
+        let size = (828, 1792);
+        let root = PathBuf::from(format!("/tmp/xsim-corners-{}", process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("clip.mov");
+        let corners = Corners::new(&path, Mask::Black, size).unwrap().unwrap();
+        let mut encoder = H264StreamEncoder::new(PathBuf::from("ffmpeg"));
+        let mut movie = Movie::start(&path, Some(&corners)).unwrap();
+        let mut next = |seq| sized_picture(&mut encoder, seq, size).split_off(PACKET_HEADER_LEN);
+        movie.begin(&next(1)).unwrap();
+        movie
+            .frame(&next(2), true, Duration::from_millis(1500))
+            .unwrap();
+        movie.finish().unwrap();
+        drop(corners);
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            1,
+            "only the movie stays"
+        );
+        assert!((1.4..2.5).contains(&movie_secs(&path)), "the times stay");
+
+        let mut first = ffmpeg();
+        first.arg("-i").arg(&path).args(["-frames:v", "1"]);
+        first.args(ImageType::Png.ffmpeg_args()).arg("pipe:1");
+        let png = first.stdout(Stdio::piped()).output().unwrap().stdout;
+        let image = crate::a11y_ocr::decode_png_rgba(&png).unwrap();
+        assert_eq!((image.width, image.height), size);
+        let red = |x: usize, y: usize| image.pixels.get((y * 828 + x) * 4).copied().unwrap();
+        for (x, y) in [(2, 2), (825, 2), (2, 1789), (825, 1789)] {
+            assert!(red(x, y) < 8, "{x} {y}: {}", red(x, y));
+        }
+        assert!(red(414, 896).abs_diff(0x80) < 8, "{}", red(414, 896));
+        assert_eq!(
+            Corners::new(&path, Mask::Black, (750, 1334)).map(|c| c.is_none()),
+            Ok(true)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_recording_that_nothing_can_end_is_refused() {
-        let outcome = record_video(Path::new("/none"), Path::new("a.mov"), false, None, false);
+        let outcome = record_video(
+            Path::new("/none"),
+            Path::new("a.mov"),
+            false,
+            (None, Mask::Ignored),
+            false,
+        );
         assert_eq!(outcome.exit_code, 1);
         assert!(outcome.stderr.contains("--duration"), "{}", outcome.stderr);
     }

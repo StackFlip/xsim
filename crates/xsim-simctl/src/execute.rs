@@ -2233,16 +2233,18 @@ fn exec_io(
         IoAction::Screenshot {
             output_path,
             image_type,
-        } => crate::capture::screenshot(&socket, output_path, *image_type),
+            mask,
+        } => crate::capture::screenshot(&socket, output_path, *image_type, *mask),
         IoAction::RecordVideo {
             output_path,
             force,
             duration_secs,
+            mask,
         } => crate::capture::record_video(
             &socket,
             output_path,
             *force,
-            duration_secs.map(Duration::from_secs),
+            (duration_secs.map(Duration::from_secs), *mask),
             interactive,
         ),
     }

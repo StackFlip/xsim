@@ -27,6 +27,7 @@ pub mod preset;
 pub mod profiler;
 pub mod runtime_cmd;
 pub(crate) mod safe_path;
+pub mod screen_mask;
 pub mod session;
 pub mod snapshot;
 mod spawn;
@@ -362,11 +363,13 @@ pub enum IoAction {
     Screenshot {
         output_path: PathBuf,
         image_type: capture::ImageType,
+        mask: screen_mask::Mask,
     },
     RecordVideo {
         output_path: PathBuf,
         force: bool,
         duration_secs: Option<u64>,
+        mask: screen_mask::Mask,
     },
 }
 
@@ -1079,6 +1082,7 @@ mod tests {
                 action: IoAction::Screenshot {
                     output_path: PathBuf::from("/tmp/out.png"),
                     image_type: capture::ImageType::Png,
+                    mask: screen_mask::Mask::Ignored,
                 },
             }
         );
@@ -1100,6 +1104,7 @@ mod tests {
                     output_path: PathBuf::from("/tmp/out.mp4"),
                     force: true,
                     duration_secs: Some(4),
+                    mask: screen_mask::Mask::Ignored,
                 },
             }
         );
