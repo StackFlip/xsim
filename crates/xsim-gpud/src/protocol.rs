@@ -350,7 +350,7 @@ unsafe fn extract_scm_rights_fds(msg: &libc::msghdr) -> Vec<OwnedFd> {
 }
 
 fn recv_hdr_and_fds(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     hdr_buf: &mut [u8; REQ_SIZE],
 ) -> io::Result<(usize, libc::c_int, Vec<OwnedFd>)> {
     let mut cmsg_buf = AlignedCmsgBuf::<256>::zeroed();
@@ -393,14 +393,9 @@ pub type DecodedReq = (MvhReq, Option<OwnedFd>, Vec<u8>);
 ///
 /// # Errors
 /// Returns `io::Error` on socket failure, malformed header magic/length, or truncated ancillary data.
-///
-/// A read timeout before the first byte is returned as is. Once a request has begun, a read timeout
-/// only checks `stopped`: a busy machine can pause the sender between two parts of a request for
-/// seconds, and closing the connection would destroy every GPU object it owns.
 pub fn recv_req_into(
-    stream: &mut UnixStream,
+    mut stream: &UnixStream,
     payload: &mut Vec<u8>,
-    stopped: &dyn Fn() -> bool,
 ) -> io::Result<Option<(MvhReq, Option<OwnedFd>)>> {
     let mut hdr_buf = [0u8; REQ_SIZE];
     let (first_n, msg_flags, mut owned_fds) = recv_hdr_and_fds(stream, &mut hdr_buf)?;
@@ -425,7 +420,7 @@ pub fn recv_req_into(
     if let Some(rest) = hdr_buf.get_mut(first_n..)
         && !rest.is_empty()
     {
-        read_exact_mid_frame(stream, rest, stopped)?;
+        stream.read_exact(rest)?;
     }
 
     let req = MvhReq::decode(&hdr_buf);
@@ -457,7 +452,7 @@ pub fn recv_req_into(
 
     payload.resize(req.payload_len as usize, 0);
     if !payload.is_empty() {
-        read_exact_mid_frame(stream, payload, stopped)?;
+        stream.read_exact(payload)?;
     }
     Ok(Some((req, first_fd)))
 }
@@ -468,43 +463,12 @@ pub fn recv_req_into(
 /// # Errors
 /// Returns `io::Error` on socket failure, malformed header magic/length, or truncated ancillary data.
 #[cfg(test)]
-pub fn recv_req(stream: &mut UnixStream) -> io::Result<Option<DecodedReq>> {
+pub fn recv_req(stream: &UnixStream) -> io::Result<Option<DecodedReq>> {
     let mut payload = Vec::new();
-    match recv_req_into(stream, &mut payload, &|| false)? {
+    match recv_req_into(stream, &mut payload)? {
         Some((req, fd)) => Ok(Some((req, fd, payload))),
         None => Ok(None),
     }
-}
-
-fn read_exact_mid_frame(
-    stream: &mut UnixStream,
-    mut buf: &mut [u8],
-    stopped: &dyn Fn() -> bool,
-) -> io::Result<()> {
-    while !buf.is_empty() {
-        match stream.read(buf) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "client closed the connection inside a request",
-                ));
-            }
-            Ok(n) => buf = buf.get_mut(n..).unwrap_or_default(),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                if stopped() {
-                    return Err(io::Error::other("server stopped inside a request"));
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(())
 }
 
 /// Write an `MvhResp` header, optional `SCM_RIGHTS` fd, and optional payload bytes to `stream`.
@@ -512,7 +476,7 @@ fn read_exact_mid_frame(
 /// # Errors
 /// Returns `io::Error` if `payload` exceeds `MAX_RESP_PAYLOAD` or writing fails.
 pub fn send_resp_with_fd(
-    stream: &mut UnixStream,
+    mut stream: &UnixStream,
     resp: &MvhResp,
     payload: &[u8],
     fd: Option<RawFd>,
@@ -553,7 +517,7 @@ pub fn send_resp_with_fd(
     Ok(())
 }
 
-fn write_all_vectored_pair(stream: &mut UnixStream, a: &[u8], b: &[u8]) -> io::Result<()> {
+fn write_all_vectored_pair(mut stream: &UnixStream, a: &[u8], b: &[u8]) -> io::Result<()> {
     let mut off_a = 0usize;
     let mut off_b = 0usize;
     while off_a < a.len() || off_b < b.len() {
@@ -601,7 +565,7 @@ fn write_all_vectored_pair(stream: &mut UnixStream, a: &[u8], b: &[u8]) -> io::R
 ///
 /// # Errors
 /// Returns `io::Error` if `payload` exceeds `MAX_RESP_PAYLOAD` or writing fails.
-pub fn send_resp(stream: &mut UnixStream, resp: &MvhResp, payload: &[u8]) -> io::Result<()> {
+pub fn send_resp(stream: &UnixStream, resp: &MvhResp, payload: &[u8]) -> io::Result<()> {
     send_resp_with_fd(stream, resp, payload, None)
 }
 
@@ -1095,12 +1059,12 @@ mod tests {
 
     #[test]
     fn unix_stream_large_resp_payload_up_to_64_mib() {
-        let (mut tx, mut rx) = UnixStream::pair().expect("pair");
+        let (mut tx, rx) = UnixStream::pair().expect("pair");
         let payload = vec![0xab_u8; MAX_RESP_PAYLOAD];
         let writer = thread::spawn(move || {
             let payload_len = u32::try_from(payload.len()).expect("payload fits u32");
             let resp = MvhResp::ok_payload(7, 9, payload_len);
-            send_resp(&mut rx, &resp, &payload).expect("send 64 MiB response");
+            send_resp(&rx, &resp, &payload).expect("send 64 MiB response");
         });
 
         let mut hdr = [0u8; RESP_SIZE];
@@ -1120,16 +1084,16 @@ mod tests {
         assert!(got.iter().all(|&b| b == 0xab));
         writer.join().expect("writer join");
 
-        let (_tx2, mut rx2) = UnixStream::pair().expect("pair");
+        let (_tx2, rx2) = UnixStream::pair().expect("pair");
         let oversized = vec![0u8; MAX_RESP_PAYLOAD + 1];
         let resp = MvhResp::ok_payload(1, 0, 0);
-        let err = send_resp(&mut rx2, &resp, &oversized).unwrap_err();
+        let err = send_resp(&rx2, &resp, &oversized).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
     fn unix_stream_scm_rights_memfd_roundtrip() {
-        let (tx, mut rx) = UnixStream::pair().expect("unix stream pair");
+        let (tx, rx) = UnixStream::pair().expect("unix stream pair");
         let pattern: Vec<u8> = (0..1032u32)
             .map(|i| u8::try_from((i * 37 + 11) & 0xff).expect("byte value"))
             .collect();
@@ -1148,9 +1112,8 @@ mod tests {
         send_req_with_fds(&tx, &req, &[memfd.as_raw_fd()], &[]).expect("send req with fd");
         drop(memfd);
 
-        let (got_req, got_fd, got_payload) = recv_req(&mut rx)
-            .expect("recv_req")
-            .expect("expected request");
+        let (got_req, got_fd, got_payload) =
+            recv_req(&rx).expect("recv_req").expect("expected request");
         assert_eq!(got_req, req);
         assert_eq!(got_payload, [] as [u8; 0]);
         let fd = got_fd.expect("expected received shmem fd");
@@ -1163,21 +1126,19 @@ mod tests {
         assert_eq!(mmap.as_slice()[0], pattern[0] ^ 0xff);
 
         let resp = MvhResp::ok(42, 0x1_0000_0001);
-        send_resp(&mut rx, &resp, &[]).expect("send_resp");
+        send_resp(&rx, &resp, &[]).expect("send_resp");
         let mut resp_buf = [0u8; RESP_SIZE];
         let mut tx_ref = &tx;
         tx_ref.read_exact(&mut resp_buf).expect("read resp");
         assert_eq!(MvhResp::decode(&resp_buf), resp);
 
         drop(tx);
-        assert!(recv_req(&mut rx).expect("clean EOF").is_none());
+        assert!(recv_req(&rx).expect("clean EOF").is_none());
     }
 
     #[test]
-    fn request_survives_pauses_longer_than_the_read_timeout() {
-        let (mut tx, mut rx) = UnixStream::pair().expect("pair");
-        rx.set_read_timeout(Some(Duration::from_millis(5)))
-            .expect("timeout");
+    fn request_survives_pauses_between_header_and_payload_fragments() {
+        let (mut tx, rx) = UnixStream::pair().expect("pair");
         let req = MvhReq {
             magic: MVH_MAGIC,
             op: OP_REPLACE_REGION,
@@ -1196,40 +1157,26 @@ mod tests {
                 thread::sleep(Duration::from_millis(40));
             }
         });
-        let (_, _, payload) = loop {
-            match recv_req(&mut rx) {
-                Err(idle) if idle.kind() == io::ErrorKind::WouldBlock => {} // sender not started yet
-                received => break received.expect("recv").expect("request"),
-            }
-        };
+        let (_, _, payload) = recv_req(&rx).expect("recv").expect("request");
         assert_eq!(payload, b"abcdefgh");
         sender.join().expect("sender");
-        assert!(recv_req(&mut rx).expect("clean EOF").is_none());
+        assert!(recv_req(&rx).expect("clean EOF").is_none());
     }
 
     #[test]
-    fn unfinished_request_ends_on_stop_or_disconnect() {
-        let (mut tx, mut rx) = UnixStream::pair().expect("pair");
-        rx.set_read_timeout(Some(Duration::from_millis(5)))
-            .expect("timeout");
-        assert_eq!(
-            recv_req(&mut rx).expect_err("idle").kind(),
-            io::ErrorKind::WouldBlock
-        );
+    fn unfinished_request_ends_on_socket_shutdown() {
+        let (mut tx, rx) = UnixStream::pair().expect("pair");
         tx.write_all(&[0; REQ_SIZE / 2]).expect("write");
-        let stopped = recv_req_into(&mut rx, &mut Vec::new(), &|| true).expect_err("stopped");
-        assert_eq!(stopped.kind(), io::ErrorKind::Other);
-        tx.write_all(&[0; REQ_SIZE / 2]).expect("write");
-        drop(tx);
+        rx.shutdown(std::net::Shutdown::Both).expect("stop");
         assert_eq!(
-            recv_req(&mut rx).expect_err("disconnect").kind(),
+            recv_req(&rx).expect_err("stopped").kind(),
             io::ErrorKind::UnexpectedEof
         );
     }
 
     #[test]
     fn unix_stream_recv_req_validation_and_extra_fd_cleanup() {
-        let (tx, mut rx) = UnixStream::pair().expect("pair");
+        let (tx, rx) = UnixStream::pair().expect("pair");
         let bad_fd_req = MvhReq {
             magic: MVH_MAGIC,
             op: OP_NEW_BUFFER,
@@ -1241,10 +1188,10 @@ mod tests {
             payload_len: 0,
         };
         send_req_with_fds(&tx, &bad_fd_req, &[], &[]).expect("send");
-        let err = recv_req(&mut rx).unwrap_err();
+        let err = recv_req(&rx).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        let (tx, mut rx) = UnixStream::pair().expect("pair");
+        let (tx, rx) = UnixStream::pair().expect("pair");
         let fd1 = create_memfd_with_bytes("fd1", b"FIRST", 4096);
         let fd2 = create_memfd_with_bytes("fd2", b"SECOND", 4096);
         let fd2_raw = fd2.as_raw_fd();
@@ -1261,12 +1208,12 @@ mod tests {
         send_req_with_fds(&tx, &req, &[fd1.as_raw_fd(), fd2_raw], &[]).expect("send");
         drop(fd1);
         drop(fd2);
-        let (_, kept_fd, _) = recv_req(&mut rx).expect("recv").expect("req");
+        let (_, kept_fd, _) = recv_req(&rx).expect("recv").expect("req");
         let kept_fd = kept_fd.expect("first fd");
         let mmap = MmapShared::open(&kept_fd, 4096, 5).expect("mmap");
         assert_eq!(&mmap.as_slice()[..5], b"FIRST");
 
-        let (tx, mut rx) = UnixStream::pair().expect("pair");
+        let (tx, rx) = UnixStream::pair().expect("pair");
         let bad_magic = MvhReq {
             magic: 0xdead_beef,
             op: OP_PING,
@@ -1279,15 +1226,15 @@ mod tests {
         };
         send_req_with_fds(&tx, &bad_magic, &[], &[]).expect("send");
         assert_eq!(
-            recv_req(&mut rx).unwrap_err().kind(),
+            recv_req(&rx).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
 
-        let (mut tx, mut rx) = UnixStream::pair().expect("pair");
+        let (mut tx, rx) = UnixStream::pair().expect("pair");
         tx.write_all(&[1, 2, 3, 4]).expect("write partial");
         drop(tx);
         assert_eq!(
-            recv_req(&mut rx).unwrap_err().kind(),
+            recv_req(&rx).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
     }
@@ -1314,10 +1261,10 @@ mod tests {
 
     #[test]
     fn send_resp_with_fd_roundtrips_scm_rights_payload() {
-        let (mut tx, mut rx) = UnixStream::pair().expect("pair");
+        let (mut tx, rx) = UnixStream::pair().expect("pair");
         let memfd = create_memfd_with_bytes("resp-dmabuf", b"DMABUF_OK", 4096);
         let resp = MvhResp::ok_payload(42, 1, 4);
-        send_resp_with_fd(&mut rx, &resp, b"ABCD", Some(memfd.as_raw_fd())).expect("send");
+        send_resp_with_fd(&rx, &resp, b"ABCD", Some(memfd.as_raw_fd())).expect("send");
         drop(memfd);
 
         let mut hdr_buf = [0u8; RESP_SIZE];
