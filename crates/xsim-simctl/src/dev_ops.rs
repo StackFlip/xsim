@@ -30,6 +30,7 @@ use crate::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE};
 const MAX_PUSH_BYTES: usize = 4096;
 const PUSH_TARGET: &str = "Simulator Target Bundle";
 const LOG_STREAM_DEFAULT_SECS: u64 = 5;
+const LOG_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_LOG_READ_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_LOG_STREAM_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -1275,6 +1276,24 @@ fn tail_matching_log_lines_with_sink(
     on_chunk: &mut dyn FnMut(&str),
 ) {
     let started = Instant::now();
+    poll_matching_log_lines(
+        dirs,
+        filter,
+        duration,
+        on_chunk,
+        || started.elapsed(),
+        thread::sleep,
+    );
+}
+
+fn poll_matching_log_lines(
+    dirs: &[(PathBuf, usize)],
+    filter: &Predicate,
+    duration: Duration,
+    on_chunk: &mut dyn FnMut(&str),
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) {
     let mut offsets = BTreeMap::new();
     let mut emitted_bytes = 0usize;
     let mut changed = false;
@@ -1291,7 +1310,7 @@ fn tail_matching_log_lines_with_sink(
             );
         }
     }
-    while started.elapsed() < duration {
+    while elapsed() < duration {
         for path in gather_log_files(dirs) {
             let mut chunk = String::new();
             let res = append_matching_tail(&path, &mut offsets, filter, emitted_bytes, &mut chunk);
@@ -1305,7 +1324,7 @@ fn tail_matching_log_lines_with_sink(
                 TailUpdate::Full => return,
             }
         }
-        thread::sleep(Duration::from_millis(100));
+        sleep(LOG_POLL_INTERVAL);
     }
     if !changed {
         let fallback = collect_matching_log_lines(dirs, filter, 50);
@@ -1756,29 +1775,35 @@ mod tests {
         let log_file = root.join("daemon.log");
         fs::write(&log_file, "initial-ignored\n").unwrap();
 
-        let (tx, rx) = std::sync::mpsc::channel();
-        let writer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(40));
-            let mut fh = fs::OpenOptions::new().append(true).open(log_file).unwrap();
-            writeln!(fh, "hello-stream").unwrap();
-            drop(fh.flush());
-        });
-
-        let dirs = [(root.clone(), 0)];
-        let filter = Predicate::parse(Some("hello")).unwrap();
-        let started = Instant::now();
-        tail_matching_log_lines_with_sink(
-            &dirs,
-            &filter,
-            Duration::from_millis(600),
-            &mut |chunk| {
-                drop(tx.send((started.elapsed(), chunk.to_owned())));
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let mut received = Vec::new();
+        let mut writer = fs::OpenOptions::new().append(true).open(log_file).unwrap();
+        poll_matching_log_lines(
+            &[(root.clone(), 0)],
+            &Predicate::parse(Some("hello")).unwrap(),
+            Duration::from_millis(300),
+            &mut |chunk| received.push((elapsed.get(), chunk.to_owned())),
+            || elapsed.get(),
+            |delay| {
+                assert_eq!(delay, Duration::from_millis(100));
+                elapsed.set(elapsed.get() + delay);
+                writeln!(writer, "hello at {}", elapsed.get().as_millis()).unwrap();
             },
         );
-        writer.join().unwrap();
-        let (elapsed, received) = rx.recv_timeout(Duration::from_millis(100)).unwrap();
-        assert!(elapsed < Duration::from_millis(500), "elapsed={elapsed:?}");
-        assert!(received.contains("hello-stream"), "{received:?}");
+        assert_eq!(elapsed.get(), Duration::from_millis(300));
+        assert_eq!(
+            received,
+            [
+                (
+                    Duration::from_millis(100),
+                    "[daemon.log] hello at 100\n".to_owned()
+                ),
+                (
+                    Duration::from_millis(200),
+                    "[daemon.log] hello at 200\n".to_owned()
+                ),
+            ]
+        );
         assert!(fs::remove_dir_all(&root).is_ok());
     }
 }
