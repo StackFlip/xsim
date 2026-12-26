@@ -56,7 +56,13 @@ while True:
 # A dyld with its list of two images: one at the start of a mapping, one inside it, as in the shared cache.
 LOADED = """
 import ctypes as c, mmap, struct, sys
-mem = mmap.mmap(-1, 16384, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+# A guard page keeps the header at a mapping boundary even if Linux merges
+# neighboring anonymous allocations. Keep the image anonymous so it has no path.
+region = mmap.mmap(-1, mmap.PAGESIZE + 16384, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+base = c.addressof(c.c_char.from_buffer(region))
+if c.CDLL(None).mprotect(c.c_void_p(base), mmap.PAGESIZE, 0) != 0:
+    raise OSError("could not protect the guard page before the test image")
+mem = memoryview(region)[mmap.PAGESIZE:]
 at = c.addressof(c.c_char.from_buffer(mem))
 def image(offset, kind, name, link, fileoff, sections=b''):
     text = struct.pack('<2I16s4Q4I', 0x19, 72, b'__TEXT', link, 4096, fileoff, 4096, 5, 5, 0, 0)
