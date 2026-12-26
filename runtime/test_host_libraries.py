@@ -145,9 +145,9 @@ class CachedHostLibrariesTests(unittest.TestCase):
         script = prepare_runtime.dyld_cache_script("x86_64", darling_root=self.root)
         self.assertNotIn("XSIM_DYLD_STUB_LIBS_DIR", script)
 
-    def test_without_a_compatible_sysroot_uses_stand_ins(self) -> None:
-        self.assertIn("XSIM_DYLD_STUB_LIBS_DIR=", prepare_runtime.dyld_cache_script("arm64"))
-        self.assertIn("XSIM_DYLD_STUB_LIBS_DIR=", prepare_runtime.dyld_cache_script("x86_64"))
+    def test_arm64_always_uses_stand_ins(self) -> None:
+        script = prepare_runtime.dyld_cache_script("arm64", darling_root=self.root)
+        self.assertIn("XSIM_DYLD_STUB_LIBS_DIR=", script)
 
 
 if __name__ == "__main__":

@@ -954,13 +954,13 @@ SIM_RESOURCES_MOUNT = "/var/lib/xsim/sim-resources"
 DYLD_CACHE_PREFIX = "/tmp/xsim-dyld/pfx"
 
 
-def dyld_cache_script(arch: str, *, darling_root: Path | None = None, force: bool = False, verbose: bool = True) -> str:
+def dyld_cache_script(arch: str, *, darling_root: Path, force: bool = False, verbose: bool = True) -> str:
     """Return the in-container script that runs Apple's cache builder on the mounted runtime."""
     tools = darwin_path("/usr/local/libexec/xsim/dyld-cache-tools")
     resources = darwin_path(SIM_RESOURCES_MOUNT)
     flags = (" -verbose -stats" if verbose else "") + (" -force" if force else "")
     stand_ins = f"XSIM_DYLD_STUB_LIBS_DIR={shlex.quote(tools + '/stub-host-libs')} "
-    if darling_root is not None and image_host_libraries(darling_root, arch):
+    if image_host_libraries(darling_root, arch):
         stand_ins = ""
     return (
         "set -eu\n"
@@ -991,6 +991,7 @@ def build_dyld_sim_shared_cache(
     out_cache_dir: Path,
     image: str,
     engine: str,
+    darling_root: Path,
     arch: str = "x86_64",
     force: bool = False,
     min_free_gib: int = DEFAULT_MIN_FREE_GIB,
@@ -1040,7 +1041,7 @@ def build_dyld_sim_shared_cache(
             ("DPREFIX", DYLD_CACHE_PREFIX),
             ("DSERVER_LOG_LEVEL", "warning"),
         ),
-        command=("bash", "-c", dyld_cache_script(arch, force=force)),
+        command=("bash", "-c", dyld_cache_script(arch, darling_root=darling_root, force=force)),
     )
     img_idx = argv.index(image)
     argv[img_idx:img_idx] = ["--tmpfs", "/tmp/xsim-dyld:rw,size=256m"]
@@ -2834,6 +2835,7 @@ def prepare_runtime(
                 out_cache_dir=out_dir / "dyld-cache",
                 image=image,
                 engine=engine,
+                darling_root=Path(str(toolchain["sysroot"])),
                 arch=arch,
                 force=rebuild_dyld_cache,
                 min_free_gib=min_free_gib,
