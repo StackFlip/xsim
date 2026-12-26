@@ -909,3 +909,28 @@ static const struct xsim_interpose_tuple xsim_interpose_sysctl = {
     (const void *)xsim_orig_sysctl,
 };
 #endif
+
+/*
+ * Darling's posix_spawn forks, so it needs the fork handlers of libSystem. libSystem hands them only to libsystem_c.
+ * Give the kernel library the same table, after libsystem_c has it. The kernel library cannot interpose this call by
+ * itself: Apple's cache builder refuses a library that interposes.
+ */
+struct xsim_libc_functions;
+extern int xsim_libc_functions_install(const struct xsim_libc_functions *);
+extern void _libc_initializer(const struct xsim_libc_functions *, const char *const *, const char *const *,
+                              const void *);
+
+static void xsim_interposed_libc_initializer(const struct xsim_libc_functions *functions, const char *const *envp,
+                                             const char *const *apple, const void *vars)
+{
+    _libc_initializer(functions, envp, apple, vars);
+    (void)xsim_libc_functions_install(functions);
+}
+
+#ifdef __APPLE__
+__attribute__((used, section("__DATA,__interpose")))
+static const struct xsim_interpose_tuple xsim_interpose_libc_initializer = {
+    (const void *)xsim_interposed_libc_initializer,
+    (const void *)_libc_initializer,
+};
+#endif

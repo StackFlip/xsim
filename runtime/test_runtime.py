@@ -649,6 +649,7 @@ class ParallelPreparationTests(unittest.TestCase):
             mock.patch.object(prepare_runtime, "verify_coresim_root", return_value={}),
             mock.patch.object(prepare_runtime, "extract_toolchain_from_image", side_effect=extract),
             mock.patch.object(prepare_runtime, "build_dyld_sim_shared_cache", side_effect=cache),
+            mock.patch.object(prepare_runtime, "image_host_libraries", return_value={}),
             mock.patch.object(prepare_runtime, "_build_bridges", return_value={}),
             mock.patch.object(prepare_runtime, "verify_and_install_catalog_v2", return_value={"catalog_path": "tsv"}),
             mock.patch.object(prepare_runtime, "build_runtime_indexes", side_effect=indexes),
@@ -662,7 +663,7 @@ class ParallelPreparationTests(unittest.TestCase):
                 catalog_dir=self.base,
             )
             prepare(build_dyld_cache=True)
-            self.assertEqual(json.loads(manifest.read_text())["dyld_cache"], {"path": "cache"})
+            self.assertEqual(json.loads(manifest.read_text())["dyld_cache"], {"path": "cache", "host_libraries": {}})
             manifest.unlink()
             for event in (started, extracted, host_done, indexing):
                 event.clear()
@@ -1491,6 +1492,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot, "ensure_prefix_accounts", return_value=[]),
                 mock.patch.object(boot, "ensure_device_data"),
                 mock.patch.object(boot, "stage_timezone"),
+                mock.patch.object(in_container_boot_readiness, "stage_host_libraries"),
                 mock.patch.object(boot, "_ensure_owned_uid_gid"),
                 mock.patch.object(boot, "stage_boot_configurations", return_value=staged),
                 mock.patch.object(boot, "wait_for_host_services_ready", return_value={}),
@@ -1674,6 +1676,7 @@ class RuntimeUnitTests(unittest.TestCase):
                 mock.patch.object(boot, "ensure_prefix_accounts", side_effect=record_accounts),
                 mock.patch.object(boot, "ensure_device_data"),
                 mock.patch.object(boot, "stage_timezone", side_effect=record_timezone),
+                mock.patch.object(in_container_boot_readiness, "stage_host_libraries"),
                 mock.patch.object(boot, "_ensure_owned_uid_gid"),
                 mock.patch.object(boot, "stage_boot_configurations", side_effect=stage),
                 mock.patch.object(boot, "wait_for_host_services_ready", return_value={}),

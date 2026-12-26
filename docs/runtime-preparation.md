@@ -108,6 +108,18 @@ result (4.4 GiB) under `dyld-cache` in the prepared runtime. The builder's
 container has the access of a simulator boot, no network, and can write only
 to the new cache directory.
 
+Three system libraries of a simulator come from the host: the kernel,
+platform and pthread libraries, here from Darling in the runtime image. On
+`x86_64` the cache holds them too. Otherwise the loader patches every use of
+them in every library, in every process: 60 percent of the work of a program
+start. The manifest records the UUID of each, and how the cache names it. Each
+boot compares the UUIDs with the image it runs in, and tells the loader about
+the cached libraries only if all three are the same. With another image the
+simulator works, but its programs start slower. A refresh therefore builds a
+new cache when the image has other libraries. That takes some minutes and 5 GB
+of free space; the old cache stays if the build fails. On `arm64` the cache is
+still built with empty stand-ins for the three libraries.
+
 After the build, `xsim` puts two lists of the cache in the order in which
 Apple's loader searches them ([cache_order.rs](../crates/xsim-runtime/src/cache_order.rs)).
 An empty program loads about 500 libraries, and the loader compares names and

@@ -766,7 +766,7 @@ fn with_shared_cache(
     let kept = staging.join(dyld_cache::RESOURCES_DIR);
     let builder = plan.cache_builder.as_deref().unwrap_or(&kept);
     if let Some(builder) = dyld_cache::complete_resources(builder) {
-        plan.dyld_cache_dir = dyld_cache::build_shared_cache(
+        let built = dyld_cache::build_shared_cache(
             &plan,
             input,
             runtime_files,
@@ -774,6 +774,12 @@ fn with_shared_cache(
             staging,
             progress,
         );
+        match built {
+            Ok(cache) => plan.dyld_cache_dir = Some(cache),
+            Err(error) => progress(&format!(
+                "Continuing without a shared library cache, so starting simulators and apps takes longer: {error}"
+            )),
+        }
     } else {
         progress(dyld_cache::NO_CACHE_HINT);
     }
