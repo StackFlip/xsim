@@ -2457,6 +2457,122 @@ fn live_lavapipe_renames_read_only_dirty_buffer_and_stalls_written_buffer() {
 }
 
 #[test]
+fn concurrent_memfds_share_import_capacity_and_refund_failed_allocations() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let quota = ClientQuotaConfig {
+        vram_bytes_per_client: 32768,
+        host_imports_per_client: 1,
+        ..ClientQuotaConfig::default()
+    };
+    let host = open_quota_lavapipe_host(None, None, quota);
+    let a = host.new_process();
+    let b = host.new_process();
+    let make_fd = || crate::protocol::create_memfd_with_bytes("shared", &[], 16384);
+    let err = host
+        .new_buffer(a, 16384, 0, 32768, Some(make_fd()), &[])
+        .unwrap_err();
+    assert!(err.contains("exceeds backing"));
+    let usage = host.client_usage(0);
+    assert_eq!(
+        (usage.buffers, usage.vram_bytes, usage.host_imports),
+        (0, 0, 0)
+    );
+
+    let gate = std::sync::Barrier::new(2);
+    let allocate = |pref| {
+        let fd = make_fd();
+        gate.wait();
+        host.new_buffer(pref, 16384, 0, 16384, Some(fd), &[])
+            .unwrap()
+            .1
+    };
+    let modes = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| allocate(a));
+        let second = allocate(b);
+        [worker.join().unwrap(), second]
+    });
+    let usage = host.client_usage(0);
+    assert_eq!((usage.buffers, usage.vram_bytes), (2, 32768));
+    assert!(usage.host_imports <= 1);
+    assert!(modes.iter().any(|mode| mode.starts_with("fd")));
+    assert!(
+        host.new_buffer(b, 1, 0, 0, None, &[])
+            .unwrap_err()
+            .contains("vram quota")
+    );
+    if usage.host_imports == 1 {
+        let err = host
+            .new_buffer_with_fd(a, 1, 0, 1, (Some(make_fd()), true), &[])
+            .unwrap_err();
+        assert!(err.contains("host_import quota"));
+    }
+    assert!(host.release_process(a));
+    assert!(host.release_process(b));
+    assert_eq!(host.lock_host().client_quotas.active_client_count(), 0);
+    assert!(host.shutdown());
+}
+
+#[test]
+fn live_lavapipe_import_quota_preserves_shared_buffer_coherence() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let quota = ClientQuotaConfig {
+        buffers_per_client: 2,
+        host_imports_per_client: 1,
+        ..ClientQuotaConfig::default()
+    };
+    let host = open_quota_lavapipe_host(None, None, quota);
+    let pref = host.new_process();
+    let other = host.new_process();
+    let make_fd = || crate::protocol::create_memfd_with_bytes("shared", &[], 65536);
+    let (first, mode) = host
+        .new_buffer(pref, 65536, 0, 65536, Some(make_fd()), &[])
+        .unwrap();
+    let fd = make_fd();
+    let mut guest = MmapShared::open(&fd, 65536, 65536).unwrap();
+    let (out, kind) = host
+        .new_buffer(other, 65536, 0, 65536, Some(fd), &[])
+        .unwrap();
+    assert!(kind.starts_with("fd"));
+    let usage = host.client_usage(0);
+    assert_eq!((usage.buffers, usage.vram_bytes), (2, 131_072));
+    assert_eq!(usage.host_imports, usize::from(mode == "host_import"));
+    assert!(
+        host.new_buffer(pref, 1, 0, 0, None, &[])
+            .unwrap_err()
+            .contains("buffer quota")
+    );
+
+    let queue = host.new_command_queue(other, 64).unwrap();
+    let (kernel, _, _) = host
+        .new_function(other, TEST_COMPUTE_WRITE_TAG_AIR)
+        .unwrap();
+    let (pipeline, _, _) = host
+        .new_compute_pipeline(other, &test_compute_pipeline_cpl(kernel))
+        .unwrap();
+    let payload = pack_test_segments(&[build_compute_dispatch_seg(pipeline, out)]);
+    // The shader writes the first eight words. A CPU edit outside that range
+    // must survive the full GPU writeback, including on a second submission.
+    for seq in 1..=2 {
+        guest.as_mut_slice()[0] = 0;
+        guest.as_mut_slice()[65535] = seq;
+        host.submit_command_buffer(other, queue, u32::from(seq), 1, &payload)
+            .unwrap();
+        assert_eq!(u32_le(guest.as_slice(), 0), Ok(4660));
+        assert_eq!(guest.as_slice()[65535], seq);
+    }
+    assert!(host.delete_object(pref, 1000, u64::from(first)).unwrap());
+    assert_eq!(host.client_usage(0).host_imports, 0);
+    assert!(host.release_process(pref));
+    assert!(host.release_process(other));
+    assert_eq!(host.lock_host().client_quotas.active_client_count(), 0);
+    assert!(host.shutdown());
+}
+
+#[test]
 fn live_lavapipe_handles_large_and_small_memfd_shared_buffers() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()

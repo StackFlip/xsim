@@ -558,13 +558,8 @@ impl ClientQuotaLedger {
         Ok(())
     }
 
-    pub(crate) fn check_buffer(
-        &self,
-        scope: u64,
-        bytes: u64,
-        is_host_import: bool,
-    ) -> Result<(), String> {
-        self.validate_buffer_quota(scope, bytes, is_host_import)
+    pub(crate) fn can_import(&self, scope: u64) -> bool {
+        self.snapshot(scope).host_imports < self.config.host_imports_per_client
     }
 
     pub(crate) fn reserve_buffer(

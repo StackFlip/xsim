@@ -1021,18 +1021,14 @@ fn dispatch_new_buffer(
     if has_inline_flag && payload.is_empty() {
         return Err("FLAG_INLINE_BYTES set with empty payload".to_owned());
     }
-    let has_shmem_fd = fd.is_some() && !is_dmabuf_fd;
-    let prep = host.prepare_new_buffer_with_dmabuf(
+    let (ref_id, mode) = host.new_buffer_with_fd(
         req.process_ref,
         req.arg0,
         req.arg1,
-        has_shmem_fd,
-        !payload.is_empty(),
-        is_dmabuf_fd,
+        req.arg2,
+        (fd, is_dmabuf_fd),
+        payload,
     )?;
-    let (hosted, mode) =
-        VulkanHost::alloc_buffer_unlocked(&prep, req.arg0, req.arg1, req.arg2, fd, payload)?;
-    let ref_id = host.commit_new_buffer(req.process_ref, hosted)?;
     log_op(&format!(
         "xsim-gpud new_buffer process_ref={} ref={ref_id} len={} mode={mode}",
         req.process_ref, req.arg0
