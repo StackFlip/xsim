@@ -257,7 +257,8 @@ pub struct TextureShareFlags {
 /// Tuple returned by [`VulkanHost::commit_new_texture`] and shared `IOSurface` helpers.
 pub(crate) type CreatedTexture = (u32, TextureDescriptor, Option<u32>, TextureShareFlags);
 
-pub(crate) struct PreparedBufferAlloc {
+struct PreparedBufferAlloc {
+    import_reserved: bool,
     device: Device,
     host_import_enabled: Arc<AtomicBool>,
     host_dmabuf_enabled: Arc<AtomicBool>,
@@ -973,94 +974,85 @@ impl VulkanHost {
         shmem_fd: Option<OwnedFd>,
         inline_bytes: &[u8],
     ) -> Result<(u32, Cow<'static, str>), String> {
-        let prep = self.prepare_new_buffer(
+        self.new_buffer_with_fd(
             process_ref,
-            length,
-            options,
-            shmem_fd.is_some(),
-            !inline_bytes.is_empty(),
-        )?;
-        let (hosted, mode) = Self::alloc_buffer_unlocked(
-            &prep,
             length,
             options,
             mapped_len,
-            shmem_fd,
+            (shmem_fd, false),
             inline_bytes,
-        )?;
-        let ref_id = self.commit_new_buffer(process_ref, hosted)?;
-        Ok((ref_id, mode))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_new_buffer(
-        &self,
-        process_ref: u64,
-        length: u64,
-        options: u64,
-        has_shmem_fd: bool,
-        has_inline_bytes: bool,
-    ) -> Result<PreparedBufferAlloc, String> {
-        self.prepare_new_buffer_with_dmabuf(
-            process_ref,
-            length,
-            options,
-            has_shmem_fd,
-            has_inline_bytes,
-            false,
         )
     }
 
-    pub(crate) fn prepare_new_buffer_with_dmabuf(
+    pub(crate) fn new_buffer_with_fd(
         &self,
         process_ref: u64,
         length: u64,
         options: u64,
-        has_shmem_fd: bool,
-        has_inline_bytes: bool,
-        is_dmabuf_fd: bool,
-    ) -> Result<PreparedBufferAlloc, String> {
+        mapped_len: u64,
+        (fd, is_dmabuf_fd): (Option<OwnedFd>, bool),
+        inline_bytes: &[u8],
+    ) -> Result<(u32, Cow<'static, str>), String> {
         if length == 0 || length > MAX_BUFFER_LENGTH {
             return Err(format!(
                 "new_buffer: length {length} outside 1..={MAX_BUFFER_LENGTH}"
             ));
         }
-        let scope = self.process_scope(process_ref)?;
-        let storage_mode = (options >> 4) & 0xf;
-        match storage_mode {
-            0 => {
-                let fd_sources = u8::from(has_shmem_fd) + u8::from(is_dmabuf_fd);
-                if fd_sources > 1 || (fd_sources > 0 && has_inline_bytes) {
-                    return Err(
-                        "new_buffer: cannot mix shmem_fd, dmabuf_fd, and inline_bytes".to_owned(),
-                    );
-                }
-            }
-            2 | 3 => {
-                if has_shmem_fd || is_dmabuf_fd || has_inline_bytes {
-                    return Err(format!(
-                        "storageMode {storage_mode} does not accept fd or inline_bytes"
-                    ));
-                }
-            }
-            _ => return Err(format!("Unsupported storageMode {storage_mode}")),
+        if is_dmabuf_fd && fd.is_none() {
+            return Err("dma-buf import requires a file descriptor".to_owned());
         }
-        self.lock_host()
-            .client_quotas
-            .check_buffer(scope, length, is_dmabuf_fd)?;
-        Ok(PreparedBufferAlloc {
+        // Reserve before dropping the host lock for Vulkan work. Two processes
+        // in one scope must not both import against its last free slot.
+        let (handle, import_reserved) = {
+            let mut host = self.lock_host();
+            let handle = host
+                .processes
+                .get(&process_ref)
+                .cloned()
+                .ok_or_else(|| format!("unknown process_ref {process_ref}"))?;
+            let scope = handle.scope;
+            let ledger = &mut host.client_quotas;
+            let import = is_dmabuf_fd || (fd.is_some() && ledger.can_import(scope));
+            ledger.reserve_buffer(scope, length, import)?;
+            (handle, import)
+        };
+        let scope = handle.scope;
+        let prep = PreparedBufferAlloc {
+            import_reserved,
             device: self.device.clone(),
             host_import_enabled: Arc::clone(&self.host_import_enabled),
             host_dmabuf_enabled: Arc::clone(&self.host_dmabuf_enabled),
             live_host_imports: Arc::clone(&self.live_host_imports),
             vendor_profile: self.vendor_profile,
             import_metrics: Arc::clone(&self.import_metrics),
-            storage_mode,
+            storage_mode: (options >> 4) & 0xf,
             is_dmabuf_fd,
+        };
+        let (hosted, mode) =
+            Self::alloc_buffer_unlocked(&prep, length, options, mapped_len, fd, inline_bytes)
+                .inspect_err(|_| {
+                    self.lock_host()
+                        .client_quotas
+                        .release_buffer(scope, length, import_reserved);
+                })?;
+        // An ordinary memfd can use the shared copy path. Return its unused
+        // import slot before publishing the buffer to deletion or retirement.
+        if import_reserved && !hosted.host_imported {
+            self.lock_host()
+                .client_quotas
+                .release_delta(scope, 0, 0, 0, 1, false);
+        }
+        let quota = ResourceQuota::Buffer {
+            bytes: length,
+            host_imported: hosted.host_imported,
+        };
+        self.insert_reserved_resource(&handle, quota, |proc, id| {
+            proc.buffers.insert(id, hosted);
+            Ok((id, mode))
         })
     }
 
-    pub(crate) fn alloc_buffer_unlocked(
+    fn alloc_buffer_unlocked(
         prep: &PreparedBufferAlloc,
         length: u64,
         options: u64,
@@ -1108,21 +1100,6 @@ impl VulkanHost {
         }
     }
 
-    pub(crate) fn commit_new_buffer(
-        &self,
-        process_ref: u64,
-        hosted: HostedBuffer,
-    ) -> Result<u32, String> {
-        let quota = ResourceQuota::Buffer {
-            bytes: hosted.buffer.length(),
-            host_imported: hosted.host_imported,
-        };
-        self.insert_resource(process_ref, quota, |proc, id| {
-            proc.buffers.insert(id, hosted);
-            Ok(id)
-        })
-    }
-
     // Reservations count toward the scope limit even while waiting for the
     // process. The ledger keeps that scope until its last reservation leaves.
     fn insert_resource<T>(
@@ -1152,6 +1129,15 @@ impl VulkanHost {
             }
             handle
         };
+        self.insert_reserved_resource(&handle, quota, insert)
+    }
+
+    fn insert_reserved_resource<T>(
+        &self,
+        handle: &ProcessHandle,
+        quota: ResourceQuota,
+        insert: impl FnOnce(&mut ProcessState, u32) -> Result<T, String>,
+    ) -> Result<T, String> {
         let result = handle.lock().and_then(|mut proc| {
             let id = proc.alloc_ref()?;
             insert(&mut proc, id)
@@ -1206,7 +1192,8 @@ impl VulkanHost {
         let Some(base_ptr) = mmap.as_non_null() else {
             return Ok(Err((mmap, "null_mmap_ptr".to_owned())));
         };
-        if import_len < MIN_HOST_IMPORT_BYTES
+        if !prep.import_reserved
+            || import_len < MIN_HOST_IMPORT_BYTES
             || !Self::reserve_host_import_slot(&prep.host_import_enabled, &prep.live_host_imports)
         {
             return Ok(Err((mmap, String::new())));
@@ -1317,7 +1304,8 @@ impl VulkanHost {
         options: u64,
         import_len: u64,
     ) -> Result<Option<HostedBuffer>, String> {
-        if !prep.host_dmabuf_enabled.load(Ordering::Relaxed)
+        if !prep.import_reserved
+            || !prep.host_dmabuf_enabled.load(Ordering::Relaxed)
             || !prep.vendor_profile.prefers_udmabuf_for_memfd()
         {
             return Ok(None);
