@@ -2821,6 +2821,7 @@ impl ShardWorker<'_> {
                 Ok((ok, text)) => (ok, text, FailureKind::Test),
                 Err(RunFailure(kind, text)) => (false, text, kind),
             };
+            let mut log = LaunchLog::new(&raw);
             let mut parsed = if matches!(kind, FailureKind::Config | FailureKind::Staging) {
                 Vec::new()
             } else {
@@ -2828,7 +2829,7 @@ impl ShardWorker<'_> {
             };
             if kind != FailureKind::Test {
                 let mut failed = runner_failure(&self.shard, spec, "__runner_error__", &raw);
-                self.capture(&mut failed, spec, number, &raw);
+                self.capture(&mut failed, spec, number, &mut log);
                 artifacts.append(&mut failed.artifacts);
                 writeln!(self.result.diagnostics, "{}: {kind:?}: {raw}", spec.target).ok();
                 if self.confirmed_loss(kind) && self.replace(&raw)? {
@@ -2866,7 +2867,7 @@ impl ShardWorker<'_> {
                     item.framework = spec.framework;
                 }
                 item.artifacts.clone_from(&artifacts);
-                self.capture(item, spec, number, &raw);
+                self.capture(item, spec, number, &mut log);
             }
             completed.retain(|prior| {
                 !parsed
@@ -2883,7 +2884,7 @@ impl ShardWorker<'_> {
         item: &mut TestCaseOutcome,
         spec: &TestCaseSpec,
         number: usize,
-        raw: &str,
+        log: &mut LaunchLog<'_>,
     ) {
         item.attempts = number;
         if item.status == TestStatus::Failed
@@ -2895,7 +2896,7 @@ impl ShardWorker<'_> {
                 &item.identifier
             };
             let relative = artifact_dir(&item.target, id, item.shard_index, number);
-            match capture_artifacts(&self.run.ctx.paths, &item.device_udid, root, &relative, raw) {
+            match capture_artifacts(&self.run.ctx.paths, &item.device_udid, root, &relative, log) {
                 Ok(paths) => item.artifacts.extend(paths),
                 Err(error) => {
                     writeln!(
@@ -2926,7 +2927,7 @@ fn artifact_dir(target: &str, id: &str, shard: usize, attempt: usize) -> PathBuf
     PathBuf::from(format!("{slug}-{:.12}", format!("{hash:x}"))).join(format!("attempt-{attempt}"))
 }
 
-fn append_log_tails(dir: &Path, log: &mut File) -> std::io::Result<()> {
+fn append_log_tails(dir: &Path, log: &mut Vec<u8>) -> std::io::Result<()> {
     const TAIL: u64 = 16 * 1024;
     let Ok(files) = fs::read_dir(dir) else {
         return Ok(());
@@ -2946,18 +2947,56 @@ fn append_log_tails(dir: &Path, log: &mut File) -> std::io::Result<()> {
     Ok(())
 }
 
+// The runner has exited, but device logs, screenshots and accessibility can
+// still change. Share only identical runner logs within this invocation.
+struct LaunchLog<'a> {
+    raw: &'a str,
+    previous: Option<(PathBuf, Vec<u8>)>,
+}
+
+impl<'a> LaunchLog<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            raw,
+            previous: None,
+        }
+    }
+
+    fn publish(&mut self, path: PathBuf, tail: Vec<u8>) -> std::io::Result<()> {
+        if let Some((source, prior)) = &self.previous
+            && *prior == tail
+            && fs::hard_link(source, &path).is_ok()
+        {
+            return Ok(());
+        }
+        // Never truncate a log from a previous run: another case can still
+        // link to it. Also handles filesystems without hard links.
+        let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let mut file = File::create_new(&temp)?;
+        let result = file
+            .write_all(self.raw.as_bytes())
+            .and_then(|()| file.write_all(&tail))
+            .and_then(|()| fs::rename(&temp, &path));
+        if let Err(error) = result {
+            drop(fs::remove_file(temp));
+            return Err(error);
+        }
+        self.previous = Some((path, tail));
+        Ok(())
+    }
+}
+
 fn capture_artifacts(
     paths: &XsimPaths,
     udid: &str,
     root: &Path,
     relative: &Path,
-    raw: &str,
+    launch: &mut LaunchLog<'_>,
 ) -> std::io::Result<Vec<PathBuf>> {
     let dir = root.join(relative);
     fs::create_dir_all(&dir)?;
     let layout = crate::store::device_layout(paths, udid);
-    let mut log = File::create(dir.join("runner.log"))?;
-    log.write_all(raw.as_bytes())?;
+    let mut log = Vec::new();
     append_log_tails(&layout.logs_dir, &mut log)?;
     append_log_tails(&layout.host_logs_dir, &mut log)?;
     let mut files = vec![relative.join("runner.log"), relative.join("a11y.json")];
@@ -2973,6 +3012,7 @@ fn capture_artifacts(
         }
         Err(err) => writeln!(log, "\nscreenshot unavailable: {err}")?,
     }
+    launch.publish(dir.join("runner.log"), log)?;
     // A test that never used accessibility starts it with this snapshot.
     let snapshot = get("/a11y/snapshot", crate::session::A11Y_SNAPSHOT_TIMEOUT)
         .and_then(|bytes| {
@@ -4539,6 +4579,21 @@ mod hosted_timeout;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_log_tails_and_missing_link_sources_are_written_in_full() {
+        let root = Path::new("/tmp").join(crate::store::generate_uuid_v4_upper().unwrap());
+        fs::create_dir(&root).unwrap();
+        let mut log = LaunchLog::new("runner");
+        log.publish(root.join("a"), b"first".to_vec()).unwrap();
+        log.publish(root.join("b"), b"second".to_vec()).unwrap();
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"runnerfirst");
+        assert_eq!(fs::read(root.join("b")).unwrap(), b"runnersecond");
+        fs::remove_file(root.join("b")).unwrap();
+        log.publish(root.join("c"), b"second".to_vec()).unwrap();
+        assert_eq!(fs::read(root.join("c")).unwrap(), b"runnersecond");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn fixture_tools(root: &Path) {
         let dev = root.join("Developer").join(PLATFORM);
