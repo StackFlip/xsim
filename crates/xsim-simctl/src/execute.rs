@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,15 +16,13 @@ use xsim_runtime::{
 };
 
 use crate::session::{
-    SessionState, extract_simctl_child_env, inspect_session_state, inspect_standby_fast,
-    launch_app_in_device, record_video_device, resume_device, resume_device_fast,
-    screenshot_device, shutdown_device, spawn_in_device_with_env, standby_device,
-    wait_for_boot_ready_since,
+    SessionState, inspect_session_state, inspect_standby_fast, resume_device, resume_device_fast,
+    shutdown_device, spawn_in_device_with_env, standby_device, wait_for_boot_ready_since,
 };
 use crate::store::{
-    DeviceSet, SessionRecord, StoredDevice, device_layout, find_app_bundle, generate_uuid_v4_upper,
-    load_device_set, load_session_record, now_epoch_secs, resolve_device, resolve_runtime_in_dir,
-    update_device_set,
+    DeviceSet, FileLock, SessionRecord, StoredDevice, device_layout, find_app_bundle,
+    generate_uuid_v4_upper, load_device_set, load_session_record, now_epoch_secs, resolve_device,
+    resolve_runtime_in_dir, update_device_set,
 };
 use crate::{
     AppContainerKind, DeleteTarget, DeviceEntry, DeviceListJson, DeviceTypeEntry,
@@ -172,9 +171,10 @@ fn execute_simctl_with_stdio(
     match cmd {
         SimctlCommand::List {
             filter,
+            search,
             available_only,
             json,
-        } => exec_list(ctx, *filter, *available_only, *json),
+        } => exec_list(ctx, *filter, search.as_deref(), *available_only, *json),
         SimctlCommand::Create {
             name,
             device_type,
@@ -207,12 +207,22 @@ fn execute_simctl_with_stdio(
             device,
             binary,
             args,
-        } => exec_spawn(ctx, device, binary, args),
+            arch,
+            wait_for_debugger,
+        } => {
+            let options = crate::spawn::Options {
+                arch: arch.as_deref(),
+                wait_for_debugger: *wait_for_debugger,
+                stream_stdio,
+            };
+            crate::spawn::exec_spawn(ctx, device, (binary, args), &options)
+        }
         SimctlCommand::Launch {
             device,
             bundle_id,
             args,
-        } => exec_launch(ctx, device, bundle_id, args),
+            options,
+        } => crate::launch::exec_launch(ctx, device, bundle_id, args, options, stream_stdio),
         SimctlCommand::Terminate { device, bundle_id } => exec_terminate(ctx, device, bundle_id),
         SimctlCommand::Install { device, app_path } => exec_install(ctx, device, app_path),
         SimctlCommand::Uninstall { device, bundle_id } => exec_uninstall(ctx, device, bundle_id),
@@ -220,10 +230,10 @@ fn execute_simctl_with_stdio(
             device,
             bundle_id,
             kind,
-        } => exec_get_app_container(ctx, device, bundle_id, *kind),
+        } => exec_get_app_container(ctx, device, bundle_id, kind),
         SimctlCommand::AddFile { device, paths } => crate::io_cmd::add_files(ctx, device, paths),
         SimctlCommand::Diff(opts) => crate::visual::execute(opts),
-        SimctlCommand::Io { device, action } => exec_io(ctx, device, action),
+        SimctlCommand::Io { device, action } => exec_io(ctx, device, action, stream_stdio),
         SimctlCommand::OpenUrl { device, url } => exec_openurl(ctx, device, url),
         other => execute_developer_command(ctx, other, stream_stdio),
     }
@@ -239,6 +249,11 @@ fn execute_developer_command(
         SimctlCommand::Snapshot { action, json } => crate::snapshot::execute(ctx, action, *json),
         SimctlCommand::PbCopy { device } => crate::dev_ops::exec_pbcopy(ctx, device),
         SimctlCommand::PbPaste { device } => crate::dev_ops::exec_pbpaste(ctx, device),
+        SimctlCommand::PbSync {
+            source,
+            destination,
+            verbose,
+        } => crate::pbsync::exec(ctx, source, destination, *verbose),
         SimctlCommand::Ui { device, action } => crate::dev_ops::exec_ui(ctx, device, action),
         SimctlCommand::Biometric { device, action } => {
             crate::dev_ops::exec_biometric(ctx, device, *action)
@@ -253,7 +268,7 @@ fn execute_developer_command(
             device,
             bundle_id,
             payload_path,
-        } => crate::dev_ops::exec_push(ctx, device, bundle_id, payload_path),
+        } => crate::dev_ops::exec_push(ctx, device, bundle_id.as_deref(), payload_path),
         SimctlCommand::Privacy {
             device,
             action,
@@ -273,6 +288,7 @@ fn execute_developer_command(
 fn exec_list(
     ctx: &SimctlContext,
     filter: ListFilter,
+    search: Option<&str>,
     available_only: bool,
     json: bool,
 ) -> SimctlOutcome {
@@ -281,9 +297,26 @@ fn exec_list(
         Err(err) => return SimctlOutcome::err(1, err),
     };
     let runtimes = build_runtime_entries(&state.runtimes);
-    let devicetypes = build_device_type_entries(&runtimes);
-    let devices = build_device_map(ctx, &state, &runtimes, available_only);
-    let pair_entries = crate::extra_cmds::build_pair_map(&state);
+    let mut devicetypes = build_device_type_entries(&runtimes);
+    let mut devices = build_device_map(ctx, &state, &runtimes, available_only);
+    let mut pair_entries = crate::extra_cmds::build_pair_map(&state);
+    let mut runtimes = runtimes;
+    if let Some(term) = search {
+        let term = term.to_lowercase();
+        let found = |line: String| line.to_lowercase().contains(&term);
+        devicetypes.retain(|entry| found(device_type_line(entry)));
+        runtimes.retain(|entry| found(runtime_line(entry)));
+        // The runtimes stay, as empty groups.
+        for group in devices.values_mut() {
+            group.retain(|entry| found(device_line(entry)));
+        }
+        pair_entries.retain(|udid, pair| {
+            found(format!(
+                "{udid} {} {} {}",
+                pair.state, pair.watch.name, pair.phone.name
+            ))
+        });
+    }
 
     if !json {
         let mut text =
@@ -392,24 +425,13 @@ fn format_plain_list(
     if matches!(filter, ListFilter::All | ListFilter::DeviceTypes) {
         out.push_str("== Device Types ==\n");
         for dt in devicetypes {
-            push_fmt(&mut out, format_args!("{} ({})\n", dt.name, dt.identifier));
+            push_line(&mut out, &device_type_line(dt));
         }
     }
     if matches!(filter, ListFilter::All | ListFilter::Runtimes) {
         out.push_str("== Runtimes ==\n");
         for rt in runtimes {
-            let status = if rt.is_available {
-                ""
-            } else {
-                " (unavailable)"
-            };
-            push_fmt(
-                &mut out,
-                format_args!(
-                    "{} ({} - {}) - {}{status}\n",
-                    rt.name, rt.version, rt.buildversion, rt.identifier
-                ),
-            );
+            push_line(&mut out, &runtime_line(rt));
         }
     }
     if matches!(filter, ListFilter::All | ListFilter::Devices) {
@@ -419,21 +441,47 @@ fn format_plain_list(
                 .iter()
                 .find(|r| r.runtime_identifier == *rt_id)
                 .map_or_else(|| rt_id.clone(), |r| r.runtime_name.clone());
-            push_fmt(&mut out, format_args!("-- {header} --\n"));
+            push_line(&mut out, &format!("-- {header} --"));
             for dev in list {
-                let avail = if dev.is_available {
-                    ""
-                } else {
-                    " (unavailable)"
-                };
-                push_fmt(
-                    &mut out,
-                    format_args!("    {} ({}) ({}){avail}\n", dev.name, dev.udid, dev.state),
-                );
+                push_line(&mut out, &format!("    {}", device_line(dev)));
             }
         }
     }
     out
+}
+
+fn device_type_line(entry: &DeviceTypeEntry) -> String {
+    format!("{} ({})", entry.name, entry.identifier)
+}
+
+fn runtime_line(entry: &RuntimeEntry) -> String {
+    format!(
+        "{} ({} - {}) - {}{}",
+        entry.name,
+        entry.version,
+        entry.buildversion,
+        entry.identifier,
+        availability(entry.is_available)
+    )
+}
+
+fn device_line(entry: &DeviceEntry) -> String {
+    format!(
+        "{} ({}) ({}){}",
+        entry.name,
+        entry.udid,
+        entry.state,
+        availability(entry.is_available)
+    )
+}
+
+fn availability(is_available: bool) -> &'static str {
+    if is_available { "" } else { " (unavailable)" }
+}
+
+fn push_line(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
 }
 
 #[expect(
@@ -543,7 +591,7 @@ fn lock_selection<'a>(
     ctx: &SimctlContext,
     devices: impl Iterator<Item = &'a StoredDevice>,
     operation: &str,
-) -> Result<Vec<(String, fs::File)>, SimctlOutcome> {
+) -> Result<Vec<(String, FileLock)>, SimctlOutcome> {
     let mut locked = Vec::new();
     for dev in devices {
         let layout = device_layout(&ctx.paths, &dev.udid);
@@ -583,7 +631,7 @@ fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
     delete_devices(ctx, target).with_warnings(&warnings)
 }
 
-fn booted_flags_for_selector(
+pub(crate) fn booted_flags_for_selector(
     paths: &XsimPaths,
     devices: &[StoredDevice],
     selector: &str,
@@ -667,7 +715,7 @@ fn delete_devices(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
 // cannot recreate a detached directory. Restore all names if publication fails.
 fn detach_devices(
     paths: &XsimPaths,
-    locked: &[(String, fs::File)],
+    locked: &[(String, FileLock)],
 ) -> Result<Vec<PathBuf>, String> {
     let registry = crate::store::lock_device_set(paths)?;
     let mut set = load_device_set(paths)?;
@@ -718,12 +766,18 @@ fn select_devices_for_erase<'a>(
 ) -> Result<Vec<&'a StoredDevice>, SimctlOutcome> {
     match target {
         EraseTarget::All => Ok(set.devices.iter().collect()),
-        EraseTarget::Device(sel) => {
-            let flags = booted_flags_for_selector(&ctx.paths, &set.devices, sel)
-                .map_err(|e| SimctlOutcome::err(1, e))?;
-            let dev = resolve_device(&set.devices, &flags, sel)
-                .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
-            Ok(vec![dev])
+        EraseTarget::Devices(selectors) => {
+            let mut selected: Vec<&StoredDevice> = Vec::with_capacity(selectors.len());
+            for sel in selectors {
+                let flags = booted_flags_for_selector(&ctx.paths, &set.devices, sel)
+                    .map_err(|e| SimctlOutcome::err(1, e))?;
+                let dev = resolve_device(&set.devices, &flags, sel)
+                    .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
+                if selected.iter().all(|known| known.udid != dev.udid) {
+                    selected.push(dev);
+                }
+            }
+            Ok(selected)
         }
     }
 }
@@ -868,31 +922,32 @@ fn exec_boot(
     if !fresh && let Some(out) = try_fast_boot_from_standby(ctx, selector) {
         return out;
     }
-    let state = match load_reconciled_state(ctx) {
-        Ok(s) => s,
+    let (runtimes, set) = match load_inventory(&ctx.paths) {
+        Ok(inventory) => inventory,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let dev = match resolve_device(&state.set.devices, &state.booted_flags, selector) {
-        Ok(d) => d.clone(),
+    if selector == "booted" {
+        for dev in &set.devices {
+            match reconcile_session(&ctx.paths, &dev.udid) {
+                Ok((_, SessionState::Booted)) => return already_booted(dev),
+                Ok(_) => {}
+                Err(err) => return SimctlOutcome::err(1, err),
+            }
+        }
+        return SimctlOutcome::err(EXIT_INVALID_DEVICE, "No devices are booted.");
+    }
+    let dev = match resolve_device(&set.devices, &[], selector) {
+        Ok(d) => d,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
-    let idx = state.set.devices.iter().position(|d| d.udid == dev.udid);
-    let sess_state = idx
-        .and_then(|i| state.session_states.get(i).copied())
-        .unwrap_or(SessionState::Dead);
-    let active_rec = idx.and_then(|i| state.live_sessions.get(i).and_then(Option::as_ref));
+    let (active_rec, sess_state) = match reconcile_session(&ctx.paths, &dev.udid) {
+        Ok(session) => session,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
     match sess_state {
-        SessionState::Booted => {
-            return SimctlOutcome::err(
-                EXIT_INVALID_STATE,
-                format!(
-                    "Unable to boot device in current state: Booted ({})",
-                    dev.udid
-                ),
-            );
-        }
+        SessionState::Booted => return already_booted(dev),
         SessionState::Standby => {
-            let Some(rec) = active_rec else {
+            let Some(rec) = active_rec.as_ref() else {
                 return SimctlOutcome::err(1, "missing standby session record");
             };
             if !fresh {
@@ -908,14 +963,24 @@ fn exec_boot(
         SessionState::Dead => {}
     }
     let rt = match resolve_runtime_in_dir(
-        &state.runtimes,
+        &runtimes,
         Some(&dev.runtime_identifier),
         &ctx.paths.runtimes_dir,
     ) {
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    run_boot_with_progress(ctx, rt, &dev, fresh, stream_stdio)
+    run_boot_with_progress(ctx, rt, dev, fresh, stream_stdio)
+}
+
+fn already_booted(dev: &StoredDevice) -> SimctlOutcome {
+    SimctlOutcome::err(
+        EXIT_INVALID_STATE,
+        format!(
+            "Unable to boot device in current state: Booted ({})",
+            dev.udid
+        ),
+    )
 }
 
 fn run_boot_with_progress(
@@ -1094,6 +1159,8 @@ const PREWARM_DEFERRED_MAX: Duration = Duration::from_secs(12);
 const SESSION_LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 const PREWARM_HOME_POLL: Duration = Duration::from_millis(200);
 const PREWARM_DEFERRED_POLL: Duration = Duration::from_millis(100);
+/// Upper bound for the registration of late services, normally about 2 s after Home.
+const BOOTSTATUS_SERVICES_MAX: Duration = Duration::from_secs(15);
 const PREWARM_FRAME_POLL: Duration = Duration::from_millis(20);
 /// Upper bound for the post-deferred-jobs readiness confirmation.
 const PREWARM_FINAL_CHECK_MAX: Duration = Duration::from_millis(200);
@@ -1176,6 +1243,13 @@ pub(crate) enum DeferredJobsStatus {
 impl DeferredJobsStatus {
     /// An explicit exit code takes precedence over the staged job list.
     pub(crate) fn from_phases(phases: &serde_json::Value) -> Self {
+        if let Some(rc) = phases
+            .pointer("/phases_ms/chronod_rc")
+            .and_then(serde_json::Value::as_i64)
+            && rc != 0
+        {
+            return Self::Failed(rc);
+        }
         match phases
             .pointer("/phases_ms/deferred_rc")
             .and_then(serde_json::Value::as_i64)
@@ -1214,7 +1288,7 @@ fn wait_for_deferred_jobs(
         });
         if let DeferredJobsStatus::Failed(rc) = status {
             return Err(format!(
-                "prewarm deferred jobs failed with deferred_rc={rc}"
+                "prewarm deferred or chronod jobs failed with rc={rc}"
             ));
         }
         if Instant::now() >= next_alive_check {
@@ -1238,12 +1312,10 @@ fn bounded_prewarm_final_check(serve_sock: &Path) {
     let start = Instant::now();
     let remaining = || PREWARM_FINAL_CHECK_MAX.saturating_sub(start.elapsed());
     while !remaining().is_zero() {
-        if crate::session::timed_get(serve_sock.to_owned(), "/health", remaining()).is_ok_and(
-            |body| {
-                serde_json::from_slice::<crate::session::ServeHealth>(&body)
-                    .is_ok_and(|health| health.frames_received >= 1)
-            },
-        ) {
+        if crate::session::timed_get(serve_sock, "/health", remaining()).is_ok_and(|body| {
+            serde_json::from_slice::<crate::session::ServeHealth>(&body)
+                .is_ok_and(|health| health.frames_received >= 1)
+        }) {
             return;
         }
         thread::sleep(PREWARM_FRAME_POLL.min(remaining()));
@@ -1284,28 +1356,46 @@ fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let settle_timeout_secs = prewarm_settle_secs(
-        &device_layout(&ctx.paths, &dev.udid).data_dir,
-        &ctx.env_vars,
-    );
+    let data = device_layout(&ctx.paths, &dev.udid).data_dir;
+    let capture = (!data.join(crate::template::MIGRATION_PLIST).is_file()).then_some((&dev, rt));
+    let settle_timeout_secs = prewarm_settle_secs(&data, &ctx.env_vars);
     let (record, _watch) = match boot_and_flush(ctx, rt, &dev, false, &mut |_| {}) {
         Ok(record) => record,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    finish_prewarm(ctx, &record, settle_timeout_secs)
+    finish_prewarm(ctx, &record, settle_timeout_secs, capture)
 }
 
 fn finish_prewarm(
     ctx: &SimctlContext,
     record: &SessionRecord,
     settle_timeout_secs: u64,
+    capture: Option<(&StoredDevice, &DiscoveredRuntime)>,
 ) -> SimctlOutcome {
-    if let Err(err) = wait_for_prewarm_settle(&ctx.paths, record, settle_timeout_secs)
+    let frozen = match wait_for_prewarm_settle(&ctx.paths, record, settle_timeout_secs)
         .and_then(|()| standby_device(&ctx.paths, record))
     {
-        return SimctlOutcome::err(1, rollback_boot(ctx, record, err));
+        Ok(frozen) => frozen,
+        Err(err) => return SimctlOutcome::err(1, rollback_boot(ctx, record, err)),
+    };
+    let mut result = touch_last_booted_at(ctx, &record.udid);
+    if let Some((dev, runtime)) = capture
+        && let Err(err) = crate::template::auto_capture(
+            &ctx.paths,
+            ctx.engine,
+            dev,
+            Some(runtime),
+            &ctx.env_vars,
+            Some(&frozen),
+        )
+    {
+        writeln!(
+            result.stderr,
+            "warning: golden template capture failed: {err}"
+        )
+        .ok();
     }
-    touch_last_booted_at(ctx, &record.udid)
+    result
 }
 
 fn exec_template(ctx: &SimctlContext, action: &TemplateAction) -> SimctlOutcome {
@@ -1387,16 +1477,7 @@ fn shutdown_all_devices(ctx: &SimctlContext, state: &LoadedState, standby: bool)
         if let Err(err) = shutdown_device(&ctx.paths, record) {
             return SimctlOutcome::err(1, err);
         }
-        let capture_engine = ContainerEngine::parse_name(&record.engine).unwrap_or(ctx.engine);
-        if let Err(err) = crate::template::maybe_auto_capture_template(
-            &ctx.paths,
-            capture_engine,
-            dev,
-            find_device_runtime(&state.runtimes, dev),
-            &ctx.env_vars,
-        ) {
-            writeln!(warnings, "warning: golden template capture failed: {err}").ok();
-        }
+        finish_shutdown(ctx, state, record, dev, &mut warnings);
     }
     let mut outcome = SimctlOutcome::ok_text(String::new());
     outcome.stderr = warnings;
@@ -1433,18 +1514,51 @@ fn exec_shutdown(ctx: &SimctlContext, selector: &str, standby: bool) -> SimctlOu
     if let Err(err) = shutdown_device(&ctx.paths, record) {
         return SimctlOutcome::err(1, err);
     }
-    let capture_engine = ContainerEngine::parse_name(&record.engine).unwrap_or(ctx.engine);
     let mut outcome = SimctlOutcome::ok_text(String::new());
+    finish_shutdown(ctx, &state, record, &dev, &mut outcome.stderr);
+    outcome
+}
+
+fn finish_shutdown(
+    ctx: &SimctlContext,
+    state: &LoadedState,
+    record: &SessionRecord,
+    dev: &StoredDevice,
+    warnings: &mut String,
+) {
+    let engine = ContainerEngine::parse_name(&record.engine).unwrap_or(ctx.engine);
+    let runtime = find_device_runtime(&state.runtimes, dev);
     if let Err(err) = crate::template::maybe_auto_capture_template(
         &ctx.paths,
-        capture_engine,
-        &dev,
-        find_device_runtime(&state.runtimes, &dev),
+        engine,
+        dev,
+        runtime,
         &ctx.env_vars,
     ) {
-        outcome.stderr = format!("warning: golden template capture failed: {err}\n");
+        writeln!(warnings, "warning: golden template capture failed: {err}").ok();
     }
-    outcome
+    // Prepare after capture, while the device is idle. Keep the boot-time
+    // fallback for clones, unclean stops and unavailable runtime images.
+    if engine == ContainerEngine::Docker
+        && let Some(rt) = runtime
+    {
+        let layout = device_layout(&ctx.paths, &dev.udid);
+        with_stopped_device(&layout, |data| {
+            let image = crate::session::resolve_detached_image(rt, &ctx.env_vars);
+            crate::icon_cache::prepare_docker(engine, data, &image, &mut |msg| {
+                writeln!(warnings, "warning: {msg}").ok();
+            });
+        });
+    }
+}
+
+fn with_stopped_device(layout: &crate::store::DeviceLayout, prepare: impl FnOnce(&Path)) {
+    // A new boot can win the lock after the session was removed.
+    if let Ok(Some(_guard)) = crate::template::try_device_lock(layout)
+        && matches!(layout.session_json.try_exists(), Ok(false))
+    {
+        prepare(&layout.data_dir);
+    }
 }
 
 const DEFAULT_BOOTSTATUS_TIMEOUT_SECS: u64 = 120;
@@ -1485,6 +1599,83 @@ fn bootstatus_frames(record: &SessionRecord) -> String {
         )
 }
 
+/// Arm before checking the marker so publication cannot fall between
+/// the existence check and the wait. Polling still covers lost events.
+fn home_watch(dir: &Path) -> Option<std::os::fd::OwnedFd> {
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    let fd = inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?;
+    let flags =
+        WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::ONLYDIR | WatchFlags::DONT_FOLLOW;
+    inotify::add_watch(&fd, dir, flags).ok()?;
+    Some(fd)
+}
+
+/// Directory changes only wake the caller. The marker and transport
+/// checks remain authoritative, including after queue overflow.
+fn home_changed(fd: &std::os::fd::OwnedFd, delay: Duration) -> Option<bool> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let mut fds = [PollFd::new(fd, PollFlags::IN)];
+    let timeout = Timespec::try_from(delay).ok()?;
+    if poll(&mut fds, Some(&timeout)).ok()? == 0 {
+        return Some(false);
+    }
+    let mut events = [0_u8; 4096];
+    rustix::io::read(fd, &mut events[..]).ok().map(|n| n > 0)
+}
+
+/// Report a Home confirmed without migration and failed deferred jobs once Home is ready.
+fn push_ready_warnings(phases: &serde_json::Value, warnings: &mut String) {
+    if phases
+        .pointer("/phases_ms/live_home_ms")
+        .is_some_and(serde_json::Value::is_number)
+    {
+        warnings
+            .push_str("xsim: warning: confirmed live SpringBoard Home without a migration plist\n");
+    }
+    if let DeferredJobsStatus::Failed(rc) = DeferredJobsStatus::from_phases(phases) {
+        push_fmt(
+            warnings,
+            format_args!("xsim: warning: deferred bootstrap exited with code {rc}\n"),
+        );
+    }
+}
+
+/// Contacts, location, the pasteboard and other services are registered just after Home. An app
+/// that asks earlier is told that they do not exist, so wait for them. Slow registration only warns.
+fn wait_for_late_services(phases_path: &Path, max: Duration, warnings: &mut String) {
+    let start = Instant::now();
+    loop {
+        let Some(phases) = fs::read(phases_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        else {
+            return;
+        };
+        let staged = phases
+            .get("deferred_jobs")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|jobs| !jobs.is_empty());
+        let pending =
+            staged && DeferredJobsStatus::from_phases(&phases) == DeferredJobsStatus::Pending;
+        let remaining = max.saturating_sub(start.elapsed());
+        if pending && !remaining.is_zero() {
+            thread::sleep(BOOTSTATUS_HOME_POLL.min(remaining));
+            continue;
+        }
+        push_ready_warnings(&phases, warnings);
+        if pending {
+            push_fmt(
+                warnings,
+                format_args!(
+                    "xsim: warning: Home is ready, but some services are not registered after {}s\n",
+                    max.as_secs()
+                ),
+            );
+        }
+        return;
+    }
+}
+
 fn wait_for_bootstatus_home(
     record: &SessionRecord,
     session_dir: &Path,
@@ -1494,38 +1685,30 @@ fn wait_for_bootstatus_home(
 ) -> Result<(), String> {
     let marker = session_dir.join("home-ready");
     let phases_path = session_dir.join("boot-phases.json");
+    let mut watch = home_watch(session_dir);
     let mut home_timeout = None;
     let mut last_check = start;
     loop {
         let ready = marker.is_file();
-        if (ready || home_timeout.is_none())
+        if home_timeout.is_none()
             && let Ok(bytes) = fs::read(&phases_path)
             && let Ok(phases) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(ms) = phases
+                .pointer("/phases_ms/home_wait_timeout_ms")
+                .and_then(serde_json::Value::as_number)
         {
-            if home_timeout.is_none()
-                && let Some(ms) = phases
-                    .pointer("/phases_ms/home_wait_timeout_ms")
-                    .and_then(serde_json::Value::as_number)
-            {
-                home_timeout = Some(ms.clone());
-                push_fmt(
-                    warnings,
-                    format_args!("xsim: warning: Home UI unseen after {ms}ms (boot-phases.json)\n"),
-                );
-            }
-            if ready
-                && let DeferredJobsStatus::Failed(rc) = DeferredJobsStatus::from_phases(&phases)
-            {
-                push_fmt(
-                    warnings,
-                    format_args!("xsim: warning: deferred bootstrap exited with code {rc}\n"),
-                );
-            }
-        }
-        if ready {
-            return Ok(());
+            home_timeout = Some(ms.clone());
+            push_fmt(
+                warnings,
+                format_args!("xsim: warning: Home UI unseen after {ms}ms (boot-phases.json)\n"),
+            );
         }
         let remaining = timeout.saturating_sub(start.elapsed());
+        if ready {
+            let max = BOOTSTATUS_SERVICES_MAX.min(remaining);
+            wait_for_late_services(&phases_path, max, warnings);
+            return Ok(());
+        }
         if remaining.is_zero() {
             let detail =
                 home_timeout.map_or_else(String::new, |ms| format!(", home_wait_timeout_ms={ms}"));
@@ -1543,7 +1726,15 @@ fn wait_for_bootstatus_home(
                 return Err(err);
             }
         }
-        thread::sleep(BOOTSTATUS_HOME_POLL.min(timeout.saturating_sub(start.elapsed())));
+        let delay = BOOTSTATUS_HOME_POLL.min(timeout.saturating_sub(start.elapsed()));
+        if watch
+            .as_ref()
+            .and_then(|fd| home_changed(fd, delay))
+            .is_none()
+        {
+            watch = None;
+            thread::sleep(delay.min(timeout.saturating_sub(start.elapsed())));
+        }
     }
 }
 
@@ -1648,9 +1839,10 @@ fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) ->
         Err(outcome) => return outcome.with_warnings(&warnings),
     };
     let layout = device_layout(&ctx.paths, &record.udid);
-    if let Err(err) =
-        wait_for_bootstatus_ready(&record, &layout.session_dir, start, timeout, &mut warnings)
-    {
+    let ready =
+        wait_for_bootstatus_ready(&record, &layout.session_dir, start, timeout, &mut warnings);
+    warnings.extend(crate::memory_kills::take_warning(&layout));
+    if let Err(err) = ready {
         let err = if watch.is_some() {
             rollback_boot(ctx, &record, err)
         } else {
@@ -1666,86 +1858,14 @@ fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) ->
     .with_warnings(&warnings)
 }
 
-fn exec_spawn(ctx: &SimctlContext, selector: &str, binary: &str, args: &[String]) -> SimctlOutcome {
-    let (_dev, record, _runtimes) = match resolve_booted_session(ctx, selector) {
-        Ok(tuple) => tuple,
-        Err(out) => return out,
-    };
-    let child_env = extract_simctl_child_env(&ctx.env_vars);
-    match spawn_in_device_with_env(&record, binary, args, &child_env) {
-        Ok((code, stdout, stderr)) => SimctlOutcome {
-            exit_code: code,
-            stdout,
-            stderr,
-            raw_stdout: None,
-        },
-        Err(err) => SimctlOutcome::err(1, err),
-    }
-}
-
-fn exec_launch(
-    ctx: &SimctlContext,
-    selector: &str,
-    bundle_id: &str,
-    args: &[String],
-) -> SimctlOutcome {
-    let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
-        Ok(tuple) => tuple,
-        Err(out) => return out,
-    };
-    let rt = find_device_runtime(&runtimes, &dev);
-    if let Some(appctl) = appctl_darwin_path(rt) {
-        let child_env = collect_simctl_child_env(&ctx.env_vars);
-        return exec_launch_via_appctl(&record, &appctl, bundle_id, args, &child_env);
-    }
-    let data_dir = device_layout(&ctx.paths, &dev.udid).data_dir;
-    let bundle = match find_app_bundle(rt, &data_dir, bundle_id) {
-        Ok(b) => b,
-        Err(err) => return SimctlOutcome::err(1, err),
-    };
-    let runtime_root = rt.map_or(data_dir.as_path(), |r| r.manifest.runtime_root.as_path());
-    match launch_app_in_device(&record, &bundle, runtime_root, args) {
-        Ok(pid) => SimctlOutcome::ok_text(format!("{bundle_id}: {pid}\n")),
-        Err(err) => SimctlOutcome::err(1, err),
-    }
-}
-
-fn collect_simctl_child_env(env_vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub(crate) fn collect_simctl_child_env(
+    env_vars: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     env_vars
         .iter()
         .filter(|(k, _)| k.starts_with("SIMCTL_CHILD_"))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
-}
-
-fn exec_launch_via_appctl(
-    record: &SessionRecord,
-    appctl: &str,
-    bundle_id: &str,
-    args: &[String],
-    child_env: &BTreeMap<String, String>,
-) -> SimctlOutcome {
-    let mut spawn_args = Vec::with_capacity(2 + args.len());
-    spawn_args.push("open".to_owned());
-    spawn_args.push(bundle_id.to_owned());
-    spawn_args.extend(args.iter().cloned());
-    match spawn_in_device_with_env(record, appctl, &spawn_args, child_env) {
-        Ok((0, stdout, stderr)) => match parse_appctl_pid(&stdout) {
-            Some(pid) => SimctlOutcome::ok_text(format!("{bundle_id}: {pid}\n")),
-            None => SimctlOutcome::err(
-                1,
-                format!(
-                    "simctl launch {bundle_id}: missing guest PID (`{}`) {}",
-                    stdout.trim(),
-                    stderr.trim()
-                ),
-            ),
-        },
-        Ok((code, stdout, stderr)) => {
-            appctl_failure_outcome(code, &format!("launch {bundle_id}"), &stdout, &stderr)
-        }
-        Err(err) => SimctlOutcome::err(1, err),
-    }
 }
 
 fn exec_terminate(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> SimctlOutcome {
@@ -1773,7 +1893,7 @@ fn exec_terminate(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> Simct
 pub(crate) fn offline_guard(
     ctx: &SimctlContext,
     dev: &StoredDevice,
-) -> Result<fs::File, SimctlOutcome> {
+) -> Result<FileLock, SimctlOutcome> {
     let guard = crate::snapshot::device_guard(ctx, dev, crate::snapshot::DeviceAccess::Offline)
         .map_err(|e| SimctlOutcome::err(1, e))?;
     let (_, _, state, _) = resolve_device_and_session(ctx, &dev.udid)
@@ -1788,12 +1908,29 @@ pub(crate) fn app_mutation_guard(
     ctx: &SimctlContext,
     dev: &StoredDevice,
     state: SessionState,
-) -> Result<fs::File, SimctlOutcome> {
+) -> Result<FileLock, SimctlOutcome> {
     if state == SessionState::Dead {
         return offline_guard(ctx, dev);
     }
     crate::snapshot::device_guard(ctx, dev, crate::snapshot::DeviceAccess::Shared)
         .map_err(|e| SimctlOutcome::err(1, e))
+}
+
+/// Unpack the app in a file, folder or web address for the processor of a device, without
+/// installing it.
+///
+/// # Errors
+/// Returns why the device does not exist, or why the app cannot run on it.
+pub fn prepare_app(
+    ctx: &SimctlContext,
+    selector: &str,
+    app_path: &Path,
+) -> Result<crate::ipa::PreparedInstallApp, String> {
+    let (dev, _, _, runtimes) =
+        resolve_device_and_session(ctx, selector).map_err(|(_, message)| message)?;
+    let arch = crate::ipa::target_arch(find_device_runtime(&runtimes, &dev));
+    crate::ipa::prepare_install_app(app_path, arch, &ctx.paths.state_dir.join("tmp"))
+        .map_err(|e| e.to_string())
 }
 
 fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlOutcome {
@@ -1855,7 +1992,9 @@ fn exec_install_booted(
     let args = ["install".to_owned(), darwin_app, bundle_id.clone()];
     let spawn_res =
         spawn_in_device_with_env(record, appctl, &args, &crate::session::install_child_env());
-    drop(crate::session::remove_dir_tree(&stage_dir, engine));
+    if crate::safe_path::reject_symlink_ancestors(data_dir, &stage_dir).is_ok() {
+        drop(crate::session::remove_dir_tree(&stage_dir, engine));
+    }
     match spawn_res {
         Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
         Ok((code, stdout, stderr)) => {
@@ -1917,7 +2056,7 @@ fn exec_get_app_container(
     ctx: &SimctlContext,
     selector: &str,
     bundle_id: &str,
-    kind: AppContainerKind,
+    kind: &AppContainerKind,
 ) -> SimctlOutcome {
     let (dev, maybe_rec, sess_state, runtimes) = match resolve_device_and_session(ctx, selector) {
         Ok(tuple) => tuple,
@@ -1941,11 +2080,12 @@ fn exec_get_app_container_booted(
     rt: Option<&DiscoveredRuntime>,
     appctl: &str,
     bundle_id: &str,
-    kind: AppContainerKind,
+    kind: &AppContainerKind,
 ) -> Option<SimctlOutcome> {
     let kind_str = match kind {
         AppContainerKind::App => "app",
         AppContainerKind::Data => "data",
+        AppContainerKind::Groups | AppContainerKind::Group(_) => return None,
     };
     let args = [
         "container".to_owned(),
@@ -1971,7 +2111,7 @@ fn exec_get_app_container_offline(
     rt: Option<&DiscoveredRuntime>,
     data_dir: &Path,
     bundle_id: &str,
-    kind: AppContainerKind,
+    kind: &AppContainerKind,
     engine: ContainerEngine,
 ) -> SimctlOutcome {
     let bundle = match find_app_bundle(rt, data_dir, bundle_id) {
@@ -1985,6 +2125,24 @@ fn exec_get_app_container_offline(
                 return SimctlOutcome::err(1, err);
             }
             bundle.data_dir
+        }
+        AppContainerKind::Groups => {
+            let mut lines = String::new();
+            for (name, path) in crate::app_groups::containers(data_dir, &bundle.app_dir) {
+                push_fmt(&mut lines, format_args!("{name}\t{}\n", path.display()));
+            }
+            return SimctlOutcome::ok_text(lines);
+        }
+        AppContainerKind::Group(name) => {
+            match crate::app_groups::containers(data_dir, &bundle.app_dir).remove(name) {
+                Some(path) => path,
+                None => {
+                    return SimctlOutcome::err(
+                        1,
+                        format!("`{bundle_id}` has no container for the app group `{name}`"),
+                    );
+                }
+            }
         }
     };
     SimctlOutcome::ok_text(format!("{}\n", target_path.display()))
@@ -2007,7 +2165,7 @@ pub(crate) fn appctl_darwin_path(rt: Option<&DiscoveredRuntime>) -> Option<Strin
     None
 }
 
-fn parse_appctl_pid(stdout: &str) -> Option<u32> {
+pub(crate) fn parse_appctl_pid(stdout: &str) -> Option<u32> {
     let marker = "pid=";
     let pos = stdout.find(marker)?;
     let after = stdout.get(pos + marker.len()..)?;
@@ -2060,45 +2218,35 @@ pub(crate) fn appctl_failure_outcome(
     )
 }
 
-fn exec_io(ctx: &SimctlContext, selector: &str, action: &IoAction) -> SimctlOutcome {
+fn exec_io(
+    ctx: &SimctlContext,
+    selector: &str,
+    action: &IoAction,
+    interactive: bool,
+) -> SimctlOutcome {
     let (_dev, record, _runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err(out) => return out,
     };
+    let socket = record.socket_dir.join("serve.sock");
     match action {
-        IoAction::Screenshot { output_path } => {
-            let sock = record.socket_dir.join("serve.sock");
-            match screenshot_device(&sock, output_path) {
-                Ok(Some(raw_bytes)) => SimctlOutcome {
-                    exit_code: EXIT_OK,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    raw_stdout: Some(raw_bytes),
-                },
-                Ok(None) => SimctlOutcome::ok_text(format!(
-                    "Wrote screenshot to: {}\n",
-                    output_path.display()
-                )),
-                Err(err) => SimctlOutcome::err(1, err),
-            }
-        }
+        IoAction::Screenshot {
+            output_path,
+            image_type,
+            mask,
+        } => crate::capture::screenshot(&socket, output_path, *image_type, *mask),
         IoAction::RecordVideo {
             output_path,
             force,
             duration_secs,
-        } => {
-            let sock = record.socket_dir.join("serve.sock");
-            let dur = duration_secs.map(Duration::from_secs);
-            match record_video_device(&sock, output_path, *force, dur) {
-                Ok(stats) => SimctlOutcome::ok_text(format!(
-                    "Wrote video to: {} (frames={}, bytes={})\n",
-                    output_path.display(),
-                    stats.frames_written,
-                    stats.bytes_written
-                )),
-                Err(err) => SimctlOutcome::err(1, err),
-            }
-        }
+            mask,
+        } => crate::capture::record_video(
+            &socket,
+            output_path,
+            *force,
+            (duration_secs.map(Duration::from_secs), *mask),
+            interactive,
+        ),
     }
 }
 
@@ -2275,7 +2423,13 @@ pub(crate) fn resolve_booted_session(
     let (dev, maybe_rec, sess_state, runtimes) =
         resolve_device_and_session(ctx, selector).map_err(|(c, m)| SimctlOutcome::err(c, m))?;
     match (sess_state, maybe_rec) {
-        (SessionState::Booted, Some(rec)) => Ok((dev, rec, runtimes)),
+        (SessionState::Booted, Some(rec)) => {
+            let layout = device_layout(&ctx.paths, &dev.udid);
+            if let Some(warning) = crate::memory_kills::take_warning(&layout) {
+                drop(std::io::stderr().write_all(warning.as_bytes()));
+            }
+            Ok((dev, rec, runtimes))
+        }
         (SessionState::Standby, _) => Err(SimctlOutcome::err(
             EXIT_INVALID_STATE,
             format!(
@@ -2354,6 +2508,7 @@ mod tests {
                 runtime_root: prep.join("RuntimeRoot"),
                 runtime_version: "26.5".to_owned(),
                 runtime_build: "23F77".to_owned(),
+                simulator_arch: xsim_runtime::guest_abi::AbiGuestArch::X86_64,
                 launchd_sim_sha256: None,
                 ro_hash_index_sha256: None,
                 coresim: CoreSimMeta {
@@ -2568,6 +2723,105 @@ mod tests {
     }
 
     #[test]
+    fn home_wakeup_is_a_hint_and_drains_pending_changes() {
+        let (root, _, rec) = selector_fixture();
+        let dir = &rec.session_dir;
+        fs::create_dir_all(dir).unwrap();
+        let watch = home_watch(dir).unwrap();
+        assert!(!home_changed(&watch, Duration::ZERO).unwrap());
+        fs::write(dir.join("unrelated"), b"").unwrap();
+        assert!(home_changed(&watch, Duration::ZERO).unwrap());
+        assert!(!dir.join("home-ready").exists());
+        assert!(!home_changed(&watch, Duration::ZERO).unwrap());
+        fs::rename(dir.join("unrelated"), dir.join("home-ready")).unwrap();
+        assert!(home_changed(&watch, Duration::ZERO).unwrap());
+        wait_for_bootstatus_home(
+            &rec,
+            dir,
+            Instant::now(),
+            Duration::ZERO,
+            &mut String::new(),
+        )
+        .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(home_watch(dir).is_none());
+    }
+
+    #[test]
+    fn bootstatus_waits_for_services_registered_after_home() {
+        let (root, _, rec) = selector_fixture();
+        let phases = rec.session_dir.join("boot-phases.json");
+        fs::create_dir_all(&rec.session_dir).unwrap();
+        fs::write(rec.session_dir.join("home-ready"), b"").unwrap();
+        fs::write(&phases, r#"{"phases_ms":{},"deferred_jobs":["geod"]}"#).unwrap();
+        let registration = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            fs::write(
+                phases.with_extension("tmp"),
+                r#"{"phases_ms":{"deferred_rc":0},"deferred_jobs":["geod"]}"#,
+            )
+            .unwrap();
+            fs::rename(phases.with_extension("tmp"), &phases).unwrap();
+        });
+        let (start, mut warnings) = (Instant::now(), String::new());
+        wait_for_bootstatus_home(
+            &rec,
+            &rec.session_dir,
+            start,
+            Duration::from_secs(10),
+            &mut warnings,
+        )
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert_eq!(warnings, "");
+        registration.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn late_services_warn_when_slow_or_failed_and_never_wait_without_jobs() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-late-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let phases = root.join("boot-phases.json");
+        let wait = |max| {
+            let (start, mut warnings) = (Instant::now(), String::new());
+            wait_for_late_services(&phases, max, &mut warnings);
+            (start.elapsed(), warnings)
+        };
+        let long = Duration::from_secs(30);
+        for json in [None, Some("{"), Some("{}"), Some(r#"{"deferred_jobs":[]}"#)] {
+            if let Some(json) = json {
+                fs::write(&phases, json).unwrap();
+            }
+            let (elapsed, warnings) = wait(long);
+            assert!(elapsed < Duration::from_secs(5), "{json:?}");
+            assert_eq!(warnings, "", "{json:?}");
+        }
+        fs::write(&phases, r#"{"deferred_jobs":["geod"]}"#).unwrap();
+        let (elapsed, warnings) = wait(Duration::from_millis(120));
+        assert!(elapsed >= Duration::from_millis(120));
+        assert!(
+            warnings.contains("some services are not registered"),
+            "{warnings}"
+        );
+        fs::write(
+            &phases,
+            r#"{"phases_ms":{"deferred_rc":124},"deferred_jobs":["geod"]}"#,
+        )
+        .unwrap();
+        let (elapsed, warnings) = wait(long);
+        assert!(elapsed < Duration::from_secs(5));
+        assert_eq!(
+            warnings,
+            "xsim: warning: deferred bootstrap exited with code 124\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn bootstatus_rejects_stalled_frames_and_reports_home_timeout_once() {
         let (root, mut ctx, rec) = selector_fixture();
         ctx.env_vars
@@ -2692,7 +2946,7 @@ mod tests {
     }
 
     #[test]
-    fn bootstatus_reports_ready_and_warns_only_for_failed_deferred_jobs() {
+    fn bootstatus_reports_ready_with_migration_and_deferred_job_warnings() {
         let (root, mut ctx, rec) = selector_fixture();
         ctx.env_vars
             .insert("XSIM_BOOTSTATUS_TIMEOUT_SECS".into(), u64::MAX.to_string());
@@ -2703,6 +2957,10 @@ mod tests {
             ("{", ""),
             (r#"{"phases_ms":{}}"#, ""),
             (r#"{"phases_ms":{"deferred_rc":0}}"#, ""),
+            (
+                r#"{"phases_ms":{"live_home_ms":150000}}"#,
+                "xsim: warning: confirmed live SpringBoard Home without a migration plist\n",
+            ),
             (
                 r#"{"phases_ms":{"deferred_rc":124}}"#,
                 "xsim: warning: deferred bootstrap exited with code 124\n",
@@ -2763,7 +3021,7 @@ mod tests {
         let (stop, server) = spawn_mock_serve_health(&root.join("serve.sock"));
         // Use distinct devices so a concurrent fork cannot inherit a previous
         // operation's device lock and turn a Booted result into Busy.
-        let erase = exec_erase(&ctx, &EraseTarget::Device(rec.udid.clone()));
+        let erase = exec_erase(&ctx, &EraseTarget::Devices(vec![rec.udid.clone()]));
         assert_eq!(erase.exit_code, EXIT_INVALID_STATE);
         assert_eq!(
             erase.stderr,
@@ -2808,7 +3066,7 @@ mod tests {
         std::os::unix::fs::symlink(&active, &link).unwrap();
         let guard = fs::File::open(&active).unwrap();
         guard.lock().unwrap();
-        let erase = exec_erase(&ctx, &EraseTarget::Device("second".to_owned()));
+        let erase = exec_erase(&ctx, &EraseTarget::Devices(vec!["second".to_owned()]));
         assert_eq!(erase.exit_code, 0, "{}", erase.stderr);
         assert!(!orphan.exists());
         assert!(active.exists());
@@ -2847,7 +3105,7 @@ mod tests {
             ),
         )?;
         fs::write(app.join("Host"), [])?;
-        let erase = exec_erase(&ctx, &EraseTarget::Device("second".into()));
+        let erase = exec_erase(&ctx, &EraseTarget::Devices(vec!["second".into()]));
         let delete = exec_delete(&ctx, &DeleteTarget::Device("third".into()));
         let install = exec_install(&ctx, "second", &app);
         for path in [&tombstone, &staging] {
@@ -2928,6 +3186,63 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_display_server_does_not_end_the_session() {
+        let (root, ctx, mut rec) = selector_fixture();
+        let mut serve = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        rec.serve_pid = Some(serve.id());
+        rec.serve_starttime = crate::session::read_proc_starttime(serve.id());
+        crate::store::save_session_record(&ctx.paths, &rec).unwrap();
+        let session_json = device_layout(&ctx.paths, &rec.udid).session_json;
+
+        // The socket gives no usable answer, but both processes run.
+        let (_, active, state, _) = resolve_device_and_session(&ctx, &rec.udid).unwrap();
+        assert_eq!((active.as_ref(), state), (Some(&rec), SessionState::Booted));
+        let boot = exec_boot(&ctx, &rec.udid, false, false);
+        assert_eq!(boot.exit_code, EXIT_INVALID_STATE, "{}", boot.stderr);
+        assert!(session_json.is_file());
+
+        // A server that says it is shutting down is not busy.
+        let sock = root.join("serve.sock");
+        let (stop, server) = spawn_mock_health_response(
+            &sock,
+            r#"{"ok":false,"frames_received":5,"input_connected":true}"#,
+        );
+        assert_eq!(inspect_session_state(&rec), SessionState::Dead);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+
+        // A server that crashed ends the session, even before its parent reaps it.
+        serve.kill().unwrap();
+        while crate::session::read_proc_starttime(serve.id()).is_some() {
+            thread::yield_now();
+        }
+        let (_, active, state, _) = resolve_device_and_session(&ctx, &rec.udid).unwrap();
+        assert_eq!((active, state), (None, SessionState::Dead));
+        assert!(!session_json.exists());
+        serve.wait().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_boot_ignores_invalid_unrelated_sessions() {
+        let (root, ctx, rec) = selector_fixture();
+        let other = device_layout(&ctx.paths, "third");
+        fs::create_dir_all(&other.session_dir).unwrap();
+        fs::write(other.session_json, "broken").unwrap();
+        let out = exec_boot(&ctx, "unknown", true, false);
+        assert_eq!(out.exit_code, EXIT_INVALID_DEVICE);
+        let (stop, server) = spawn_mock_serve_health(&rec.socket_dir.join("serve.sock"));
+        let out = exec_boot(&ctx, &rec.udid, true, false);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(out.exit_code, EXIT_INVALID_STATE, "{}", out.stderr);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn fleet_selectors_preserve_booted_name_and_error_semantics() {
         let (root, ctx, rec) = selector_fixture();
         let (stop, server) = spawn_mock_serve_health(&root.join("serve.sock"));
@@ -2977,7 +3292,7 @@ mod tests {
         assert!(del_twin.stderr.contains("third (iOS 26.4)"));
         assert!(marker.is_file());
 
-        let erase_twin = exec_erase(&ctx, &EraseTarget::Device("Twin".to_owned()));
+        let erase_twin = exec_erase(&ctx, &EraseTarget::Devices(vec!["Twin".to_owned()]));
         assert_eq!(erase_twin.exit_code, EXIT_INVALID_DEVICE);
         assert!(erase_twin.stderr.contains("second (iOS 26.5)"));
         assert!(erase_twin.stderr.contains("third (iOS 26.4)"));
@@ -2992,7 +3307,7 @@ mod tests {
         let del_booted = exec_delete(&ctx, &DeleteTarget::Device("booted".to_owned()));
         assert_eq!(del_booted.exit_code, EXIT_INVALID_STATE);
         assert!(del_booted.stderr.contains(&rec.udid));
-        let erase_booted = exec_erase(&ctx, &EraseTarget::Device("booted".to_owned()));
+        let erase_booted = exec_erase(&ctx, &EraseTarget::Devices(vec!["booted".to_owned()]));
         assert_eq!(erase_booted.exit_code, EXIT_INVALID_STATE);
         assert!(erase_booted.stderr.contains(&rec.udid));
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3033,7 +3348,7 @@ mod tests {
 
         // Unique UDID erase/delete and `delete all` succeed cleanly.
         assert_eq!(
-            exec_erase(&ctx, &EraseTarget::Device("second".to_owned())).exit_code,
+            exec_erase(&ctx, &EraseTarget::Devices(vec!["second".to_owned()])).exit_code,
             EXIT_OK
         );
         assert_eq!(exec_delete(&ctx, &DeleteTarget::All).exit_code, EXIT_OK);
@@ -3041,10 +3356,42 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn list(ctx: &SimctlContext, args: &[&str]) -> String {
+        let args = [&["list"], args].concat();
+        let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+        let listed = execute_simctl(&crate::parse_simctl_args(&args).unwrap(), ctx);
+        assert_eq!(listed.exit_code, EXIT_OK);
+        listed.stdout
+    }
+
+    #[test]
+    fn a_search_finds_names_identifiers_and_states_in_any_case() {
+        let (root, ctx, _) = selector_fixture();
+        let found = list(&ctx, &["devices", "tWIN"]);
+        let header = "== Devices ==\n-- com.apple.CoreSimulator.SimRuntime.iOS-26-5 --\n";
+        assert_eq!(found.lines().count(), 4, "{found}");
+        assert!(found.starts_with(header) && !found.contains("StandbyPhone"));
+        assert_eq!(list(&ctx, &["devices", "(SECOND)"]).lines().count(), 3);
+        assert_eq!(list(&ctx, &["devices", "nothing"]), header);
+        let booted: serde_json::Value =
+            serde_json::from_str(&list(&ctx, &["-j", "devices", "booted"])).unwrap();
+        let group = &booted["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-5"];
+        assert_eq!(
+            group,
+            &serde_json::json!([]),
+            "a runtime stays without a match"
+        );
+        assert_eq!(list(&ctx, &["devices", "shutdown"]).lines().count(), 5);
+        let everything = list(&ctx, &["twin"]);
+        assert!(everything.contains("== Device Types ==\n== Runtimes ==\n"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn assert_device_list_state(ctx: &SimctlContext, expected_state: &str) {
         let listed = execute_simctl(
             &SimctlCommand::List {
                 filter: ListFilter::Devices,
+                search: None,
                 available_only: false,
                 json: true,
             },
@@ -3111,6 +3458,8 @@ mod tests {
                 device: udid.clone(),
                 binary: "/usr/bin/true".to_owned(),
                 args: Vec::new(),
+                arch: None,
+                wait_for_debugger: false,
             },
         ] {
             let err_out = execute_simctl(&cmd, &ctx);
@@ -3165,7 +3514,7 @@ mod tests {
         let bad_push = execute_simctl(
             &SimctlCommand::Push {
                 device: udid.to_owned(),
-                bundle_id: "dev.test.App".to_owned(),
+                bundle_id: Some("dev.test.App".to_owned()),
                 payload_path: PathBuf::from("-"),
             },
             &SimctlContext {
@@ -3416,11 +3765,7 @@ mod tests {
         out
     }
 
-    fn invalidate_waiting_capture(
-        ctx: &SimctlContext,
-        dev: &StoredDevice,
-        invalidate: impl FnOnce(),
-    ) {
+    fn check_contended_capture(ctx: &SimctlContext, dev: &StoredDevice, invalidate: impl FnOnce()) {
         let templates = crate::template::templates_root(&ctx.paths);
         let key = crate::template::template_key_for_engine(
             &dev.runtime_identifier,
@@ -3429,40 +3774,27 @@ mod tests {
         );
         fs::create_dir_all(&templates).unwrap();
         let lock = templates.join(format!(".{key}.lock"));
-        thread::scope(|scope| {
-            let guard = fs::File::create(&lock).unwrap();
-            guard.lock().unwrap();
-            let worker = scope.spawn(|| {
-                crate::template::maybe_auto_capture_template(
-                    &ctx.paths,
-                    ctx.engine,
-                    dev,
-                    None,
-                    &ctx.env_vars,
-                )
-            });
-            // Both descriptors must be open: the worker passed its optimistic checks.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while fs::read_dir("/proc/self/fd")
-                .unwrap()
-                .flatten()
-                .filter_map(|entry| fs::read_link(entry.path()).ok())
-                .filter(|path| path == &lock)
-                .count()
-                < 2
-            {
-                assert!(!worker.is_finished() && Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(1));
-            }
-            invalidate();
-            drop(guard);
-            assert_eq!(worker.join().unwrap(), Ok(None));
-        });
+        let guard = fs::File::create(&lock).unwrap();
+        guard.lock().unwrap();
+        let capture = || {
+            crate::template::maybe_auto_capture_template(
+                &ctx.paths,
+                ctx.engine,
+                dev,
+                None,
+                &ctx.env_vars,
+            )
+        };
+        // A concurrent publisher must not stall shutdown.
+        assert_eq!(capture(), Ok(None));
+        invalidate();
+        guard.unlock().unwrap();
+        assert_eq!(capture(), Ok(None));
         assert!(!templates.join(key).exists());
     }
 
     #[test]
-    fn auto_capture_rechecks_device_after_waiting_for_exclusive_lock() {
+    fn auto_capture_skips_contention_and_ineligible_devices() {
         let root = PathBuf::from(format!(
             "/tmp/xsim-reboot-{}",
             generate_uuid_v4_upper().unwrap()
@@ -3478,7 +3810,7 @@ mod tests {
         for standby in [false, true] {
             record.standby = standby;
             fs::write(&freeze, if standby { "1" } else { "0" }).unwrap();
-            invalidate_waiting_capture(&ctx, dev, || {
+            check_contended_capture(&ctx, dev, || {
                 crate::store::save_session_record(&ctx.paths, &record).unwrap();
             });
             fs::remove_file(&layout.session_json).unwrap();
@@ -3492,10 +3824,10 @@ mod tests {
             layout.session_dir.join("boot-phases.json"),
         ] {
             let contents = fs::read(&path).unwrap();
-            invalidate_waiting_capture(&ctx, dev, || fs::remove_file(&path).unwrap());
+            check_contended_capture(&ctx, dev, || fs::remove_file(&path).unwrap());
             fs::write(path, contents).unwrap();
         }
-        invalidate_waiting_capture(&ctx, dev, || {
+        check_contended_capture(&ctx, dev, || {
             fs::create_dir_all(
                 layout
                     .data_dir
@@ -3503,6 +3835,32 @@ mod tests {
             )
             .unwrap();
         });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prepare_only_after_shutdown_skips_busy_or_restarted_devices() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-idle-icons-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let ctx = setup_template_exec_ctx(&root);
+        let record = migrated_session(&ctx, &root);
+        let layout = device_layout(&ctx.paths, &record.udid);
+        let mut calls = 0;
+        let mut prepare = |data: &Path| {
+            assert_eq!(data, layout.data_dir);
+            assert!(crate::template::try_device_lock(&layout).unwrap().is_none());
+            calls += 1;
+        };
+        let busy = crate::template::try_device_lock(&layout).unwrap().unwrap();
+        with_stopped_device(&layout, &mut prepare);
+        drop(busy);
+        fs::write(&layout.session_json, b"new session").unwrap();
+        with_stopped_device(&layout, &mut prepare);
+        fs::remove_file(&layout.session_json).unwrap();
+        with_stopped_device(&layout, &mut prepare);
+        assert_eq!(calls, 1);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3596,6 +3954,92 @@ mod tests {
     }
 
     #[test]
+    fn prewarm_capture_rejects_partial_freeze_thaw_and_replaced_sessions() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-capture-guards-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let ctx = setup_template_exec_ctx(&root);
+        let mut record = migrated_session(&ctx, &root);
+        record.engine = ctx.engine.as_str().to_owned();
+        record.standby = true;
+        let freeze = root.join("cgroup.freeze");
+        fs::write(&freeze, "1").unwrap();
+        record.cgroup_freeze_path = Some(freeze);
+        let (runtimes, set) = load_inventory(&ctx.paths).unwrap();
+        let dev = set.devices.first().unwrap();
+        let rt = find_device_runtime(&runtimes, dev).unwrap();
+        let capture = || {
+            crate::template::auto_capture(
+                &ctx.paths,
+                ctx.engine,
+                dev,
+                Some(rt),
+                &ctx.env_vars,
+                Some(&record),
+            )
+        };
+        crate::store::save_session_record(&ctx.paths, &record).unwrap();
+        let events = root.join("cgroup.events");
+        fs::write(&events, "frozen 0").unwrap();
+        assert_eq!(capture(), Ok(None));
+        fs::write(&events, "frozen 1").unwrap();
+        let thaw = fs::File::open(&record.session_dir).unwrap();
+        thaw.lock_shared().unwrap();
+        assert_eq!(capture(), Ok(None));
+        drop(thaw);
+        let replacement = SessionRecord {
+            standby: false,
+            ..record.clone()
+        };
+        crate::store::save_session_record(&ctx.paths, &replacement).unwrap();
+        assert_eq!(capture(), Ok(None));
+        assert_eq!(
+            crate::template::list_templates(&ctx.paths).unwrap().len(),
+            0
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prewarm_captures_only_a_settled_frozen_first_boot() {
+        let root = PathBuf::from(format!(
+            "/tmp/xsim-prewarm-capture-{}",
+            generate_uuid_v4_upper().unwrap()
+        ));
+        let ctx = setup_template_exec_ctx(&root);
+        let mut record = migrated_session(&ctx, &root);
+        record.engine = ctx.engine.as_str().to_owned();
+        let freeze = root.join("cgroup.freeze");
+        fs::write(&freeze, "0").unwrap();
+        fs::write(root.join("cgroup.events"), "frozen 1").unwrap();
+        record.cgroup_freeze_path = Some(freeze);
+        let (runtimes, set) = load_inventory(&ctx.paths).unwrap();
+        let dev = set.devices.first().unwrap();
+        let rt = find_device_runtime(&runtimes, dev).unwrap();
+        let (stop, server) = spawn_mock_serve_health(&record.socket_dir.join("serve.sock"));
+        let templates = || crate::template::list_templates(&ctx.paths).unwrap();
+        for fresh in [false, true, true] {
+            let out = finish_prewarm(&ctx, &record, 1, fresh.then_some((dev, rt)));
+            assert_eq!(out.exit_code, EXIT_OK, "{}", out.stderr);
+            assert_eq!(out.stderr, "");
+            assert_eq!(templates().len(), usize::from(fresh));
+            assert!(
+                load_session_record(&ctx.paths, &dev.udid)
+                    .unwrap()
+                    .unwrap()
+                    .standby
+            );
+        }
+        let entry = templates().pop().unwrap();
+        assert_eq!(entry.engine.as_deref(), Some("docker"));
+        assert_eq!(entry.source_udid, dev.udid);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn prewarm_standby_failure_removes_the_new_session() {
         let (root, ctx, mut rec) = selector_fixture();
         rec.engine = "/bin/false".to_owned();
@@ -3611,7 +4055,7 @@ mod tests {
         .unwrap();
         crate::store::save_session_record(&ctx.paths, &rec).unwrap();
         let (stop, server) = spawn_mock_serve_health(&rec.socket_dir.join("serve.sock"));
-        let result = finish_prewarm(&ctx, &rec, 1);
+        let result = finish_prewarm(&ctx, &rec, 1, None);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         server.join().unwrap();
         assert_eq!(result.exit_code, 1);
@@ -3749,6 +4193,10 @@ mod prewarm_settle_tests {
         for (json, expected) in [
             (r#"{"phases_ms":{"deferred_rc":0}}"#, Settled),
             (r#"{"deferred_jobs":[]}"#, Settled),
+            (
+                r#"{"phases_ms":{"chronod_rc":9,"deferred_rc":0}}"#,
+                Failed(9),
+            ),
             (r#"{"phases_ms":{"deferred_rc":1}}"#, Failed(1)),
             (
                 r#"{"phases_ms":{"deferred_rc":-9},"deferred_jobs":[]}"#,
@@ -3782,7 +4230,7 @@ mod prewarm_settle_tests {
         .unwrap();
         let wait = |timeout| wait_for_deferred_jobs(&phases, &record, timeout).unwrap_err();
         fs::write(&phases, r#"{"phases_ms":{"deferred_rc":7}}"#).unwrap();
-        assert!(wait(Duration::from_secs(1)).contains("deferred_rc=7"));
+        assert!(wait(Duration::from_secs(1)).contains("rc=7"));
         fs::write(&phases, r#"{"deferred_jobs":["pending"]}"#).unwrap();
         assert!(wait(Duration::ZERO).contains("timed out"));
         assert!(wait(Duration::from_secs(2)).contains("exited"));
@@ -3934,8 +4382,6 @@ mod prewarm_settle_tests {
 
     #[test]
     fn reconcile_session_stops_and_removes_orphan_container_before_deleting_session_json() {
-        use std::os::unix::fs::PermissionsExt;
-
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -3964,7 +4410,7 @@ mod prewarm_settle_tests {
             ),
         )
         .unwrap();
-        fs::set_permissions(&mock_engine, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_engine).unwrap();
 
         let rec = SessionRecord {
             udid: udid.to_owned(),

@@ -393,9 +393,14 @@ pub type DecodedReq = (MvhReq, Option<OwnedFd>, Vec<u8>);
 ///
 /// # Errors
 /// Returns `io::Error` on socket failure, malformed header magic/length, or truncated ancillary data.
+///
+/// A read timeout before the first byte is returned as is. Once a request has begun, a read timeout
+/// only checks `stopped`: a busy machine can pause the sender between two parts of a request for
+/// seconds, and closing the connection would destroy every GPU object it owns.
 pub fn recv_req_into(
     stream: &mut UnixStream,
     payload: &mut Vec<u8>,
+    stopped: &dyn Fn() -> bool,
 ) -> io::Result<Option<(MvhReq, Option<OwnedFd>)>> {
     let mut hdr_buf = [0u8; REQ_SIZE];
     let (first_n, msg_flags, mut owned_fds) = recv_hdr_and_fds(stream, &mut hdr_buf)?;
@@ -420,7 +425,7 @@ pub fn recv_req_into(
     if let Some(rest) = hdr_buf.get_mut(first_n..)
         && !rest.is_empty()
     {
-        read_exact_mid_frame(stream, rest)?;
+        read_exact_mid_frame(stream, rest, stopped)?;
     }
 
     let req = MvhReq::decode(&hdr_buf);
@@ -452,7 +457,7 @@ pub fn recv_req_into(
 
     payload.resize(req.payload_len as usize, 0);
     if !payload.is_empty() {
-        read_exact_mid_frame(stream, payload)?;
+        read_exact_mid_frame(stream, payload, stopped)?;
     }
     Ok(Some((req, first_fd)))
 }
@@ -465,23 +470,41 @@ pub fn recv_req_into(
 #[cfg(test)]
 pub fn recv_req(stream: &mut UnixStream) -> io::Result<Option<DecodedReq>> {
     let mut payload = Vec::new();
-    match recv_req_into(stream, &mut payload)? {
+    match recv_req_into(stream, &mut payload, &|| false)? {
         Some((req, fd)) => Ok(Some((req, fd, payload))),
         None => Ok(None),
     }
 }
 
-fn read_exact_mid_frame(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<()> {
-    stream.read_exact(buf).map_err(|err| {
-        if matches!(
-            err.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-        ) {
-            io::Error::other(format!("timed out reading remaining request bytes: {err}"))
-        } else {
-            err
+fn read_exact_mid_frame(
+    stream: &mut UnixStream,
+    mut buf: &mut [u8],
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    while !buf.is_empty() {
+        match stream.read(buf) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "client closed the connection inside a request",
+                ));
+            }
+            Ok(n) => buf = buf.get_mut(n..).unwrap_or_default(),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if stopped() {
+                    return Err(io::Error::other("server stopped inside a request"));
+                }
+            }
+            Err(err) => return Err(err),
         }
-    })
+    }
+    Ok(())
 }
 
 /// Write an `MvhResp` header, optional `SCM_RIGHTS` fd, and optional payload bytes to `stream`.
@@ -1025,6 +1048,7 @@ pub(crate) fn send_req_with_fds(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{thread, time::Duration};
 
     #[test]
     fn mvh_req_resp_codec_roundtrip() {
@@ -1073,7 +1097,7 @@ mod tests {
     fn unix_stream_large_resp_payload_up_to_64_mib() {
         let (mut tx, mut rx) = UnixStream::pair().expect("pair");
         let payload = vec![0xab_u8; MAX_RESP_PAYLOAD];
-        let writer = std::thread::spawn(move || {
+        let writer = thread::spawn(move || {
             let payload_len = u32::try_from(payload.len()).expect("payload fits u32");
             let resp = MvhResp::ok_payload(7, 9, payload_len);
             send_resp(&mut rx, &resp, &payload).expect("send 64 MiB response");
@@ -1147,6 +1171,60 @@ mod tests {
 
         drop(tx);
         assert!(recv_req(&mut rx).expect("clean EOF").is_none());
+    }
+
+    #[test]
+    fn request_survives_pauses_longer_than_the_read_timeout() {
+        let (mut tx, mut rx) = UnixStream::pair().expect("pair");
+        rx.set_read_timeout(Some(Duration::from_millis(5)))
+            .expect("timeout");
+        let req = MvhReq {
+            magic: MVH_MAGIC,
+            op: OP_REPLACE_REGION,
+            process_ref: 1,
+            arg0: 0,
+            arg1: 0,
+            arg2: 0,
+            flags: 0,
+            payload_len: 8,
+        };
+        let sender = thread::spawn(move || {
+            let header = req.encode();
+            let (first, second) = header.split_at(REQ_SIZE / 2);
+            for part in [first, second, b"abcd", b"efgh"] {
+                tx.write_all(part).expect("write");
+                thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let (_, _, payload) = loop {
+            match recv_req(&mut rx) {
+                Err(idle) if idle.kind() == io::ErrorKind::WouldBlock => {} // sender not started yet
+                received => break received.expect("recv").expect("request"),
+            }
+        };
+        assert_eq!(payload, b"abcdefgh");
+        sender.join().expect("sender");
+        assert!(recv_req(&mut rx).expect("clean EOF").is_none());
+    }
+
+    #[test]
+    fn unfinished_request_ends_on_stop_or_disconnect() {
+        let (mut tx, mut rx) = UnixStream::pair().expect("pair");
+        rx.set_read_timeout(Some(Duration::from_millis(5)))
+            .expect("timeout");
+        assert_eq!(
+            recv_req(&mut rx).expect_err("idle").kind(),
+            io::ErrorKind::WouldBlock
+        );
+        tx.write_all(&[0; REQ_SIZE / 2]).expect("write");
+        let stopped = recv_req_into(&mut rx, &mut Vec::new(), &|| true).expect_err("stopped");
+        assert_eq!(stopped.kind(), io::ErrorKind::Other);
+        tx.write_all(&[0; REQ_SIZE / 2]).expect("write");
+        drop(tx);
+        assert_eq!(
+            recv_req(&mut rx).expect_err("disconnect").kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

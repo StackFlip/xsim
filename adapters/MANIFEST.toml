@@ -5,7 +5,7 @@ milestone = "v1-dev"
 [[files]]
 path = "display/a11y_host_sim.c"
 group = "display"
-sha256 = "101fc18ed2d1229c89b25b38dad179847bf0d993b8d314f64d8f8930146e5474"
+sha256 = "af08e38b0da6b580c06948dd5ef6fa2070477588f1be419a44a8838f6187f77c"
 
 [[files]]
 path = "display/apple_image.h"
@@ -20,7 +20,7 @@ sha256 = "5b81bda0eae2a40d5e08f1dc19e280c7bf3bda17076d4c2fd3d6344c21218ea4"
 [[files]]
 path = "display/audio_host_sim.c"
 group = "display"
-sha256 = "9508eb364da23304b10696fd61dd438c8f286fa74464efdec8b23d821e342219"
+sha256 = "0d81b3b234b48b60843bd51c87980fbd00680ef7b1ebfd97d918a0b80705d3ec"
 
 [[files]]
 path = "display/bootstrap_host.c"
@@ -43,9 +43,14 @@ group = "display"
 sha256 = "e36a3a9dc404ddebb22e34e968e048d5b8856d390259ea42c10f0651f3000fe9"
 
 [[files]]
+path = "display/bootstrap_retry.h"
+group = "display"
+sha256 = "b11d515315f750ecb3e84b24fd18f4606f0ae4c3b424daeb7646ecfb24db4b3d"
+
+[[files]]
 path = "display/ca_software_compat.c"
 group = "display"
-sha256 = "d4b52d3f916316e16d6af603d139e96a0e5d236d097bcb2f974a2a8a3edea1a6"
+sha256 = "330ad5092fa7aece1b71cd673dbb5dbdc71db7d1695ac18d2fb4bdf3cfbd5635"
 
 [[files]]
 path = "display/frame_sha256.h"
@@ -53,9 +58,14 @@ group = "display"
 sha256 = "8be358293e559912c65f12eacc3692b32661ed1df02aafa753aa7af126cc7294"
 
 [[files]]
+path = "display/gpud_present.h"
+group = "display"
+sha256 = "5d5545eb8562b204cdedb7ba8d81f1c0dd1c4181a90f0dea210bb160789f69e5"
+
+[[files]]
 path = "display/hid_host_compat.c"
 group = "display"
-sha256 = "0206650ae564e67e0e138f308bff3cd649f8dcde490bbef6ea7a19b3b64c7cf7"
+sha256 = "d6059435a6ee94236a10347e5ccc8e7a371e0bef4552918d4c73293213e4a926"
 
 [[files]]
 path = "display/hid_host_compat.h"
@@ -70,7 +80,7 @@ sha256 = "544dca33bbe07a9f1e7c6ca6e4a12c5e119b5334c60c3f7bb50417e8561d178e"
 [[files]]
 path = "display/indigo_input_bridge.c"
 group = "display"
-sha256 = "f336a7b818f9ba63d97fe447fbca7ac59980a3fa9af6e8f2688c2ba38aeb079f"
+sha256 = "c721d94816841aaa0cc8960f1c201602aed265d3467a05fa628e006841d50f65"
 
 [[files]]
 path = "display/indigo_wire.h"
@@ -78,9 +88,14 @@ group = "display"
 sha256 = "2aea0b86a2a64eea64ee508335aff1a864495376577676792ed893e1c05f82d3"
 
 [[files]]
+path = "display/input_client_sim.m"
+group = "display"
+sha256 = "28f726159b3d01355cf3809e4ede0e80c7f02b6071c7f6ef7e9df3364d107e2f"
+
+[[files]]
 path = "display/input_protocol.h"
 group = "display"
-sha256 = "b1084845f97039e47bc2375943dfc352533bad28622912db5e428943ff6420e8"
+sha256 = "53ec49239ecce58c7139e148511ec6f4d3c7867669613d9b7aa542812ae5bdc3"
 
 [[files]]
 path = "display/iosurface_cpu.h"
@@ -105,7 +120,7 @@ sha256 = "7fc3b702a4e187d742d1aee42fae1ae75bbe170473b0b866a1932df51b1af800"
 [[files]]
 path = "display/iosurface_host_compat.c"
 group = "display"
-sha256 = "0cfe73a7bbd53dc19064a74b7607d7cdf3cdce0b27958c1d10a3acff89a4e449"
+sha256 = "63a9539a222e812da72ebe9e1fd750c98c87a66f8f74b737f35bc17545dc5af8"
 
 [[files]]
 path = "display/iosurface_host_compat.h"
@@ -115,12 +130,12 @@ sha256 = "8b3e52dfbd8cdc77a6b73eb1cfee733532ef8814e81ab4df9fd962e52a77ea59"
 [[files]]
 path = "display/iosurface_model.h"
 group = "display"
-sha256 = "4ef447db9048acfbbdcbbbfdaef91a7e52077e0b29c5efacc8dc78e041d02e4d"
+sha256 = "7b6f64dbc3b9ae645ea4446a5c247b3dc31c5c6e09c7dd7105b939e2101f784d"
 
 [[files]]
 path = "display/iosurface_model_test.c"
 group = "display"
-sha256 = "9d3c6c38b3e5c38aabe2c50322f83cfdb8d47c35becc924ab671ed1cbd922697"
+sha256 = "375dea0a48c2db98566323f93123cfc0449f31038ea84a837edb1a76443d6872"
 
 [[files]]
 path = "display/iosurface_osserialize.h"
@@ -130,12 +145,12 @@ sha256 = "76179a69f8ae1de996d4d0164d409954628b54a8c303c459e052bd25feaefc84"
 [[files]]
 path = "display/iosurface_remote_server.c"
 group = "display"
-sha256 = "60bb9006317703b995eeec11f3aa4ee87561489ad182e55ab0953089bec2df49"
+sha256 = "64101762098bdd6b1ffe6d9e1aa3ab9c1ce4ead65c02ccc32b21b887cb52e44c"
 
 [[files]]
 path = "display/metal_host_compat.c"
 group = "display"
-sha256 = "0c0207d28fd7b1df5ac34e98235d4dd9797953e5439882f171e552dde09c231f"
+sha256 = "bb5fe6f6a3de071172e3f9f6a2763e37532390b2df5c2787ed7a7bcf2ff73ea0"
 
 [[files]]
 path = "display/metal_host_compat.h"
@@ -145,7 +160,7 @@ sha256 = "8b6e5efe4342954421393934177760b710f67935f2eaa8a689e2bbc1eae7f179"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "e0b40152118778a3d99fef5768284c202d9f23c72619272ae0e7f1d47272394e"
+sha256 = "7026ecf158900c11d9a53a4bf324d38dd2f452042a7ee1ceb1d24b0ff6443c73"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"
@@ -155,7 +170,7 @@ sha256 = "d1f799584ec33603a740824aa4988537e101b2f3811eabf8ebde52b9be34d513"
 [[files]]
 path = "display/net_proxy_sim.c"
 group = "display"
-sha256 = "759d3e11ae465e737b6dc3003a81040c45d621a3dadfceb088766ca6f8d3f236"
+sha256 = "63a043f6e8f064eafe6918a0439e405ed82da6633d6b319ad00c82f938454a0d"
 
 [[files]]
 path = "display/protocol.h"
@@ -165,7 +180,27 @@ sha256 = "99e0f07d672b2cf7ff27067eaf3c709ed5843598babdc1b10290ee857660f5ed"
 [[files]]
 path = "display/runtime_host_init.c"
 group = "display"
-sha256 = "acf1d69ae35de60e03ce77d95b6032ebdcc7cf84e7c28da7063da555130128c3"
+sha256 = "b98239c2f686006fc9f2fd4981bdc52773f3b2f593abac4e6bd3b04aeeeb23b6"
+
+[[files]]
+path = "display/screen_client_sim.m"
+group = "display"
+sha256 = "5cf289d188e2ee80593cdba418fae2eb98cff6936524fd2b4b53a2fc00c3547c"
+
+[[files]]
+path = "display/screen_protocol.h"
+group = "display"
+sha256 = "71c1b300be350fa5f145720a151d9ce032bfa66d1b952a409e73fdcc81df44fa"
+
+[[files]]
+path = "display/screen_server.c"
+group = "display"
+sha256 = "d36e2760183b31734f27c31dd54fb2f9301919cad58b6101778c80794a131c4d"
+
+[[files]]
+path = "display/sfb_boot_pace.h"
+group = "display"
+sha256 = "fae78238a95a7b08d220efe9713dbb09d820a60409ebb18a242d4643bb767e20"
 
 [[files]]
 path = "display/sfb_fence_compat.c"
@@ -175,12 +210,12 @@ sha256 = "54d3469aef301a71ab9d75b1f0c7ef8c1b10d270bf3a3439e47b9cbaee7d9bcb"
 [[files]]
 path = "display/sfb_listener.c"
 group = "display"
-sha256 = "a78af273c885afaa92cfda84e9d42c8c4ea879f0420f95b78eb02d3ddbf96d51"
+sha256 = "e3ea4cf8591dbb3edbd163c4b79c7e1025e9c2e223f52bc7608905c7efc8fdd9"
 
 [[files]]
 path = "display/spawn_stdio_sim.c"
 group = "display"
-sha256 = "fc2d7bdebe2d4a796286d73fb1d60ca35c118efb5c1f8670bcc59a1e3947e7fc"
+sha256 = "0c135ad75efd23747b1b6a77271643e82670c0f7f66fbf53ec07ba19acdae566"
 
 [[files]]
 path = "display/ulock_compat.c"
@@ -195,7 +230,7 @@ sha256 = "3282cf4032e5bfc9c6a10aa7c24828e6e147d8dc6b2183c3b63c6eede6c4e9c3"
 [[files]]
 path = "display/web_inspector_sim.c"
 group = "display"
-sha256 = "322cddbb2699de70fe4918ba812df20832087d70457d0dd977509da22453b2f1"
+sha256 = "3a9d5a86fd8ae91ab65c8ec06cf28e5b5d257200edc9b835f7c126072ca10455"
 
 [[files]]
 path = "display/xcuitest_bridge_sim.c"
@@ -215,17 +250,22 @@ sha256 = "da7ce773200f99fb62ecb6899160d25f2dbac1c9a9d83f17fa521a9e7f1c6808"
 [[files]]
 path = "kernel/bootstrap_host_rendezvous.c"
 group = "kernel"
-sha256 = "933b713d7d45d3c73ccb156fa27a590495c7d6c126f8cbdab5d4b5a0e8bd1775"
+sha256 = "7e3e52152a9158cd5d531542a9a39cce419ce2f28a6cdb90c1c46aad15d394a3"
+
+[[files]]
+path = "kernel/bootstrap_launch_timeout.h"
+group = "kernel"
+sha256 = "a80f09c7eb120df6869de365e81ffb3d631186c40e2e59b342ab8033da4c1477"
 
 [[files]]
 path = "kernel/bootstrap_numeric_exec.c"
 group = "kernel"
-sha256 = "dc4eebaf9090ef2842aaf09572c4fb10c0d2ec0ebdde3c2a0b140cc8fe7a2bbb"
+sha256 = "76cbb8e6e8045e9c0e5917bf0253bce13393066cf2e6cf408d44b8c3e3248972"
 
 [[files]]
 path = "kernel/bootstrap_runtime_launch.c"
 group = "kernel"
-sha256 = "c4bd5ada51478001ccfd88ca67ab75ee4b15e7fa2ec5af4a45766b74ff366dfb"
+sha256 = "98c7fa4c78d69c2811e82daea52c7ed8a1ba04d214b6eb1751f3440ed1c170d4"
 
 [[files]]
 path = "kernel/bootstrap_runtime_launch_gate.h"
@@ -245,7 +285,7 @@ sha256 = "14115a3cfac9410107b38e69aeed0638b20a5817fcab445bcf6a19cc63395a93"
 [[files]]
 path = "kernel/bootstrap_spawn_interpose.c"
 group = "kernel"
-sha256 = "89f35c66e801dc0dec7ade38f213f499786a90377f3e939ebd2d87373945e127"
+sha256 = "925d63e6bd08216bd33a19e92080f7ed0eee4f73ded90a2e2f686feeb2f6909f"
 
 [[files]]
 path = "kernel/bootstrap_trace.c"
@@ -265,7 +305,7 @@ sha256 = "b07f579374f00bf7f7bdeb0109db4817c8b35a616792cd00a24ffcd78648d8f9"
 [[files]]
 path = "kernel/filesystem_enumeration_bridge.c"
 group = "kernel"
-sha256 = "c9dcceec2562fc14299705c263c3f319ab0c1f28ee42f45ebf2aef780f762a04"
+sha256 = "066591b23afc726382fd30cda337aeb3286a42e5c54f84a2525c67d6878b9e78"
 
 [[files]]
 path = "kernel/filesystem_private_dispatch.h"
@@ -275,17 +315,22 @@ sha256 = "1a9cdbf43b15bdbcf7510078c5ff86f1e9ee6f42615f638ce223924fa352f5c4"
 [[files]]
 path = "kernel/iokit_power_bridge.c"
 group = "kernel"
-sha256 = "0679c9253e76f40f416a598eba9aa42fac8e64571bc7af75c73d7341463e35e7"
+sha256 = "dc1fe46cbf06d75da094adb73cfac8a81eb1073d9ebb097e0f6d33ad65fd8cae"
 
 [[files]]
 path = "kernel/iokit_power_bridge.h"
 group = "kernel"
-sha256 = "ed41f053a7970c2156788b3eb30bd18a4b8e970dc45c8d15af2746cc72b055ce"
+sha256 = "772cd968db9dedef5cbb34d9215bce3a6faa41fe02e95d1fe9d7925b75676acc"
+
+[[files]]
+path = "kernel/realpath_fast_sim.c"
+group = "kernel"
+sha256 = "b97b93ace956e5d6d05367d30db0d0d89a47cb6b03671a25d62d3b2ac8f0c33c"
 
 [[files]]
 path = "kernel/sim_kernel_init.c"
 group = "kernel"
-sha256 = "9d20f38bc80bfb1067a8aea5bc82e33c0053c9fe9ab29b566f48b2765c005f15"
+sha256 = "02c2d0b1d3fdff1efb931aade41d72f8c9764ed5acac9b4ee15dcab4c933bde9"
 
 [[files]]
 path = "kernel/xpc_shmem.c"
@@ -305,7 +350,7 @@ sha256 = "947ab04b5fa6334d0934ed64771ff5d83584a0d477977d2a16e38e63ef137ccc"
 [[files]]
 path = "kernel/xpc_shmem_wire.c"
 group = "kernel"
-sha256 = "6d594a159f30c72c6dbed7179ada527a693841193d65aac891657f6370278f4b"
+sha256 = "cbd65a2f7e24c0d229d85b22f72892e6c5eedaeb9e4f5b87c7dab7bebec5a28f"
 
 [[files]]
 path = "kernel/xpc_string_wire.c"

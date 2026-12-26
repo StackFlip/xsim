@@ -427,7 +427,8 @@ static void *worker(void *context)
 static bool is_app_executable(void)
 {
     const char *name = getprogname();
-    if (!name || !strcmp(name, "SpringBoard") || strstr(name, "WebContent")) return false;
+    if (!name || !strcmp(name, "SpringBoard") || !strcmp(name, "PosterBoard") ||
+        !strcmp(name, "WidgetRenderer_Default") || strstr(name, "WebContent")) return false;
     int (*executable)(char *, uint32_t *) = SYMBOL("_NSGetExecutablePath");
     char path[1024];
     uint32_t size = sizeof(path);

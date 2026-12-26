@@ -32,6 +32,9 @@ MACHO_CPU_X86_64 = 0x01000007
 MACHO_CPU_ARM64 = 0x0100000C
 SUPPORTED_MACHO_CPUS = frozenset({MACHO_CPU_X86_64, MACHO_CPU_ARM64})
 
+# `platform.machine()` names of the machines that build adapters.
+MACHINE_ARCHES = {"x86_64": "x86_64", "aarch64": "arm64"}
+
 
 @dataclass(frozen=True)
 class ArchSpec:
@@ -44,6 +47,7 @@ class ArchSpec:
     ios_sim_target: str
     tapi_sim_target: str
     elf_machine: int
+    elf_target: str
     page_size: int
     metal_server_cflags: tuple[str, ...]
 
@@ -83,6 +87,7 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         ios_sim_target="x86_64-apple-ios26.5-simulator",
         tapi_sim_target="x86_64-ios-simulator",
         elf_machine=62,
+        elf_target="x86_64-linux-gnu",
         page_size=4096,
         metal_server_cflags=("-msse4.2",),
     ),
@@ -94,10 +99,27 @@ ARCH_SPECS: dict[str, ArchSpec] = {
         ios_sim_target="arm64-apple-ios26.5-simulator",
         tapi_sim_target="arm64-ios-simulator",
         elf_machine=183,
+        elf_target="aarch64-linux-gnu",
         page_size=16384,
         metal_server_cflags=(),
     ),
 }
+
+
+def display_macho_arch(arch: ArchSpec, host_arch: ArchSpec) -> ArchSpec:
+    """Return the architecture of the Darwin programs that serve the display, input and Metal of the simulator.
+
+    They run beside the simulator, not in it, and load Apple's macOS frameworks. Those have x86_64 and arm64e slices
+    only, so these programs are x86_64 wherever that runs, also next to an arm64 simulator on an x86_64 host.
+    """
+    return arch if arch == host_arch else ARCH_SPECS["x86_64"]
+
+
+def host_elf_command(host_arch: ArchSpec) -> tuple[str, ...]:
+    """Return the compiler command for Linux programs that run beside Darling on `host_arch`."""
+    if ARCH_SPECS.get(MACHINE_ARCHES.get(platform.machine(), "")) == host_arch:
+        return ("clang-19",)
+    return ("clang-19", f"--target={host_arch.elf_target}")
 
 
 def sha256_file(path: Path) -> str:
@@ -220,23 +242,39 @@ def undefined_symbols(obj_paths: Iterable[Path]) -> list[str]:
     return sorted(syms)
 
 
-def defined_globals(dylib: Path) -> set[str]:
-    """Return exported global Mach-O symbols defined by a dylib."""
+def macho_slice(path: Path, arch: ArchSpec | None) -> bytes:
+    """Return the `arch` image of a 64-bit Mach-O file, or a thin file's only image when `arch` is None."""
+    data = path.read_bytes()
+    if len(data) < 8:
+        raise ValueError(f"{path} is not a 64-bit Mach-O or universal file")
+    magic, count = struct.unpack_from(">2I", data)
+    if magic == 0xCAFEBABE and arch is not None:
+        if 8 + 20 * count > len(data):
+            raise ValueError(f"{path} has a truncated universal header")
+        rows = (struct.unpack_from(">5I", data, 8 + 20 * index) for index in range(count))
+        offset, size = next(((row[2], row[3]) for row in rows if row[0] == arch.cpu_type), (0, 0))
+        if offset + size > len(data):
+            raise ValueError(f"{path} {arch.name} slice extends past EOF")
+        data = data[offset : offset + size]
+    cpus = SUPPORTED_MACHO_CPUS if arch is None else (arch.cpu_type,)
+    if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe" or struct.unpack_from("<I", data, 4)[0] not in cpus:
+        raise ValueError(f"{path} has no {arch.name if arch else 'x86_64 or arm64'} slice")
+    return data
+
+
+def defined_globals(dylib: Path, arch: ArchSpec) -> set[str]:
+    """Return the global Mach-O symbols that the `arch` image of a dylib defines."""
     out = subprocess.check_output(
-        ["llvm-nm-19", "--defined-only", "-g", "--just-symbol-name", str(dylib)],
+        ["llvm-nm-19", f"--arch={arch.macho_arch}", "--defined-only", "-g", "--just-symbol-name", str(dylib)],
         text=True,
     )
     return {line.strip() for line in out.splitlines() if line.strip()}
 
 
-def reexported_dylib_paths(dylib: Path) -> list[str]:
-    """Return all `LC_REEXPORT_DYLIB` install paths referenced by an x86_64 or arm64 Mach-O."""
-    data = dylib.read_bytes()
-    if len(data) < 32:
-        raise ValueError(f"{dylib} truncated before Mach-O header")
-    magic, cpu, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", data, 0)
-    if magic != 0xFEEDFACF or cpu not in SUPPORTED_MACHO_CPUS:
-        raise ValueError(f"{dylib} is not a 64-bit x86_64/arm64 Mach-O (magic={magic:#x}, cpu={cpu:#x})")
+def reexported_dylib_paths(dylib: Path, arch: ArchSpec | None = None) -> list[str]:
+    """Return all `LC_REEXPORT_DYLIB` install paths in the `arch` image of a dylib."""
+    data = macho_slice(dylib, arch)
+    ncmds, sizeofcmds = struct.unpack_from("<2I", data, 16)
     end = 32 + sizeofcmds
     if end > len(data):
         raise ValueError(f"{dylib} load commands extend past EOF")
@@ -259,7 +297,7 @@ def reexported_dylib_paths(dylib: Path) -> list[str]:
     return paths
 
 
-def collect_reexported_globals(dylib: Path, sysroot: Path) -> set[str]:
+def collect_reexported_globals(dylib: Path, sysroot: Path, arch: ArchSpec) -> set[str]:
     """Collect global symbols defined by `dylib` and any transitive `LC_REEXPORT_DYLIB` under `sysroot`."""
     resolved_root = sysroot.resolve()
     symbols: set[str] = set()
@@ -272,8 +310,8 @@ def collect_reexported_globals(dylib: Path, sysroot: Path) -> set[str]:
         visited.add(cur)
         if not cur.is_file():
             continue
-        symbols.update(defined_globals(cur))
-        for raw_path in reexported_dylib_paths(cur):
+        symbols.update(defined_globals(cur, arch))
+        for raw_path in reexported_dylib_paths(cur, arch):
             if raw_path.startswith("/"):
                 target = (resolved_root / raw_path.lstrip("/")).resolve()
                 if target not in visited and target.is_file():
@@ -513,6 +551,7 @@ def build_section_b_helpers_and_net(
     out_dir: Path,
     work_dir: Path,
     arch: ArchSpec,
+    host_arch: ArchSpec,
 ) -> dict[str, Path]:
     """Build bootstrap host helpers and Linux/Mach-O networking bridges."""
     sysroot = darling_rootfs / "usr/libexec/darling"
@@ -573,7 +612,7 @@ def build_section_b_helpers_and_net(
     mdns_bin = net_out / "xsim_mdns_bridge"
     run_checked(
         [
-            "clang-19",
+            *host_elf_command(host_arch),
             "-O2",
             "-Wall",
             "-Wextra",
@@ -637,8 +676,10 @@ def build_section_c_display_and_metal(
     out_dir: Path,
     work_dir: Path,
     arch: ArchSpec,
+    host_arch: ArchSpec,
 ) -> dict[str, Path]:
-    """Build host display Mach-O services/dylibs and platform-7 sim bridge dylibs."""
+    """Build host display Mach-O services/dylibs and platform-7 sim bridge dylibs; see display_macho_arch."""
+    display_arch = display_macho_arch(arch, host_arch)
     sysroot = darling_rootfs / "usr/libexec/darling"
     adapters_kernel = adapters_dir / "kernel"
     adapters_display = adapters_dir / "display"
@@ -652,12 +693,12 @@ def build_section_c_display_and_metal(
 
     built: dict[str, Path] = {}
 
-    def compile_host_obj(src: Path, name: str, extra: Sequence[str] = ()) -> Path:
+    def compile_host_obj(src: Path, name: str, extra: Sequence[str] = (), target_arch: ArchSpec = display_arch) -> Path:
         obj = sec_work / f"{name}.o"
         run_checked(
             [
                 "clang-19",
-                f"--target={arch.macos_target}",
+                f"--target={target_arch.macos_target}",
                 "-ffreestanding",
                 "-O2",
                 "-Wall",
@@ -677,7 +718,7 @@ def build_section_c_display_and_metal(
     base_host_link = [
         LD64_LLD,
         "-arch",
-        arch.macho_arch,
+        display_arch.macho_arch,
         "-platform_version",
         "macos",
         "11.0",
@@ -832,7 +873,7 @@ def build_section_c_display_and_metal(
                 compile_host_obj(
                     adapters_display / "metal_sim_server.c",
                     "metal_sim_srv",
-                    arch.metal_server_cflags,
+                    display_arch.metal_server_cflags,
                 ),
                 boot_legacy_o,
                 boot_host_o,
@@ -849,11 +890,13 @@ def build_section_c_display_and_metal(
         adapters_kernel / "xpc_shmem.c",
         "xpc_shmem_sim",
         ("-DXSIM_XPC_NO_PUBLIC_HOOKS", "-DXSIM_XPC_DYLD_INTERPOSE"),
+        target_arch=arch,
     )
     shmem_interp_o = compile_host_obj(
         adapters_kernel / "xpc_shmem_interpose.c",
         "xpc_shmem_interp",
         ("-DXSIM_XPC_NO_PUBLIC_HOOKS", "-DXSIM_XPC_DYLD_INTERPOSE"),
+        target_arch=arch,
     )
     shmem_sim_dylib = sim_out / "XsimXPCShmemSim.dylib"
     run_checked(
@@ -1021,8 +1064,13 @@ def build_section_d_dyld_cache_tools(
     work_dir: Path,
     clang_res_inc: str,
     arch: ArchSpec,
+    host_arch: ArchSpec,
 ) -> dict[str, Path]:
-    """Build self-contained `dyld-cache-tools` (redirector, sqlite3 with serialize, stub libs)."""
+    """Build self-contained `dyld-cache-tools` (redirector, sqlite3 with serialize, stub libs).
+
+    Apple's cache builder is universal and runs on `host_arch`, so the libraries it loads are built for that. The stubs
+    stand in for the host libraries that a simulator of `arch` links to.
+    """
     sysroot = darling_rootfs / "usr/libexec/darling"
     sdk_inc = darling_src / "Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include"
     sys_lib_dir = sysroot / "usr/lib/system"
@@ -1041,7 +1089,7 @@ def build_section_d_dyld_cache_tools(
     run_checked(
         [
             "clang-19",
-            f"--target={arch.macos_target}",
+            f"--target={host_arch.macos_target}",
             "-std=c11",
             "-O2",
             "-fPIC",
@@ -1065,7 +1113,7 @@ def build_section_d_dyld_cache_tools(
         [
             LD64_LLD,
             "-arch",
-            arch.macho_arch,
+            host_arch.macho_arch,
             "-platform_version",
             "macos",
             "11.0",
@@ -1091,7 +1139,7 @@ def build_section_d_dyld_cache_tools(
     run_checked(
         [
             "clang-19",
-            f"--target={arch.macos_target}",
+            f"--target={host_arch.macos_target}",
             "-O2",
             "-fPIC",
             "-w",
@@ -1128,7 +1176,7 @@ def build_section_d_dyld_cache_tools(
         [
             LD64_LLD,
             "-arch",
-            arch.macho_arch,
+            host_arch.macho_arch,
             "-platform_version",
             "macos",
             "11.0",
@@ -1149,7 +1197,7 @@ def build_section_d_dyld_cache_tools(
             str(sqlite_dylib),
         ]
     )
-    if "_sqlite3_serialize" not in defined_globals(sqlite_dylib):
+    if "_sqlite3_serialize" not in defined_globals(sqlite_dylib, host_arch):
         raise RuntimeError(f"{sqlite_dylib} missing required _sqlite3_serialize export")
     sqlite_dylib.chmod(0o555)
     sqlite_link = tools_out / "libsqlite3.dylib"
@@ -1178,7 +1226,7 @@ def build_section_d_dyld_cache_tools(
         ("libsystem_platform.dylib", "306.0.1"),
         ("libsystem_pthread.dylib", "519.0.0"),
     ):
-        export_set = collect_reexported_globals(sys_lib_dir / lib_name, sysroot)
+        export_set = collect_reexported_globals(sys_lib_dir / lib_name, sysroot, arch)
         missing_req = [sym for sym in required_stub_exports[lib_name] if sym not in export_set]
         if missing_req:
             raise RuntimeError(f"Stub exports for {lib_name} missing required symbols: {missing_req}")
@@ -1248,12 +1296,24 @@ def validate_elf_header(path: Path, header: bytes, arch_name: str, expected_mach
     return e_machine
 
 
-def inspect_built_artifact(path: Path, arch: ArchSpec) -> dict[str, object]:
-    """Verify binary provenance metadata and target architecture of a compiled output."""
+def artifact_macho_arch(key: str, arch: ArchSpec, host_arch: ArchSpec) -> ArchSpec:
+    """Return the Mach-O architecture of the built artifact `key`.
+
+    See display_macho_arch and build_section_d_dyld_cache_tools.
+    """
+    if key.startswith("display/"):
+        return display_macho_arch(arch, host_arch)
+    host_tools = ("dyld-cache-tools/redirect_host_libs.dylib", "dyld-cache-tools/libsqlite3.0.dylib")
+    return host_arch if key in host_tools else arch
+
+
+def inspect_built_artifact(path: Path, arch: ArchSpec, host_arch: ArchSpec | None = None) -> dict[str, object]:
+    """Verify the metadata of a compiled output: Mach-O files are for `arch`, ELF files for `host_arch`."""
+    host_arch = host_arch or arch
     with path.open("rb") as handle:
         header = handle.read(24)
     if header[:4] == b"\x7fELF":
-        e_machine = validate_elf_header(path, header, arch.name, arch.elf_machine)
+        e_machine = validate_elf_header(path, header, host_arch.name, host_arch.elf_machine)
         fmt = "elf_x86_64" if e_machine == 62 else "elf_aarch64"
     elif len(header) < 20:
         raise ValueError(f"built artifact too short: {path}")
@@ -1293,6 +1353,8 @@ def compile_smoke_adapters(*, adapters_dir: Path, work_dir: Path, arch: ArchSpec
         (adapters_display / "apple_log_compat.c", ()),
         (adapters_display / "sfb_fence_compat.c", ()),
         (adapters_display / "xsim_diag_stderr.c", ()),
+        (adapters_display / "screen_client_sim.m", ("-fblocks", "-fno-objc-arc")),
+        (adapters_display / "input_client_sim.m", ("-fblocks", "-fno-objc-arc")),
         (adapters_display / "spawn_stdio_sim.c", ()),
         (adapters_display / "audio_host_sim.c", ()),
         (adapters_display / "a11y_host_sim.c", ("-std=c11", "-fPIC")),
@@ -1304,6 +1366,7 @@ def compile_smoke_adapters(*, adapters_dir: Path, work_dir: Path, arch: ArchSpec
         (adapters_display / "iosurface_export.c", ()),
         (adapters_display / "iosurface_remote_server.c", ("-fblocks",)),
         (adapters_display / "sfb_listener.c", ()),
+        (adapters_display / "screen_server.c", ()),
         (adapters_display / "indigo_input_bridge.c", ()),
         (adapters_display / "metal_sim_server.c", arch.metal_server_cflags),
         (adapters_display / "iosurface_cpu.m", ("-fblocks",)),
@@ -1359,6 +1422,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="x86_64",
         help="Target Mach-O/adapter architecture (default: x86_64).",
     )
+    parser.add_argument(
+        "--host-arch",
+        choices=tuple(ARCH_SPECS),
+        default=None,
+        help="Architecture of the Linux programs that run beside Darling (default: --arch).",
+    )
     parser.add_argument("--darling-src", type=Path, default=None)
     parser.add_argument("--darling-build", type=Path, default=None)
     parser.add_argument("--darling-rootfs", type=Path, default=None)
@@ -1382,6 +1451,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Build all adapters and emit adapters-manifest.json and xsim-provenance.json."""
     args = parse_args(argv)
     arch = ARCH_SPECS[args.arch]
+    host_arch = ARCH_SPECS[args.host_arch or args.arch]
     adapters_dir = args.adapters_dir.resolve()
     manifest_sha256, source_hashes = verify_adapter_sources(adapters_dir)
 
@@ -1439,6 +1509,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir=out_dir,
             work_dir=work_dir,
             arch=arch,
+            host_arch=host_arch,
         )
     )
     built.update(
@@ -1448,6 +1519,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             out_dir=out_dir,
             work_dir=work_dir,
             arch=arch,
+            host_arch=host_arch,
         )
     )
     built.update(
@@ -1459,13 +1531,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             work_dir=work_dir,
             clang_res_inc=clang_res_inc,
             arch=arch,
+            host_arch=host_arch,
         )
     )
 
-    provenance_artifacts = {key: inspect_built_artifact(path, arch) for key, path in sorted(built.items())}
+    provenance_artifacts = {
+        key: inspect_built_artifact(path, artifact_macho_arch(key, arch, host_arch), host_arch)
+        for key, path in sorted(built.items())
+    }
     manifest = {
         "schema_version": 1,
         "arch": arch.name,
+        "host_arch": host_arch.name,
         "artifact_count": len(built),
         "artifacts": {key: str(val["sha256"]) for key, val in provenance_artifacts.items()},
     }
@@ -1474,6 +1551,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     provenance = {
         "schema_version": 1,
         "arch": arch.name,
+        "host_arch": host_arch.name,
         "host_machine": platform.machine(),
         "macho_cpu_type": f"{arch.cpu_type:#x}",
         "optimization": "-O2",

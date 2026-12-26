@@ -19,11 +19,12 @@ fix:
     uv run ruff format
     uv run ruff check --fix
 
-# Run Python unit tests
+# Run Python unit tests and check the changelog
 py-test:
     uv run python -m unittest discover -s oci -p 'test_*.py' -v
     uv run python -m unittest discover -s runtime -p 'test_*.py' -v
     uv run python -m unittest discover -s packaging -p 'test_*.py' -v
+    uv run python packaging/release_notes.py
 
 # Check Rust workspace formatting, lints, and tests offline
 rust-check:
@@ -32,6 +33,10 @@ rust-check:
     cargo clippy --workspace --all-targets --offline -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --offline
     cargo test --workspace --offline
+
+# Print the GitHub release notes that a version would get
+release-notes version:
+    python3 -B packaging/release_notes.py {{version}}
 
 # Run full offline verification suite
 check: typecheck lint py-test rust-check

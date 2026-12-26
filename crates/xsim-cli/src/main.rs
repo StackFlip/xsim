@@ -41,6 +41,17 @@ fn main() -> process::ExitCode {
 }
 
 fn run(args: &[String], env_vars: &BTreeMap<String, String>, stdin: impl Read) -> CliOutcome {
+    if let [internal, action, rest @ ..] = args
+        && internal == "internal"
+        && action == "import-document"
+    {
+        let result = xsim_simctl::import_mapped_document(rest);
+        return CliOutcome {
+            exit_code: i32::from(result.is_err()),
+            stdout: String::new(),
+            stderr: result.err().map_or_else(String::new, |e| format!("{e}\n")),
+        };
+    }
     if let [internal, watch, udid, pid, ticks] = args
         && internal == "internal"
         && watch == "watch-boot"

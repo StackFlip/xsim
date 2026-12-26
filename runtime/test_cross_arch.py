@@ -666,10 +666,9 @@ class CrossArchQualificationTests(unittest.TestCase):
     def test_cross_module_rust_contract_and_oci_wiring_consistency(self) -> None:
         arch_rs = (REPO_ROOT / "crates/xsim-core/src/arch.rs").read_text(encoding="utf-8")
         guest_abi_rs = (REPO_ROOT / "crates/xsim-runtime/src/guest_abi.rs").read_text(encoding="utf-8")
-        fex_rs = (REPO_ROOT / "crates/xsim-runtime/src/fex.rs").read_text(encoding="utf-8")
         oci_toml = (REPO_ROOT / "pins/oci.toml").read_text(encoding="utf-8")
 
-        self.assertIn("0x0000_7fff_ffe0_0000", fex_rs.lower())
+        self.assertIn("0x0000_7fff_ffe0_0000", (arch_rs + guest_abi_rs).lower())
         self.assertIn("0x0000_000f_ffff_c000", arch_rs.lower())
         self.assertIn("0xd53b_d060", guest_abi_rs.lower())
         self.assertIn("0x927d_b000", guest_abi_rs.lower())

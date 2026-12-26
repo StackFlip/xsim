@@ -38,6 +38,7 @@ extern unsigned long IOSurfaceGetHeight(const void *);
 extern unsigned long IOSurfaceGetBytesPerRow(const void *);
 extern unsigned long IOSurfaceGetBytesPerElement(const void *);
 extern unsigned long IOSurfaceGetAllocSize(const void *);
+extern unsigned long IOSurfaceGetPlaneCount(const void *);
 extern uint32_t IOSurfaceGetPixelFormat(const void *);
 extern uint32_t IOSurfaceGetID(const void *);
 extern uint32_t IOSurfaceGetSeed(const void *);
@@ -80,6 +81,10 @@ extern void os_unfair_lock_unlock(uint32_t *);
 extern xpc_object_t xpc_retain(xpc_object_t);
 extern void dispatch_async_f(dispatch_queue_t, void *, void (*)(void *));
 extern void dispatch_sync_f(dispatch_queue_t, void *, void (*)(void *));
+extern void *dispatch_group_create(void);
+extern void dispatch_group_enter(void *);
+extern void dispatch_group_leave(void *);
+extern long dispatch_group_wait(void *, uint64_t);
 extern void *dlsym(void *, const char *);
 #define DARWIN_RTLD_DEFAULT ((void *)(intptr_t)-2)
 
@@ -128,12 +133,24 @@ typedef char xsim_msghdr_size_check[sizeof(struct xsim_msghdr) == 48 ? 1 : -1];
 
 struct Peer;
 
+/* Each serial worker owns one reusable transport. All PIDs share this fixed
+ * pool, while completion fences belong to the submitting PID. */
+#define COMPILE_WORKERS 4u
+static struct CompileWorker {
+    dispatch_queue_t queue;
+    int fd;
+} compile_workers[COMPILE_WORKERS];
+static unsigned next_compile_worker;
+
 struct ClientLane {
     int active;
     int client_pid;
     uint32_t ref_count;
     dispatch_queue_t queue;
     int vulkan_fd;
+    void *compile_group;
+    unsigned compile_batch;
+    uint64_t compile_type;
     unsigned char *readback_scratch;
     size_t readback_scratch_cap;
     unsigned char *pack_scratch;
@@ -180,6 +197,8 @@ struct TrackedIosurfaceTexture {
     unsigned long height;
     unsigned long bytes_per_row;
     unsigned long bytes_per_element;
+    /* Start of the plane in the pixels, and the bytes from there to the end of the surface. */
+    unsigned long plane_offset;
     unsigned long alloc_size;
     uint32_t pixel_format;
     uint32_t last_seed;
@@ -210,6 +229,7 @@ struct Peer {
     uint64_t connection_type;
     int client_pid;
     int peer_counted;
+    int *compile_fd;
     struct ClientLane *lane;
 };
 
@@ -765,19 +785,19 @@ static int vulkan_rpc_peer_2part(struct Peer *peer, uint32_t op, uint64_t proces
                                  struct XsimMvhResp *out_resp,
                                  void *out_payload, size_t out_cap, size_t *out_payload_len)
 {
-    if (peer && peer->lane && cfg_vulkan_socket) {
-        if (peer->lane->vulkan_fd < 0) {
-            peer->lane->vulkan_fd = connect_vulkan_fd_only(cfg_vulkan_socket);
-        }
-        if (peer->lane->vulkan_fd >= 0) {
-            int rc = vulkan_rpc_fd_2part(peer->lane->vulkan_fd, op, process_ref,
+    int *fd = peer ? peer->compile_fd : 0;
+    if (!fd && peer && peer->lane) fd = &peer->lane->vulkan_fd;
+    if (fd && cfg_vulkan_socket) {
+        if (*fd < 0) *fd = connect_vulkan_fd_only(cfg_vulkan_socket);
+        if (*fd >= 0) {
+            int rc = vulkan_rpc_fd_2part(*fd, op, process_ref,
                                          arg0, arg1, arg2, flags, send_fd,
                                          prefix_bytes, prefix_len,
                                          inline_bytes, inline_len,
                                          out_resp, out_payload, out_cap, out_payload_len);
             if (rc != 0) {
-                close(peer->lane->vulkan_fd);
-                peer->lane->vulkan_fd = -1;
+                close(*fd);
+                *fd = -1;
             }
             return rc;
         }
@@ -1309,6 +1329,7 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
                                      unsigned long width, unsigned long height,
                                      unsigned long bytes_per_row,
                                      unsigned long bytes_per_element,
+                                     unsigned long plane_offset,
                                      unsigned long alloc_size,
                                      uint32_t pixel_format, uint32_t seed)
 {
@@ -1329,6 +1350,7 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
         existing->height = height;
         existing->bytes_per_row = bytes_per_row;
         existing->bytes_per_element = bytes_per_element;
+        existing->plane_offset = plane_offset;
         existing->alloc_size = alloc_size;
         existing->pixel_format = pixel_format;
         existing->last_seed = seed;
@@ -1350,6 +1372,7 @@ static int track_iosurface_texture(uint64_t process_ref, uint32_t texture_ref,
                 tracked_iosurface_textures[i].height = height;
                 tracked_iosurface_textures[i].bytes_per_row = bytes_per_row;
                 tracked_iosurface_textures[i].bytes_per_element = bytes_per_element;
+                tracked_iosurface_textures[i].plane_offset = plane_offset;
                 tracked_iosurface_textures[i].alloc_size = alloc_size;
                 tracked_iosurface_textures[i].pixel_format = pixel_format;
                 tracked_iosurface_textures[i].last_seed = seed;
@@ -1469,8 +1492,13 @@ static struct ClientLane *acquire_client_lane(int pid)
             return 0;
         }
     }
+    /* Publish a stable group with the lane. A connection finalizer can read
+     * the group even when no compile has been submitted yet. */
+    if (cfg_vulkan_socket && !lane->compile_group) lane->compile_group = dispatch_group_create();
     os_unfair_lock_lock(&g_metal_lock);
     lane->queue = q;
+    lane->compile_batch = 0;
+    lane->compile_type = 0;
     lane->writeback_queue = wb_q;
     lane->vulkan_fd = -1;
     lane->writeback_vulkan_fd = -1;
@@ -1496,6 +1524,11 @@ static struct ClientLane *acquire_client_lane(int pid)
 static void noop_sync_fn(void *ctx)
 {
     (void)ctx;
+}
+
+static void drain_compiles(struct ClientLane *lane)
+{
+    if (lane && lane->compile_group) dispatch_group_wait(lane->compile_group, UINT64_MAX);
 }
 
 static void drain_lane_writebacks(struct ClientLane *lane)
@@ -1733,6 +1766,7 @@ static int release_process_peer(uint64_t pref)
 static void release_peer_process(struct Peer *peer, uint64_t seq)
 {
     if (!peer) return;
+    drain_compiles(peer->lane);
     drain_lane_writebacks(peer->lane);
     os_unfair_lock_lock(&g_metal_lock);
     for (size_t i = 0; i < MAX_TRACKED_PROCESSES; ++i) {
@@ -1936,7 +1970,7 @@ static void handle_vulkan_new_buffer(struct Peer *peer, uint64_t seq,
         }
         if (map_fd >= 0) {
             static unsigned g_memfd_logs = 0;
-            if (__atomic_load_n(&g_memfd_logs, __ATOMIC_RELAXED) < 8u &&
+            if (!g_fast_mode && __atomic_load_n(&g_memfd_logs, __ATOMIC_RELAXED) < 8u &&
                 __atomic_fetch_add(&g_memfd_logs, 1u, __ATOMIC_RELAXED) < 8u) {
                 printf("metal-sim-server new_buffer seq=%llu pid=%d length=%llu mapped=%zu mode=%s\n",
                        (unsigned long long)seq, peer->client_pid,
@@ -2217,14 +2251,6 @@ static void handle_vulkan_new_iosurface_texture(struct Peer *peer, uint64_t seq,
                (unsigned long long)seq, (unsigned)cmd_op, emsg);
         return;
     }
-    if (plane != 0u) {
-        const char *emsg = "non-zero iosurface plane unsupported";
-        set_new_object_failure_reply(reply, 1, emsg);
-        printf("metal-sim-server reply seq=%llu messageType=13 op=%u plane=%u error=\"%s\"\n",
-               (unsigned long long)seq, (unsigned)cmd_op, (unsigned)plane, emsg);
-        return;
-    }
-
     uint32_t port = xpc_dictionary_copy_mach_send(event, "iosurface");
     if (!port) {
         const char *emsg = "missing iosurface mach port";
@@ -2248,10 +2274,31 @@ static void handle_vulkan_new_iosurface_texture(struct Peer *peer, uint64_t seq,
     unsigned long surf_h = IOSurfaceGetHeight(surface);
     unsigned long bpr = IOSurfaceGetBytesPerRow(surface);
     unsigned long bpe = IOSurfaceGetBytesPerElement(surface);
+    unsigned long plane_offset = 0;
     unsigned long alloc_size = IOSurfaceGetAllocSize(surface);
     uint32_t fmt = IOSurfaceGetPixelFormat(surface);
     uint32_t seed = IOSurfaceGetSeed(surface);
     uint32_t surf_id = IOSurfaceGetID(surface);
+    unsigned long planes = IOSurfaceGetPlaneCount(surface);
+    struct xsim_surface_plane part;
+    if (planes ? xsim_iosurface_copy_plane(surface, plane, &part) != 0 || part.offset > alloc_size : plane != 0u) {
+        CFRelease(surface);
+        const char *emsg = "the iosurface does not have this plane";
+        set_new_object_failure_reply(reply, 1, emsg);
+        printf("metal-sim-server reply seq=%llu messageType=13 op=%u plane=%u planes=%lu error=\"%s\"\n",
+               (unsigned long long)seq, (unsigned)cmd_op, (unsigned)plane, planes, emsg);
+        return;
+    }
+    if (planes) {
+        surf_w = part.width;
+        surf_h = part.height;
+        bpr = part.bytes_per_row;
+        bpe = part.bytes_per_element;
+        plane_offset = part.offset;
+        alloc_size -= part.offset;
+        /* Vulkan textures are shared by surface ID, and the planes of a surface are different textures. */
+        surf_id = 0;
+    }
     uint32_t desc_w = 0;
     uint32_t desc_h = 0;
     memcpy(&desc_w, cmd_bytes + 16, 4);
@@ -2277,7 +2324,7 @@ static void handle_vulkan_new_iosurface_texture(struct Peer *peer, uint64_t seq,
             gpu_surface_seed_clear(surf_id);
         }
         if (track_iosurface_texture(peer->process_ref, r32, surf_id, gpu_shared, surface,
-                                    width, height, bpr, bpe, alloc_size, fmt, seed) != 0) {
+                                    width, height, bpr, bpe, plane_offset, alloc_size, fmt, seed) != 0) {
             CFRelease(surface);
             const char *emsg = "iosurface texture table full";
             set_new_object_failure_reply(reply, 1, emsg);
@@ -3436,6 +3483,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
             continue;
         }
         const unsigned char *base = (const unsigned char *)IOSurfaceGetBaseAddress(ti->surface);
+        if (base) base += ti->plane_offset;
         if (base && !ti->synced_once && cur_seed == ti->last_seed &&
             !has_any_nonzero_byte(base, copy_bytes)) {
             IOSurfaceUnlock(ti->surface, 1u, 0);
@@ -3482,11 +3530,11 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                     memset(&smem, 0, sizeof(smem));
                     if (xsim_iosurface_copy_memory(ti->surface, &smem) == 0 &&
                         smem.name[0] != '\0' &&
-                        (uint64_t)smem.pixel_offset <= smem.mapping_bytes) {
+                        (uint64_t)smem.pixel_offset + ti->plane_offset <= smem.mapping_bytes) {
                         int sfd = shm_open(smem.name, DARWIN_O_RDONLY, 0);
                         if (sfd >= 0) {
                             ti->shm_fd = sfd;
-                            ti->shm_pixel_offset = (uint64_t)smem.pixel_offset;
+                            ti->shm_pixel_offset = (uint64_t)smem.pixel_offset + ti->plane_offset;
                             ti->shm_mapping_bytes = smem.mapping_bytes;
                         }
                     }
@@ -3512,7 +3560,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                                             &sresp, ser_buf, sizeof(ser_buf) - 1, &ser_len);
             }
             if (src == 0 && sresp.status == 0) {
-                if (used_shm_fd) {
+                if (!g_fast_mode && used_shm_fd) {
                     static unsigned g_iosurface_shm_fd_logs = 0;
                     if (__atomic_load_n(&g_iosurface_shm_fd_logs, __ATOMIC_RELAXED) < 4u &&
                         __atomic_fetch_add(&g_iosurface_shm_fd_logs, 1u, __ATOMIC_RELAXED) < 4u) {
@@ -3774,7 +3822,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                         int lrc = IOSurfaceLock(ti->surface, 0u, 0);
                         void *base = (lrc == 0) ? IOSurfaceGetBaseAddress(ti->surface) : 0;
                         if (base) {
-                            memcpy(base, tmp_tex, read_len);
+                            memcpy((unsigned char *)base + ti->plane_offset, tmp_tex, read_len);
                         }
                         if (lrc == 0) {
                             IOSurfaceUnlock(ti->surface, 0u, 0);
@@ -4007,6 +4055,78 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
     maybe_flush();
 }
 
+struct CompileJob {
+    struct Peer client;
+    uint64_t seq;
+    uint64_t type;
+    xpc_object_t event, reply;
+    void *group;
+    dispatch_queue_t origin;
+};
+
+static void run_compile(void *context)
+{
+    struct CompileJob *job = context;
+    if (job->type == 15)
+        handle_vulkan_new_function(&job->client, job->seq, job->event, job->reply);
+    else
+        handle_vulkan_dispatch(&job->client, job->seq, job->event, job->reply);
+    maybe_flush();
+    xpc_connection_send_message(job->client.connection, job->reply);
+    xpc_release(job->reply);
+    xpc_release(job->event);
+    /* Finalization can drain this group. Drop the last connection reference on
+     * the originating queue so the worker never waits for itself. */
+    dispatch_async_f(job->origin, job->client.connection, xpc_release);
+    dispatch_group_leave(job->group);
+    free(job);
+}
+
+static int is_compile_request(uint64_t type, xpc_object_t event)
+{
+    if (type == 15) return 1;
+    if (type != 12) return 0;
+    size_t length = 0;
+    const unsigned char *bytes = xpc_dictionary_get_data(event, "command", &length);
+    if (!bytes || length < 4) return 0;
+    uint32_t op = read_u32_le(bytes);
+    return op == 11u || op == 14u;
+}
+
+static int enqueue_compile(struct Peer *peer, uint64_t seq, uint64_t type,
+                           xpc_object_t event, xpc_object_t reply)
+{
+    struct ClientLane *lane = peer->lane;
+    if (!lane || !peer->process_ref || !is_compile_request(type, event)) return 0;
+    /* Only the serial PID queue submits work. Bound retained IR per PID and
+     * finish function creation before any pipeline that may refer to it. */
+    if (lane->compile_type != type || lane->compile_batch == COMPILE_WORKERS) {
+        drain_compiles(lane);
+        lane->compile_batch = 0;
+        lane->compile_type = type;
+    }
+    unsigned index = __atomic_fetch_add(&next_compile_worker, 1u, __ATOMIC_RELAXED) % COMPILE_WORKERS;
+    struct CompileWorker *worker = &compile_workers[index];
+    struct CompileJob *job = worker->queue && lane->compile_group ? calloc(1, sizeof(*job)) : 0;
+    if (!job) {
+        drain_compiles(lane);
+        return 0; /* Use the existing synchronous implementation. */
+    }
+    job->client.connection = xpc_retain(peer->connection);
+    job->client.process_ref = peer->process_ref;
+    job->client.compile_fd = &worker->fd;
+    job->seq = seq;
+    job->type = type;
+    job->event = xpc_retain(event);
+    job->reply = reply;
+    job->group = lane->compile_group;
+    job->origin = lane->queue;
+    lane->compile_batch++;
+    dispatch_group_enter(job->group);
+    dispatch_async_f(worker->queue, job, run_compile);
+    return 1;
+}
+
 static void handle_peer_event(struct Peer *peer, xpc_object_t event)
 {
     uint64_t seq = __atomic_add_fetch(&next_message_seq, 1ULL, __ATOMIC_RELAXED);
@@ -4046,10 +4166,12 @@ static void handle_peer_event(struct Peer *peer, xpc_object_t event)
     }
 
     if (has_msg_type && msg_type == 14) {
+        drain_compiles(peer->lane);
         handle_delete_object(peer, seq, event);
         return;
     }
     if (vulkan_fd >= 0 && has_msg_type && msg_type == 6) {
+        drain_compiles(peer->lane);
         handle_vulkan_submit_command_buffer(peer, seq, event);
         return;
     }
@@ -4062,7 +4184,11 @@ static void handle_peer_event(struct Peer *peer, xpc_object_t event)
         return;
     }
 
+    if (vulkan_fd >= 0 && has_msg_type && (msg_type == 15 || msg_type == 12) &&
+        enqueue_compile(peer, seq, msg_type, event, reply)) return;
+
     if (has_msg_type && msg_type == 0) {
+        drain_compiles(peer->lane);
         handle_handshake(peer, seq, conn_type, in_pref, reply);
     } else if (vulkan_fd >= 0 && has_msg_type && msg_type == 1) {
         handle_vulkan_new_buffer(peer, seq, event, reply);
@@ -4162,6 +4288,12 @@ int main(int argc, char **argv)
         }
     }
 
+    if (cfg_vulkan_socket) {
+        for (unsigned i = 0; i < COMPILE_WORKERS; ++i) {
+            compile_workers[i].fd = -1;
+            compile_workers[i].queue = dispatch_queue_create("org.xsim.metal.compile", 0);
+        }
+    }
     dispatch_queue_t queue = dispatch_queue_create("org.xsim.metal.simulator", 0);
     xpc_connection_t listener = xpc_connection_create(0, queue);
     if (!listener) {
@@ -4179,13 +4311,10 @@ int main(int argc, char **argv)
     uint32_t reg_ctx = 0;
     int ctx_rc = xsim_bootstrap_host_context(bootstrap_port, &reg_ctx);
     int reg_rc = ctx_rc ? ctx_rc : (port ? bootstrap_register(reg_ctx, cfg_service, port) : 4);
-    uint32_t verify_port = 0;
-    int verify_rc = (!reg_rc && reg_ctx) ? xsim_bootstrap_legacy_lookup(reg_ctx, cfg_service, &verify_port) : -1;
-    printf("metal-sim-server registration pid=%d uid=%u euid=%u service=%s bootstrap_port=%u context=%u context_rc=%d listener_port=%u register_rc=%d self_lookup_rc=%d self_lookup_port=%u\n",
+    printf("metal-sim-server registration pid=%d uid=%u euid=%u service=%s bootstrap_port=%u context=%u context_rc=%d listener_port=%u register_rc=%d\n",
            getpid(), getuid(), geteuid(), cfg_service, bootstrap_port,
-           reg_ctx, ctx_rc, port, reg_rc, verify_rc, verify_port);
+           reg_ctx, ctx_rc, port, reg_rc);
     fflush(0);
-    if (verify_port) mach_port_deallocate(mach_task_self_, verify_port);
     if (reg_ctx) mach_port_deallocate(mach_task_self_, reg_ctx);
     if (port) mach_port_deallocate(mach_task_self_, port);
     xpc_release(endpoint);
@@ -4211,9 +4340,11 @@ int main(int argc, char **argv)
         peer->client_pid = xpc_connection_get_pid(obj);
         peer->lane = acquire_client_lane(peer->client_pid);
         dispatch_queue_t target_q = (peer->lane && peer->lane->queue) ? peer->lane->queue : queue;
-        printf("metal-sim-server peer_connected peer=%llu client_pid=%d\n",
-               (unsigned long long)peer->id, peer->client_pid);
-        fflush(0);
+        if (!g_fast_mode) {
+            printf("metal-sim-server peer_connected peer=%llu client_pid=%d\n",
+                   (unsigned long long)peer->id, peer->client_pid);
+            fflush(0);
+        }
         xpc_connection_set_context(obj, peer);
         xpc_connection_set_finalizer_f(obj, finalize_peer);
         xpc_connection_set_target_queue(obj, target_q);

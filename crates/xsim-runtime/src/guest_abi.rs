@@ -86,7 +86,9 @@ impl AbiGuestArch {
 #[serde(rename_all = "snake_case")]
 pub enum GuestBackendKind {
     NativeDarling,
+    /// The ARM64 image, whose loader has `FEXCore` linked in and translates only guest code.
     FexUsermode,
+    /// The `x86_64` image, whose loader has Dynarmic linked in and translates only guest code.
     MldrArm64Jit,
     QemuTcgOracle,
 }

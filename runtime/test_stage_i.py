@@ -83,75 +83,46 @@ class StageIMacRefParityTests(unittest.TestCase):
         matrix_check = next(c for c in report["checks"] if c["name"] == "sdk_framework_matrix_288")
         self.assertIn("sdk-disk=skipped", matrix_check["detail"])
 
-    def test_mocked_ssh_differential_parity_detects_match_and_drift(self) -> None:
+    def test_mac_comparison_runs_the_same_commands_on_both_sides(self) -> None:
+        device: dict[str, object] = dict.fromkeys(("udid", "name", "state"), "x")
+        payload: dict[str, object] = {"devices": {"iOS": [device]}, "devicetypes": [], "pairs": {}, "runtimes": []}
+        booted = payload | {"devices": {"iOS": [device | {"lastBootedAt": "x"}, device]}}
         with tempfile.TemporaryDirectory() as td:
-            fake_xsim = Path(td) / "xsim"
+            calls, fake_xsim = Path(td) / "calls", Path(td) / "xsim"
             fake_xsim.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, sys\n"
-                "args = sys.argv[1:]\n"
-                "if args[:3] == ['simctl', 'list', '--json']:\n"
-                "    dev = {'udid': 'U1', 'name': 'iPhone', 'state': 'Shutdown',\n"
-                "           'deviceTypeIdentifier': 'DT', 'isAvailable': True, 'dataPath': '/d', 'logPath': '/l'}\n"
-                "    print(json.dumps({'devices': {'iOS': [dev]}, 'devicetypes': [{'identifier': 'DT'}],\n"
-                "                      'pairs': {}, 'runtimes': [{'identifier': 'RT'}]}))\n"
-                "    sys.exit(0)\n"
-                "if args[:2] == ['simctl', 'clone']:\n"
-                "    sys.exit(164)\n"
-                "sys.exit(1)\n",
+                f"#!/bin/sh\necho \"$*\" >>'{calls}'\n"
+                f"[ $2 = list ] && echo '{json.dumps(payload)}' && exit\n[ $2 = boot ] && exit 5\nexit 164\n",
                 encoding="utf-8",
             )
             fake_xsim.chmod(0o755)
 
-            def fake_mac_runner(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-                if "list" in cmd:
-                    mac_dev = {
-                        "udid": "U2",
-                        "name": "iPhone",
-                        "state": "Booted",
-                        "deviceTypeIdentifier": "DT",
-                        "isAvailable": True,
-                        "dataPath": "/Users/mac/d",
-                        "logPath": "/Users/mac/l",
-                    }
-                    return subprocess.CompletedProcess(
-                        cmd,
-                        0,
-                        stdout=json.dumps(
-                            {
-                                "devices": {"iOS": [mac_dev]},
-                                "devicetypes": [{"identifier": "DT", "name": "iPhone"}],
-                                "pairs": {},
-                                "runtimes": [{"identifier": "RT", "name": "iOS"}],
-                            }
-                        ),
-                        stderr="",
-                    )
-                return subprocess.CompletedProcess(cmd, 164, stdout="", stderr="Invalid device")
+            def compare(mac_list: dict[str, object], boot_code: int) -> tuple[bool, str]:
+                mac_calls = []
 
-            ok_outcomes = mac_ref_parity.run_ssh_differential(
-                mac_ssh="mac-host",
-                xsim_bin=fake_xsim,
-                env={},
-                udid="11111111-1111-4111-8111-111111111111",
-                runner=fake_mac_runner,
-            )
-            self.assertEqual(len(ok_outcomes), 1)
-            self.assertTrue(ok_outcomes[0].passed)
+                def on_mac(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+                    self.assertEqual(cmd[:3], ["ssh", "mac-host", "xcrun"])
+                    mac_calls.append(" ".join(cmd[3:]))
+                    code = {"list": 0, "boot": boot_code}.get(cmd[4], 164)
+                    return subprocess.CompletedProcess(cmd, code, stdout=json.dumps(mac_list), stderr="")
 
-            def mismatched_mac_runner(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-                if "list" in cmd:
-                    return subprocess.CompletedProcess(cmd, 0, stdout='{"devices":{}}', stderr="")
-                return subprocess.CompletedProcess(cmd, 164, stdout="", stderr="")
-
-            with self.assertRaises(mac_ref_parity.ParityFailureError):
-                mac_ref_parity.run_ssh_differential(
-                    mac_ssh="mac-host",
-                    xsim_bin=fake_xsim,
-                    env={},
-                    udid="11111111-1111-4111-8111-111111111111",
-                    runner=mismatched_mac_runner,
+                calls.unlink(missing_ok=True)
+                [outcome] = mac_ref_parity.run_ssh_differential(
+                    mac_ssh="mac-host", xsim_bin=fake_xsim, env={}, runner=on_mac
                 )
+                self.assertEqual(mac_calls, calls.read_text(encoding="utf-8").splitlines())
+                return outcome.passed, outcome.detail
+
+            # A key that only some devices of the Mac have is not needed.
+            self.assertTrue(compare(booted, 5)[0])
+            passed, detail = compare(booted, 149)
+            self.assertFalse(passed)
+            self.assertIn("boot without a device: exit code 149 on the Mac, 5 in xsim", detail)
+            other = payload | {"devices": {"iOS": [{"udid": "x", "name": "x", "dataPath": "x"}]}, "extra": 1}
+            detail = compare(other, 5)[1]
+            for text in ("`extra` is only", "device: `dataPath` is missing", "device: `state` is only in xsim"):
+                self.assertIn(text, detail)
+            with self.assertRaises(mac_ref_parity.ParityFailureError):
+                compare(booted, 255)
 
     def test_report_writes_json_file_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as td:

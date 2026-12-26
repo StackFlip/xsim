@@ -1,5 +1,8 @@
 //! Golden Apple `xcrun simctl` schema parity, offline lifecycle, and live screenshot integration tests.
 
+#[path = "../../xsim-runtime/src/test_support.rs"]
+mod test_support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -18,8 +21,8 @@ use xsim_serve::ingest::{
     XSIM_FRAME_BGRA, XSIM_FRAME_HEADER_SIZE, XSIM_FRAME_MAGIC, XSIM_FRAME_VERSION_INLINE,
 };
 use xsim_serve::server::ServeHandle;
+use xsim_simctl::capture::{ImageType, screenshot};
 use xsim_simctl::execute::{SimctlContext, execute_simctl};
-use xsim_simctl::session::screenshot_device;
 use xsim_simctl::store::{DeviceSet, device_layout};
 use xsim_simctl::{
     EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, SimctlCommand, parse_simctl_args,
@@ -66,6 +69,7 @@ fn setup_fake_runtime(root: &Path) -> SimctlContext {
         runtime_root: rt_root,
         runtime_version: "26.5".to_owned(),
         runtime_build: "23F77".to_owned(),
+        simulator_arch: xsim_runtime::guest_abi::AbiGuestArch::X86_64,
         launchd_sim_sha256: None,
         ro_hash_index_sha256: None,
         coresim: CoreSimMeta {
@@ -292,7 +296,7 @@ fn full_offline_device_and_app_lifecycle_enforces_apple_exit_codes() {
 
     let erased = execute_simctl(
         &SimctlCommand::Erase {
-            target: xsim_simctl::EraseTarget::Device(udid.clone()),
+            target: xsim_simctl::EraseTarget::Devices(vec![udid.clone()]),
         },
         &ctx,
     );
@@ -355,13 +359,22 @@ fn captures_live_png_screenshot_from_xsim_serve() {
             thread::sleep(Duration::from_millis(80));
 
             let out_png = root.join("out.png");
-            assert_eq!(screenshot_device(&serve, &out_png), Ok(None));
+            let outcome = screenshot(
+                &serve,
+                &out_png,
+                ImageType::Png,
+                xsim_simctl::screen_mask::Mask::Ignored,
+            );
+            assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
             assert!(out_png.is_file());
-            let raw_png = screenshot_device(&serve, Path::new("-"));
-            assert!(raw_png.is_ok());
-            if let Ok(maybe_bytes) = raw_png {
-                assert!(maybe_bytes.is_some());
-            }
+            let raw = screenshot(
+                &serve,
+                Path::new("-"),
+                ImageType::Png,
+                xsim_simctl::screen_mask::Mask::Ignored,
+            )
+            .raw_stdout;
+            assert!(raw.is_some_and(|png| !png.is_empty()));
         }
         drop(handle);
     }
@@ -806,7 +819,6 @@ fn prepare_mock_session(ctx: &SimctlContext, root: &Path) -> std::io::Result<Pat
     reason = "Read the private child test marker at the process boundary"
 )]
 fn booted_guest_commands_and_url_retry() {
-    use std::os::unix::fs::PermissionsExt;
     if let Some(root) = std::env::var_os("XSIM_PHASE_F_MOCK_CHILD") {
         check_guest_calls(Path::new(&root)).unwrap();
         return;
@@ -815,7 +827,7 @@ fn booted_guest_commands_and_url_retry() {
     fs::create_dir_all(&root).unwrap();
     let engine = root.join("podman");
     fs::write(&engine, MOCK_ENGINE).unwrap();
-    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755)).unwrap();
+    test_support::make_executable(&engine).unwrap();
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -877,7 +889,7 @@ fn check_guest_calls(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         "biometric match touch",
         "biometric nonmatch auto",
         "location-start --interval 0.25 --speed 1.5 --distance 10 -1 2 3 4",
-        "location-start --interval 2 1 2",
+        "location-start --interval 2 1 2 3 4",
     ] {
         assert!(
             log.lines().any(|cmd| cmd == expected),
@@ -940,7 +952,15 @@ fn check_ui_and_sensors(
         "",
     );
     check(
-        &["location", "booted", "start", "--interval", "2", "1,2"],
+        &[
+            "location",
+            "booted",
+            "start",
+            "--interval",
+            "2",
+            "1,2",
+            "3,4",
+        ],
         "",
     );
     Ok(())

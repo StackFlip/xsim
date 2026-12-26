@@ -159,11 +159,41 @@ pub fn load_device_set(paths: &XsimPaths) -> Result<DeviceSet, String> {
     serde_json::from_str(&text).map_err(|e| format!("parse `{}` failed: {e}", path.display()))
 }
 
+/// Holds an advisory `flock` and releases it on drop.
+///
+/// Closing the file is not enough. A child forked by another thread shares the open file until it
+/// executes its program, and the kernel keeps the lock while any copy is open. An explicit unlock
+/// releases it for every copy, so the next holder never sees a lock that nobody owns.
+#[derive(Debug)]
+pub struct FileLock(File);
+
+impl FileLock {
+    /// Take ownership of a file whose lock the caller has just acquired.
+    pub(crate) fn from_locked(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl std::ops::Deref for FileLock {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Closing the descriptor still releases the lock if this fails.
+        drop(self.0.unlock());
+    }
+}
+
 /// Acquire an exclusive advisory lock guarding `device_set.json` mutations.
 ///
 /// # Errors
 /// Returns an error string when directory creation, lock file open, or `flock` fails.
-pub fn lock_device_set(paths: &XsimPaths) -> Result<File, String> {
+pub fn lock_device_set(paths: &XsimPaths) -> Result<FileLock, String> {
     let dir = paths.state_dir.join("devices");
     fs::create_dir_all(&dir)
         .map_err(|e| format!("create_dir_all `{}` failed: {e}", dir.display()))?;
@@ -172,7 +202,7 @@ pub fn lock_device_set(paths: &XsimPaths) -> Result<File, String> {
 
 /// Hold an exclusive advisory lock on a stable file across data file replacements,
 /// emitting a waiting diagnostic with owning PID on contention and recording our PID.
-pub(crate) fn lock_file(lock_path: &Path) -> Result<File, String> {
+pub(crate) fn lock_file(lock_path: &Path) -> Result<FileLock, String> {
     lock_file_with_notice(lock_path, |msg| {
         use std::io::Write as _;
         let mut err = std::io::stderr().lock();
@@ -185,7 +215,7 @@ pub(crate) fn lock_file(lock_path: &Path) -> Result<File, String> {
 pub(crate) fn lock_file_with_notice(
     lock_path: &Path,
     mut on_wait: impl FnMut(&str),
-) -> Result<File, String> {
+) -> Result<FileLock, String> {
     use std::io::{Seek as _, SeekFrom, Write as _};
 
     let mut file = File::options()
@@ -218,7 +248,7 @@ pub(crate) fn lock_file_with_notice(
     drop(file.set_len(0));
     drop(writeln!(file, "{}", process::id()));
     drop(file.flush());
-    Ok(file)
+    Ok(FileLock::from_locked(file))
 }
 
 /// Atomically reload, mutate, and persist `device_set.json` under [`lock_device_set`].
