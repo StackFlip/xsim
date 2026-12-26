@@ -41,6 +41,8 @@ pub const XSIM_FRAME_MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub const DMABUF_DESC_LEN: usize = 64;
 
 const READBACK_SLOT_COUNT: usize = 3;
+/// Bound backpressure if the GPU or SHM publisher stops making progress.
+const READBACK_SLOT_WAIT: Duration = Duration::from_millis(500);
 const PRESENT_REQ_PAYLOAD_LEN: usize = 48;
 const PRESENT_REQ_EXTENDED_PAYLOAD_LEN: usize = 52;
 const DRM_FORMAT_MOD_LINEAR: u64 = 0;
@@ -209,6 +211,9 @@ struct PublishJob {
 }
 
 struct PublisherQueue {
+    #[cfg(test)]
+    paused: bool,
+    waiting_for_slot: bool,
     watchdog: Option<(Arc<InFlightOps>, u64)>,
     jobs: VecDeque<PublishJob>,
     shutdown: bool,
@@ -273,7 +278,6 @@ pub struct DisplayPresenter {
     active_canvas: usize,
     last_submitted: Option<u64>,
     readback_slots: Vec<Arc<ReadbackSlot>>,
-    skipped_slot_count: u64,
     shm_dirty_full: Arc<AtomicBool>,
     #[cfg(test)]
     fault: Option<PresentFault>,
@@ -319,6 +323,9 @@ impl DisplayPresenter {
             Some(shm) => {
                 let sync = Arc::new((
                     Mutex::new(PublisherQueue {
+                        #[cfg(test)]
+                        paused: false,
+                        waiting_for_slot: false,
                         watchdog: None,
                         jobs: VecDeque::new(),
                         shutdown: false,
@@ -343,7 +350,6 @@ impl DisplayPresenter {
             active_canvas: 0,
             last_submitted: None,
             readback_slots: Vec::new(),
-            skipped_slot_count: 0,
             shm_dirty_full,
             #[cfg(test)]
             fault: None,
@@ -417,10 +423,10 @@ impl DisplayPresenter {
         })
     }
 
-    /// Copy `src_tex`'s dirty region to the persistent GPU canvas (non-blocking) and queue async SHM publish.
+    /// Copy `src_tex`'s dirty region to the persistent GPU canvas and queue async SHM publish.
     ///
     /// # Errors
-    /// Returns an error if texture formats mismatch, identity-rect invariants fail, or encoding fails.
+    /// Returns an error if texture formats mismatch, identity-rect invariants fail, readback times out, or encoding fails.
     pub fn present_iosurface(
         &mut self,
         src_tex: &Texture,
@@ -457,7 +463,7 @@ impl DisplayPresenter {
     ) -> Result<PresentStats, String> {
         self.ensure_canvas(target, req, src_tex.descriptor().pixel_format, is_full)?;
         let (copy_bpr, copy_bytes) = shm_copy_layout(req, shm_copy_full)?;
-        let claimed_slot = self.try_claim_shm_slot(copy_bytes, req.seq)?;
+        let claimed_slot = self.claim_shm_slot(copy_bytes, req.seq)?;
         let cb = self.encode_and_commit_blit(
             target,
             src_tex,
@@ -708,7 +714,7 @@ impl DisplayPresenter {
         })
     }
 
-    fn try_claim_shm_slot(
+    fn claim_shm_slot(
         &mut self,
         needed_bytes: usize,
         seq: u64,
@@ -716,6 +722,54 @@ impl DisplayPresenter {
         if self.shm_path.is_none() {
             return Ok(None);
         }
+        if self.publisher_thread.is_none() {
+            return Err("display publisher shut down".to_owned());
+        }
+        if let Some(slot) = self.try_claim_shm_slot(needed_bytes)? {
+            return Ok(Some(slot));
+        }
+        // Only the presenter claims slots. Wait before committing the blit so a
+        // final frame cannot succeed without its matching readback.
+        self.wait_for_shm_slot(seq)?;
+        self.try_claim_shm_slot(needed_bytes)?
+            .ok_or_else(|| format!("display readback slot unavailable seq={seq}"))
+            .map(Some)
+    }
+
+    fn wait_for_shm_slot(&self, seq: u64) -> Result<(), String> {
+        let Some(sync) = &self.publisher_sync else {
+            return Err("missing display publisher".to_owned());
+        };
+        let (lock, cond) = &**sync;
+        let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        q.waiting_for_slot = true;
+        #[cfg(test)]
+        if q.paused {
+            q.paused = false;
+            cond.notify_one();
+        }
+        // Recheck under the queue lock in case the publisher released a slot
+        // between the failed claim and registration of this waiter.
+        let (mut q, timeout) = cond
+            .wait_timeout_while(q, READBACK_SLOT_WAIT, |queue| {
+                !queue.shutdown
+                    && self
+                        .readback_slots
+                        .iter()
+                        .all(|s| s.busy.load(Ordering::Acquire))
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        q.waiting_for_slot = false;
+        if q.shutdown {
+            return Err("display publisher shut down".to_owned());
+        }
+        if timeout.timed_out() {
+            return Err(format!("display readback slot timeout seq={seq}"));
+        }
+        Ok(())
+    }
+
+    fn try_claim_shm_slot(&mut self, needed_bytes: usize) -> Result<Option<SlotBusyGuard>, String> {
         for slot in &mut self.readback_slots {
             if slot
                 .busy
@@ -739,9 +793,6 @@ impl DisplayPresenter {
             let grown = SlotBusyGuard(alloc_readback_slot(&self.device, len, needed_bytes)?);
             *slot = Arc::clone(&grown.0);
             return Ok(Some(grown));
-        }
-        if let Some(line) = note_skipped_slot(&mut self.skipped_slot_count, seq) {
-            drop(writeln!(std::io::stderr(), "{line}"));
         }
         Ok(None)
     }
@@ -1308,7 +1359,15 @@ fn run_publisher_loop(
         let (job, watchdog) = {
             let (lock, cond) = &**sync;
             let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            // The previous job dropped its slot before we reacquired the lock.
+            if q.waiting_for_slot {
+                cond.notify_one();
+            }
             while q.jobs.is_empty() && !q.shutdown {
+                q = cond.wait(q).unwrap_or_else(PoisonError::into_inner);
+            }
+            #[cfg(test)]
+            while q.paused && !q.shutdown {
                 q = cond.wait(q).unwrap_or_else(PoisonError::into_inner);
             }
             let Some(next) = q.jobs.pop_front() else {
@@ -1452,7 +1511,7 @@ fn publish_job_bytes(
     } else {
         Some(state.last_slot.filter(|_| state.last_dims == cur_dims)?)
     };
-    // A skipped readback can reuse the previous reader's slot sooner than
+    // A sequence gap can reuse the previous reader's slot sooner than
     // its three-slot safety window predicts. Invalidate before any pixel write.
     if ring.last_published_seq.checked_add(1) != Some(job.seq) {
         ring.sequence().store(0, Ordering::Release);
@@ -1497,12 +1556,6 @@ fn publish_job_bytes(
     state.last_slot = Some(slot_idx);
     state.last_dims = cur_dims;
     Some((slot_idx, copied))
-}
-
-fn note_skipped_slot(count: &mut u64, seq: u64) -> Option<String> {
-    *count = count.saturating_add(1);
-    (*count == 10_u64.pow(count.ilog10()))
-        .then(|| format!("display readback slots busy seq={seq} skipped_slot_count={count}"))
 }
 
 fn log_publisher_error(out: &mut impl Write, count: &mut u64, seq: u64, err: &str) {
@@ -1770,29 +1823,6 @@ fn write_doorbell(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn skipped_slots_report_only_powers_of_ten() {
-        let mut count = 0;
-        let mut notices = Vec::new();
-        for seq in 10..=1010 {
-            if let Some(line) = note_skipped_slot(&mut count, seq) {
-                notices.push(line);
-            }
-        }
-        assert_eq!(count, 1001);
-        assert_eq!(
-            notices,
-            [
-                "display readback slots busy seq=10 skipped_slot_count=1",
-                "display readback slots busy seq=19 skipped_slot_count=10",
-                "display readback slots busy seq=109 skipped_slot_count=100",
-                "display readback slots busy seq=1009 skipped_slot_count=1000",
-            ]
-        );
-        count = u64::MAX;
-        assert!(note_skipped_slot(&mut count, 0).is_none());
-    }
 
     #[test]
     fn publisher_logs_first_eight_then_suppression_and_powers_of_four() {
@@ -2089,6 +2119,65 @@ mod tests {
     }
 
     #[test]
+    fn saturated_publisher_drains_final_partial_on_shutdown() {
+        let _guard = crate::backend::LIVE_VULKAN_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut host = crate::backend::VulkanHost::open(
+            None,
+            crate::config::BackendPreference::Lavapipe,
+            4,
+            None,
+            None,
+        )
+        .unwrap();
+        let src = create_test_tex(&mut host);
+        let overlay = create_overlay_tex(&mut host);
+        let dir = TestDir::new();
+        let path = dir.0.join("frames.shm");
+        let device = host.test_device().clone();
+        let primary = DisplayPresenter::new(device.clone(), Some(path.clone()), None).unwrap();
+        let primary = Arc::new(Mutex::new(primary));
+        let routes = DisplayRouter::new(device, Some(path.clone()), None, Arc::clone(&primary));
+        let secondary = routes.presenter_for(5, 1).unwrap();
+        let mut p = secondary.lock().unwrap();
+        // Block dequeue until the producer has exhausted every readback slot.
+        p.publisher_sync.as_ref().unwrap().0.lock().unwrap().paused = true;
+        let last = u64::try_from(READBACK_SLOT_COUNT).unwrap() + 1;
+        for seq in 1..last {
+            let mut req = frame(seq);
+            req.display_id = 1;
+            if seq == 1 {
+                req.width = 2;
+                req.height = 2;
+                req.stride = 8;
+                req.rect0 = [0, 0, 2, 2];
+            }
+            assert!(p.present_iosurface(&src, &req).unwrap().shm_queued);
+        }
+        primary
+            .lock()
+            .unwrap()
+            .present_iosurface(&src, &frame(1))
+            .unwrap();
+        wait_for_slots(&primary.lock().unwrap());
+        verify_pixels(&path, 1, 0xaa);
+        let partial = PresentIosurfaceReq {
+            rect0: [0, 0, 1, 1],
+            display_id: 1,
+            ..frame(last)
+        };
+        let stats = p.present_iosurface(&overlay, &partial).unwrap();
+        drop(p);
+        routes.unregister_scope_target(5);
+        verify_pixels(&dir.0.join("frames.scope-5.1.shm"), last, 0xbb);
+        assert!(stats.shm_queued);
+        routes.shutdown_all();
+        drop((primary, secondary, routes, src, overlay));
+        assert!(host.shutdown());
+    }
+
+    #[test]
     fn repeated_failures_preserve_slots_and_restore_full_then_partial_pixels() {
         let _guard = crate::backend::LIVE_VULKAN_LOCK
             .lock()
@@ -2110,11 +2199,12 @@ mod tests {
         assert!(p.present_iosurface(&src, &frame(1)).unwrap().shm_queued);
         wait_for_slots(&p);
         let held: Vec<_> = (0..READBACK_SLOT_COUNT)
-            .map(|_| p.try_claim_shm_slot(64, 1).unwrap().unwrap())
+            .map(|_| p.try_claim_shm_slot(64).unwrap().unwrap())
             .collect();
-        assert_eq!(p.skipped_slot_count, 0);
-        assert!(p.try_claim_shm_slot(64, 2).unwrap().is_none());
-        assert_eq!(p.skipped_slot_count, 1);
+        let err = p.present_iosurface(&src, &frame(2)).unwrap_err();
+        assert!(err.contains("readback slot timeout"), "{err}");
+        assert_eq!(p.last_submitted, Some(1));
+        verify_pixels(&path, 1, 0xaa);
         drop(held);
         check_submit_failure(&mut p, &src, &overlay, PresentFault::Grow, 2);
         check_submit_failure(&mut p, &src, &overlay, PresentFault::Encode, 4);
