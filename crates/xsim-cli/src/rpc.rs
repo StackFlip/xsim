@@ -464,6 +464,35 @@ mod tests {
     };
     use crate::tests::stream_context;
     use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    /// Wait until every holder has closed the listener at `path`.
+    ///
+    /// A child that a concurrent test forks holds a copy of the listener until it executes its
+    /// program, so the socket can accept a connection briefly after this process closes it.
+    fn wait_for_listener_close(path: &Path) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match UnixStream::connect(path) {
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => return Ok(()),
+                Err(err) => return Err(err),
+                Ok(_) if Instant::now() >= deadline => {
+                    return Err(io::Error::other("listener still open"));
+                }
+                Ok(_) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
 
     #[test]
     fn oversized_rpc_request_stops_at_first_excess_byte() -> Result<(), String> {
@@ -542,13 +571,17 @@ mod tests {
 
     #[test]
     fn socket_preparation_preserves_non_sockets_and_active_listeners() -> io::Result<()> {
-        let root = PathBuf::from(format!("/tmp/xsim-rpc-{}", std::process::id()));
-        fs::create_dir(&root)?;
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let guard = TempDirGuard(PathBuf::from(format!("/tmp/xsim-rpc-{nanos}")));
+        let root = &guard.0;
+        fs::create_dir(root)?;
         let file = root.join("file");
         let link = root.join("link");
         fs::write(&file, "keep")?;
         symlink("missing", &link)?;
-        for path in [&root, &file, &link] {
+        for path in [root, &file, &link] {
             assert!(prepare_socket_path(path).is_err_and(|err| err.contains("non-socket")));
         }
         assert_eq!(fs::read_to_string(&file)?, "keep");
@@ -558,9 +591,10 @@ mod tests {
         let listener = UnixListener::bind(&socket)?;
         assert!(prepare_socket_path(&socket).is_err_and(|err| err.contains("active")));
         drop(listener);
+        wait_for_listener_close(&socket)?;
         prepare_socket_path(&socket).map_err(io::Error::other)?;
         assert!(!socket.try_exists()?);
-        fs::remove_dir_all(root)
+        Ok(())
     }
 
     #[test]

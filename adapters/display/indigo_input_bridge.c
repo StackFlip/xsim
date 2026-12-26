@@ -1,5 +1,6 @@
-/* Qt input packets become actual Indigo Mach events sent to the guest's
- * registered receive port. Application dispatch remains the guest's job.
+/* Qt input packets become Mach events sent to the guest's registered receive
+ * port: our own message when xsim's input library registered, an Indigo event
+ * when Apple's did. Application dispatch remains the guest's job.
  *
  * Registrations are received for the bridge's whole lifetime, as CoreSimulator's
  * IndigoLegacyHIDServices does from a dispatch source (handleReceive, VM 0x5153).
@@ -39,7 +40,7 @@ extern int pthread_create(void **,const void *,void *(*)(void *),void *), pthrea
 static int trace_origin;
 static uint64_t last_touch_ts, last_key_ts;
 
-struct Client { uint32_t port; int audit_available; uint32_t audit[8]; };
+struct Client { uint32_t port; int own, audit_available; uint32_t audit[8]; };
 struct Bridge {
     uint32_t listener, input;
     struct Client target;
@@ -97,7 +98,8 @@ static int button_slot(uint32_t code)
 static int send_indigo(const struct Client *client,uint64_t sequence,int cleanup,uint32_t type,
                        const struct TouchState *touch,int use_multi,uint32_t code,uint32_t state)
 {
-    unsigned char message[XSIM_INDIGO_MULTITOUCH_SIZE];
+    unsigned char message[XSIM_INDIGO_MULTITOUCH_SIZE] __attribute__((aligned(8)));
+    _Static_assert(sizeof(struct xsim_input_event)<=sizeof(message),"input event fits");
     uint32_t port=client->port;
     uint64_t time=mach_absolute_time();
     if(type==XSIM_INPUT_TOUCH) {
@@ -116,6 +118,15 @@ static int send_indigo(const struct Client *client,uint64_t sequence,int cleanup
     if(type==XSIM_INPUT_KEYBOARD) {
         if(last_key_ts && time<=last_key_ts) time=last_key_ts+1000000ULL;
         last_key_ts=time;
+    }
+    if(client->own) {
+        struct xsim_input_event *event=(void *)message;
+        *event=(struct xsim_input_event){.bits=19,.size=sizeof(*event),.remote_port=port,.id=XSIM_INPUT_EVENT,
+            .time=time,.type=type,.code=code,.state=state,
+            .touching={(uint32_t)touch->touching[0],(uint32_t)touch->touching[1]},
+            .x={touch->x[0],touch->x[1]},.y={touch->y[0],touch->y[1]}};
+        size=sizeof(*event);
+    } else if(type==XSIM_INPUT_KEYBOARD) {
         xsim_indigo_keyboard(message,port,time,7,code,state==XSIM_INPUT_DOWN);
         size=XSIM_INDIGO_KEYBOARD_SIZE;
     } else if(type==XSIM_INPUT_BUTTON) {
@@ -189,12 +200,13 @@ static int retire(struct Bridge *bridge,const char *cause)
  * VM 0x589c-0x591f) refuses a null or dead port and one with no send right. */
 static int registration(struct Bridge *bridge,unsigned char *message,unsigned capacity)
 {
-    struct Client client={xsim_read_u32(message+8),0,{0}};
+    struct Client client={.port=xsim_read_u32(message+8)};
     uint32_t bits=xsim_read_u32(message),size=xsim_read_u32(message+4),id=xsim_read_u32(message+20),type=0;
+    client.own=id==XSIM_INPUT_REGISTER;
     read_audit(message,capacity,&client);
     if(trace_origin) observe_registration(message,&client);
     const char *refusal=0;
-    if(size!=24 || id || (bits&0x80000000u) || (bits&0x1f)!=17 || !client.port) refusal="not an Indigo registration";
+    if(size!=24 || (id && !client.own) || (bits&0x80000000u) || (bits&0x1f)!=17 || !client.port) refusal="not an Indigo registration";
     else if(client.port==0xffffffffu) refusal="event port died before the registration was received";
     else if(mach_port_type(mach_task_self_,client.port,&type) || !(type&0x00010000u)) refusal="event port is no longer a live send right";
     else if(client.port==bridge->target.port) {
@@ -239,8 +251,8 @@ static int registration(struct Bridge *bridge,unsigned char *message,unsigned ca
     }
     uint32_t queued=0,limit=0;
     queue_state(bridge->listener,&queued,&limit);
-    printf("Indigo registration accepted: host_pid=%d registration=%lu event_port=%u audit_pid=%u audit_generation=%u replaced_port=%u replaced=%s replaced_audit_pid=%u listener_queued=%u listener_queue_limit=%u\n",
-           getpid(),bridge->accepted,client.port,client.audit_available?client.audit[5]:0,client.audit_available?client.audit[7]:0,
+    printf("Indigo registration accepted: host_pid=%d registration=%lu library=%s event_port=%u audit_pid=%u audit_generation=%u replaced_port=%u replaced=%s replaced_audit_pid=%u listener_queued=%u listener_queue_limit=%u\n",
+           getpid(),bridge->accepted,client.own?"xsim":"Apple",client.port,client.audit_available?client.audit[5]:0,client.audit_available?client.audit[7]:0,
            old.port,replaced,old.audit_available?old.audit[5]:0,queued,limit); fflush(0);
     return 0;
 }

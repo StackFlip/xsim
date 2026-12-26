@@ -12,7 +12,7 @@ pub const MAX_IN_FLIGHT_SUBMITS: u8 = 16;
 pub const DEFAULT_MAX_IN_FLIGHT_SUBMITS: u8 = 8;
 
 /// Usage banner returned for `--help` and CLI parsing failures.
-pub const DAEMON_USAGE: &str = "Usage: xsim-gpud --socket <path> [--cache-dir <path>] [--shm-path <path>] [--display-socket <path>] [--backend auto|hardware|lavapipe] [--device-uuid <uuid>] [--max-in-flight <1..=16>] [--max-clients <n>] [--max-client-textures <n>] [--max-client-buffers <n>] [--max-client-vram-bytes <bytes>] [--quiet] [--frame-trace]";
+pub const DAEMON_USAGE: &str = "Usage: xsim-gpud --socket <path> [--cache-dir <path>] [--shm-path <path>] [--display-socket <path>] [--backend auto|hardware|lavapipe] [--device-uuid <uuid>] [--max-in-flight <1..=16>] [--max-clients <n>] [--idle-timeout-secs <n>] [--max-client-textures <n>] [--max-client-buffers <n>] [--max-client-vram-bytes <bytes>] [--quiet] [--frame-trace]";
 
 /// Vulkan execution and backing allocation strategy for `xsim-gpud`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +164,7 @@ pub struct DaemonArgs {
     pub quiet: bool,
     pub frame_trace: bool,
     pub enable_ksm: bool,
+    pub idle_timeout_secs: Option<u64>,
 }
 
 /// Unified configuration for the host `xsim-gpud` daemon process.
@@ -314,6 +315,10 @@ fn apply_daemon_flag(
             args.max_in_flight = parse_max_in_flight(&val.to_string_lossy())?;
             args.quota.in_flight_per_client = usize::from(args.max_in_flight);
         }
+        "--idle-timeout-secs" => {
+            let val = next_arg_value(iter, flag)?;
+            args.idle_timeout_secs = Some(parse_positive_u64(flag, &val.to_string_lossy())?);
+        }
         "--max-clients" => {
             let val = next_arg_value(iter, "--max-clients")?;
             args.quota.clients = parse_positive_usize("--max-clients", &val.to_string_lossy())?;
@@ -371,6 +376,7 @@ where
         quiet: env_quiet,
         frame_trace: env_frame_trace,
         enable_ksm: false,
+        idle_timeout_secs: None,
     };
     let mut quiet = env_quiet;
     let mut frame_trace = env_frame_trace;
@@ -397,6 +403,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_timeout_is_opt_in_and_positive() -> Result<(), String> {
+        let base = ["--socket", "/test"];
+        assert_eq!(
+            parse_daemon_args(base, false, false)?.idle_timeout_secs,
+            None
+        );
+        let parse = |value| {
+            parse_daemon_args(
+                ["--socket", "/test", "--idle-timeout-secs", value],
+                false,
+                false,
+            )
+        };
+        assert_eq!(parse("300")?.idle_timeout_secs, Some(300));
+        for value in ["0", "-1", "bad"] {
+            assert!(parse(value).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn validates_async_gpud_defaults_and_rejects_blocking_hot_path() {

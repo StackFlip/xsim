@@ -446,6 +446,15 @@ class ReleaseVerificationTests(unittest.TestCase):
             subprocess.run(["bash", "-eu", "-c", script], cwd=src, env=env, check=True)
             for binary in build_release.HOST_BINARIES:
                 self.assertTrue((dest / "usr/bin" / binary).is_file())
+            shared = dest / "usr/share/xsim"
+            self.assertTrue(os.access(shared / "iokit-power-bridge", os.X_OK))
+            self.assertTrue((shared / "adapters/kernel/sim_kernel_init.c").is_file())
+            subprocess.run(
+                ["python3", "-I", "-B", str(shared / "runtime/prepare_runtime.py"), "--help"],
+                cwd=dest,
+                check=True,
+                capture_output=True,
+            )
             policy = dest / "usr/share/polkit-1/actions/dev.stackflip.xsim.policy"
             self.assertTrue(policy.is_file())
             for license_file in (src / "share/xsim/licenses").iterdir():

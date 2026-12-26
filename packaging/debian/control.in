@@ -5,7 +5,7 @@ Section: devel
 Priority: optional
 Maintainer: StackFlip <releases@stackflip.dev>
 Homepage: https://stackflip.dev
-Depends: libc6, podman | docker.io
+Depends: libc6, libsystemd0, podman | docker.io
 Recommends: mesa-vulkan-drivers | nvidia-vulkan-icd
 Description: StackFlip iOS Simulator runtime and simctl platform for Linux
  Executes unmodified Apple iOS Simulator binaries inside an upstream OCI

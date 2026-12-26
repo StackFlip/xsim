@@ -9,7 +9,7 @@ use crate::auth::ServeOptions;
 use crate::codec_ffi::CodecPreference;
 
 /// CLI usage summary for `xsim serve` and `xsim-serve`.
-pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--prefetch-dyld-dir <PATH>] [--http-listen <ADDR:PORT>] [--a11y-socket <PATH>] [--audio-socket <PATH>] [--webinspector-socket <PATH>] [--mdns-socket <PATH>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--watch-only] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
+pub const SERVE_USAGE: &str = "usage: xsim serve --display-socket <PATH> --input-socket <PATH> [--shm-path <PATH>] [--serve-socket <PATH>] [--prefetch-dyld-dir <PATH>] [--http-listen <ADDR:PORT>] [--a11y-socket <PATH>] [--audio-socket <PATH>] [--webinspector-socket <PATH>] [--mdns-socket <PATH>] [--allow-host-port <PORT[,PORT...]>] [--audio-backend auto|pipewire|pulse|null] [--simctl-bin <PATH>] [--simctl-udid <UDID>] [--simctl-state-dir <PATH>] [--simctl-runtimes-dir <PATH>] [--simctl-engine <ENGINE>] [--ffmpeg-bin <PATH>] [--watch-only] [--auth-token <TOKEN>] [--oauth-secret <SECRET>] [--oauth-issuer <ISSUER>] [--oauth-audience <AUD>] [--oauth-client <ID:SECRET>] [--codec auto|nvenc|vaapi|openh264] [--state-dir <PATH>] [--disable-mcp] [--quiet] [--frame-trace]";
 
 /// Selected host audio output backend for guest `audio.sock` PCM streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -271,6 +271,7 @@ impl ServeParseBuilder {
             | "--simctl-engine" => return self.apply_control(args, idx, flag),
             "--auth-token" | "--oauth-secret" | "--oauth-issuer" | "--oauth-audience"
             | "--oauth-client" | "--codec" | "--state-dir" | "--disable-mcp" | "--watch-only"
+            | "--allow-host-port"
                 if self.options.is_some() =>
             {
                 return self.apply_runtime_option(args, idx, flag);
@@ -320,6 +321,12 @@ impl ServeParseBuilder {
             }
             "--codec" => opts.codec_preference = CodecPreference::parse(&val)?,
             "--state-dir" => opts.state_dir = Some(PathBuf::from(val)),
+            "--allow-host-port" => {
+                let parsed = crate::host_ports::parse_allow_host_ports(&val)?;
+                opts.allow_host_ports.extend(parsed);
+                opts.allow_host_ports =
+                    crate::host_ports::validate_allow_host_ports(&opts.allow_host_ports)?;
+            }
             other => return Err(format!("unknown option flag {other:?}")),
         }
         Ok(())

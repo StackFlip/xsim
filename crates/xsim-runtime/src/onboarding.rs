@@ -457,7 +457,7 @@ mod tests {
             stamp.display()
         );
         fs::write(&podman, script).unwrap();
-        fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&podman).unwrap();
 
         let env = BTreeMap::from([("PATH".to_owned(), bin.display().to_string())]);
         let mut lines = Vec::new();

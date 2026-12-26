@@ -234,6 +234,10 @@ fn appctl_source_uses_verified_spis_and_drops_liverpool() {
         assert!(src.contains(needle), "missing `{needle}`");
     }
     assert!(!src.contains("kTCCServiceLiverpool"));
+    // An installed app must not go on running its old version.
+    let install = src.split("static int cmd_install(").nth(1).unwrap();
+    let install = install.split("static int cmd_uninstall(").next().unwrap();
+    assert!(install.contains("if (ok) {\n        end_old_version(bid);"));
     for token in SIZE_TOKENS {
         assert!(src.contains(&format!("\"{token}\"")), "missing `{token}`");
     }
@@ -279,14 +283,27 @@ fn phase_f_parser_rejects_invalid_options() {
         for value in ["0", "-1", "NaN", "inf", "bad"] {
             let args = argv(&["location", "booted", "start", option, value, "1,2"]);
             assert!(parse_simctl_args(&args).is_err(), "{args:?}");
+            let joined = format!("{option}={value}");
+            let args = argv(&["location", "booted", "start", &joined, "1,2"]);
+            assert!(parse_simctl_args(&args).is_err(), "{args:?}");
         }
+        for joined in [format!("{option}="), format!("{option}=1=2")] {
+            let args = argv(&["location", "booted", "start", &joined, "1,2"]);
+            assert!(parse_simctl_args(&args).is_err(), "{args:?}");
+        }
+        let spaced = argv(&["location", "booted", "start", option, "25", "1,2", "3,4"]);
+        let joined = format!("{option}=25");
+        let joined = argv(&["location", "booted", "start", &joined, "1,2", "3,4"]);
+        let parsed = parse_simctl_args(&joined);
+        assert!(parsed.is_ok(), "{joined:?}");
+        assert_eq!(parsed, parse_simctl_args(&spaced));
     }
 }
 
 #[test]
 fn biometric_and_create_have_typed_bindings() {
     use xsim_simctl::command_table::{COMMAND_TABLE, find_by_mcp};
-    assert_eq!(COMMAND_TABLE.len(), 50);
+    assert_eq!(COMMAND_TABLE.len(), 54);
     let spec = find_by_rpc("sim.biometric").unwrap();
     assert_eq!(find_by_mcp("sim_biometric"), Some(spec));
     for op in ["enroll", "unenroll", "status", "match", "nonmatch"] {

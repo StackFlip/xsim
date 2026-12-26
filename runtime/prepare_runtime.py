@@ -15,7 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -25,6 +25,7 @@ REPO_ROOT = RUNTIME_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from runtime import coresim_archive  # noqa: E402
 from runtime.adhoc_codesign import sign_macho_adhoc  # noqa: E402
 from runtime.common import (  # noqa: E402
     CONTAINER_DYLD_CACHE_MOUNT,
@@ -40,15 +41,31 @@ from runtime.common import (  # noqa: E402
     sha256_bytes,
     sha256_file,
 )
+from runtime.device_types import write_device_types  # noqa: E402
 from runtime.phase_g_webinspector_bridge import compile_webinspector_bridge  # noqa: E402
 from runtime.phase_g_xcuitest_bridge import compile_xcuitest_bridge  # noqa: E402
 from runtime.phase_h_net_bridge import compile_net_proxy_bridge  # noqa: E402
 
-EXPECTED_TRAMPOLINE_SPECIAL_ADDR = 0x10000169A
-EXPECTED_TRAMPOLINE_SPAWN_ADDR = 0x1000016EA
-EXPECTED_TRAMPOLINE_SPECIAL_BYTES = bytes.fromhex("4489fee807020000")
-EXPECTED_TRAMPOLINE_SPAWN_BYTES = bytes.fromhex("4989d8e893010000")
-EXPECTED_TRAMPOLINE_SPAWN_RETURN = "0x16f2"
+CPU_TYPES = {"x86_64": 0x01000007, "arm64": 0x0100000C}
+
+
+class TrampolineCallsites(NamedTuple):
+    """The last 8 bytes of code before two calls in Apple's `launchd_sim_trampoline`, and their addresses."""
+
+    special_addr: int
+    special_bytes: bytes
+    spawn_addr: int
+    spawn_bytes: bytes
+
+
+TRAMPOLINE_CALLSITES = {
+    "x86_64": TrampolineCallsites(
+        0x10000169A, bytes.fromhex("4489fee807020000"), 0x1000016EA, bytes.fromhex("4989d8e893010000")
+    ),
+    "arm64": TrampolineCallsites(
+        0x100001858, bytes.fromhex("82008052b0000094"), 0x10000189C, bytes.fromhex("e40313aa8d000094")
+    ),
+}
 
 SIM_SYSTEM_LIBS = (
     "libxsim_kernel_base.dylib",
@@ -68,15 +85,25 @@ EXPECTED_SIM_KERNEL_EXPORTS = (
     "_getattrlistbulk",
 )
 
-EXPECTED_DYLD_CACHE_FILES = (
-    "dyld_sim_shared_cache_x86_64",
-    "dyld_sim_shared_cache_x86_64.01",
-    "dyld_sim_shared_cache_x86_64.02",
-    "dyld_sim_shared_cache_x86_64.03",
-    "dyld_sim_shared_cache_x86_64.04",
-    "dyld_sim_shared_cache_x86_64.05",
-    "dyld_sim_shared_cache_x86_64.map",
-)
+
+class DyldCacheFormat(NamedTuple):
+    """What Apple's cache builder writes for one architecture."""
+
+    magic: bytes
+    files: tuple[str, ...]
+
+
+DYLD_CACHES = {
+    "x86_64": DyldCacheFormat(
+        b"dyld_v1  x86_64",
+        tuple(f"dyld_sim_shared_cache_x86_64{end}" for end in ("", ".01", ".02", ".03", ".04", ".05", ".map")),
+    ),
+    # The larger address range of arm64 needs fewer files.
+    "arm64": DyldCacheFormat(
+        b"dyld_v1   arm64",
+        tuple(f"dyld_sim_shared_cache_arm64{end}" for end in ("", ".01", ".map")),
+    ),
+}
 
 ENTITLEMENTS_MAGIC = b"XSIM_ENTITLEMENTS_V1\n"
 SLOT5_MAGIC = 0xFADE7171
@@ -132,7 +159,9 @@ def make_tree_writable_for_replace(root: Path) -> None:
                 os.chmod(p, mode | 0o200)
 
 
-def build_sim_kernel_tbd(exports_trie_text: str, install_name: str) -> tuple[str, list[str]]:
+def build_sim_kernel_tbd(
+    exports_trie_text: str, install_name: str, arch: str = "x86_64"
+) -> tuple[str, list[str]]:
     """Parse `llvm-objdump --exports-trie` output and generate a TAPI v4 `.tbd` re-export stub."""
     names = re.findall(r"^0x[0-9A-Fa-f]+\s+(\S+)", exports_trie_text, re.MULTILINE)
     unique_names = list(dict.fromkeys(names))
@@ -141,48 +170,100 @@ def build_sim_kernel_tbd(exports_trie_text: str, install_name: str) -> tuple[str
     tbd = (
         "--- !tapi-tbd\n"
         "tbd-version: 4\n"
-        "targets: [ x86_64-macos ]\n"
+        f"targets: [ {arch}-macos ]\n"
         f"install-name: {json.dumps(install_name)}\n"
         "exports:\n"
-        "  - targets: [ x86_64-macos ]\n"
+        f"  - targets: [ {arch}-macos ]\n"
         f"    symbols: [ {', '.join(unique_names)} ]\n"
         "...\n"
     )
     return tbd, unique_names
 
 
-def extract_trampoline_macros(trampoline_bytes: bytes) -> tuple[list[str], dict[str, str]]:
+def extract_trampoline_macros(trampoline_bytes: bytes, arch: str = "x86_64") -> tuple[list[str], dict[str, str]]:
     """Validate Apple `launchd_sim_trampoline` UUID + callsites and emit compiler defines."""
-    image = MachOImage(trampoline_bytes)
+    sites = TRAMPOLINE_CALLSITES[arch]
+    image = MachOImage(trampoline_bytes, CPU_TYPES[arch])
     tramp_uuid = image.extract_uuid()
-    special_off = image.file_offset(EXPECTED_TRAMPOLINE_SPECIAL_ADDR)
-    spawn_off = image.file_offset(EXPECTED_TRAMPOLINE_SPAWN_ADDR)
+    special_off = image.file_offset(sites.special_addr)
+    spawn_off = image.file_offset(sites.spawn_addr)
     actual_special = image.data[special_off : special_off + 8]
     actual_spawn = image.data[spawn_off : spawn_off + 8]
-    if actual_special != EXPECTED_TRAMPOLINE_SPECIAL_BYTES or actual_spawn != EXPECTED_TRAMPOLINE_SPAWN_BYTES:
+    if actual_special != sites.special_bytes or actual_spawn != sites.spawn_bytes:
         raise ValueError(
             "Supplied launchd_sim_trampoline ABI does not match expected SETEXEC callsites: "
             f"special={actual_special.hex()} spawn={actual_spawn.hex()}"
         )
+    spawn_return = hex((sites.spawn_addr + 8) & 0xFFFFFFFF)
     macros = [
         "-DXSIM_TRAMPOLINE_UUID=" + ",".join(hex(b) for b in tramp_uuid),
         "-DXSIM_TRAMPOLINE_SPAWN_CALLSITE=" + ",".join(hex(b) for b in actual_spawn),
-        f"-DXSIM_TRAMPOLINE_SPAWN_RETURN={EXPECTED_TRAMPOLINE_SPAWN_RETURN}",
+        f"-DXSIM_TRAMPOLINE_SPAWN_RETURN={spawn_return}",
     ]
+    if arch != "x86_64":
+        macros += [
+            "-DXSIM_TRAMPOLINE_SPECIAL_CALLSITE=" + ",".join(hex(b) for b in actual_special),
+            f"-DXSIM_TRAMPOLINE_SPECIAL_RETURN={hex((sites.special_addr + 8) & 0xFFFFFFFF)}",
+        ]
     meta = {
-        "x86_uuid": tramp_uuid.hex(),
-        "special_addr": hex(EXPECTED_TRAMPOLINE_SPECIAL_ADDR),
-        "spawn_addr": hex(EXPECTED_TRAMPOLINE_SPAWN_ADDR),
-        "spawn_return_offset": EXPECTED_TRAMPOLINE_SPAWN_RETURN,
+        ("x86_uuid" if arch == "x86_64" else "uuid"): tramp_uuid.hex(),
+        "special_addr": hex(sites.special_addr),
+        "spawn_addr": hex(sites.spawn_addr),
+        "spawn_return_offset": spawn_return,
     }
+    if arch != "x86_64":
+        meta["arch"] = arch
     return macros, meta
+
+
+def sysroot_arch(sysroot_dir: Path) -> str:
+    """Return the simulator architecture that the image's Darling libraries were built for."""
+    library = sysroot_dir / "usr/lib/system/libxsim_kernel.dylib"
+    with library.open("rb") as handle:
+        header = handle.read(8)
+    if len(header) == 8:
+        magic, cpu = struct.unpack("<2I", header)
+        for arch, cpu_type in CPU_TYPES.items():
+            if magic == MachOImage.MH_MAGIC_64 and cpu == cpu_type:
+                return arch
+    raise ValueError(f"Expected a thin x86_64 or arm64 Mach-O library: {library}")
+
+
+def _macho_cpu_types(header: bytes) -> set[int]:
+    """Return the CPU types of a thin or universal Mach-O file; empty when it is neither or cut short."""
+    if len(header) < 8:
+        return set()
+    magic, cpu = struct.unpack_from("<2I", header)
+    if magic == MachOImage.MH_MAGIC_64:
+        return {cpu}
+    magic, count = struct.unpack_from(">2I", header)
+    if magic != 0xCAFEBABE or len(header) < 8 + 20 * count:
+        return set()
+    return {struct.unpack_from(">I", header, 8 + 20 * index)[0] for index in range(count)}
+
+
+def display_arch(sysroot_dir: Path) -> str:
+    """Return the architecture of the display and input programs that run beside the simulator.
+
+    They load Apple's macOS frameworks, which have x86_64 and arm64e slices only, so they are x86_64 wherever the
+    image's Darling runs that, also next to an arm64 simulator.
+    """
+    library = sysroot_dir / "usr/lib/libSystem.B.dylib"
+    with library.open("rb") as handle:
+        cpus = _macho_cpu_types(handle.read(4096))
+    for arch in ("x86_64", "arm64"):
+        if CPU_TYPES[arch] in cpus:
+            return arch
+    raise ValueError(f"Expected an x86_64 or arm64 Mach-O library: {library}")
 
 
 def _is_hex(value: str, length: int) -> bool:
     return len(value) == length and all(c in "0123456789abcdef" for c in value)
 
 
-def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> dict[str, object]:
+def verify_and_install_catalog_v2(
+    catalog_dir: Path, out_catalog_dir: Path, *, launchd_sim: Path | None = None
+) -> dict[str, object]:
     """Validate XSIM_CATALOG_V2 (`server.v2.tsv` + `entitlements.bin`) and install `0444` copies."""
     catalog_dir = Path(catalog_dir)
     tsv_src = catalog_dir / "server.v2.tsv"
@@ -190,8 +271,10 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
     if not tsv_src.is_file() or not ent_src.is_file():
         raise FileNotFoundError(f"Expected server.v2.tsv and entitlements.bin in {catalog_dir}")
 
-    tsv_bytes = tsv_src.read_bytes()
-    ent_bytes = ent_src.read_bytes()
+    with tsv_src.open("rb") as source:
+        tsv_bytes = source.read(4 * 1024 * 1024)
+    with ent_src.open("rb") as source:
+        ent_bytes = source.read(32 * 1024 * 1024 + 1)
     if not tsv_bytes or len(tsv_bytes) >= 4 * 1024 * 1024:
         raise ValueError(f"Unexpected server.v2.tsv size: {len(tsv_bytes)}")
     if not ent_bytes or len(ent_bytes) > 32 * 1024 * 1024:
@@ -209,10 +292,15 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
     if not _is_hex(gen_sha, 64) or not _is_hex(ent_sha, 64):
         raise ValueError("Malformed SHA-256 in XSIM_CATALOG_V2 header")
 
+    prefix = ENTITLEMENTS_MAGIC + gen_sha.encode("ascii") + b"\n"
+    if not ent_bytes.startswith(prefix):
+        raise ValueError("entitlements.bin generation does not match server.v2.tsv")
     actual_ent_sha = sha256_bytes(ent_bytes)
     if actual_ent_sha != ent_sha:
         raise ValueError(f"entitlements.bin SHA mismatch: header={ent_sha}, actual={actual_ent_sha}")
 
+    if len(lines) < 2:
+        raise ValueError("Signature catalog contains no records")
     for line_no, raw_line in enumerate(lines[1:], start=2):
         fields = raw_line.split("\t")
         if len(fields) != 24:
@@ -221,6 +309,9 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
             raise ValueError(f"Line {line_no}: invalid image/slice/cdhash digest")
         if not (_is_hex(fields[9], 64) and _is_hex(fields[10], 64) and _is_hex(fields[11], 64)):
             raise ValueError(f"Line {line_no}: invalid verdict/policy/validator digest")
+        file_size, offset, size, code_limit = map(int, fields[2:6])
+        if offset < 0 or offset + size > file_size or not 0 < code_limit <= size:
+            raise ValueError(f"Line {line_no}: invalid image slice or code limit")
         if not fields[7]:
             raise ValueError(f"Line {line_no}: empty bundle identifier")
         for idx, magic in ((12, SLOT5_MAGIC), (15, SLOT7_MAGIC), (18, None), (21, None)):
@@ -233,13 +324,21 @@ def verify_and_install_catalog_v2(catalog_dir: Path, out_catalog_dir: Path) -> d
                 continue
             if not _is_hex(blob_sha, 64):
                 raise ValueError(f"Line {line_no}: invalid blob sha at col {idx}")
-            if off > len(ent_bytes) or length > len(ent_bytes) - off:
+            if off < len(prefix) or length < 0 or off > len(ent_bytes) or length > len(ent_bytes) - off:
                 raise ValueError(f"Line {line_no}: span out of entitlements.bin bounds")
             blob = ent_bytes[off : off + length]
             if sha256_bytes(blob) != blob_sha:
                 raise ValueError(f"Line {line_no}: blob SHA mismatch at col {idx}")
             if magic is not None and (len(blob) < 8 or struct.unpack_from(">II", blob, 0) != (magic, length)):
                 raise ValueError(f"Line {line_no}: invalid slot magic {magic:#x} at col {idx}")
+
+    if launchd_sim is not None:
+        # A consistent pair can still belong to another runtime build. This checks
+        # membership only. The catalog producer must validate the signatures.
+        info = launchd_sim.stat()
+        candidates = _catalog_candidates(lines[1:]).get(info.st_size)
+        if candidates is None or _hash_candidate(launchd_sim, info, candidates) is None:
+            raise ValueError("Signature catalog does not match this runtime's launchd_sim image and slice")
 
     make_tree_writable_for_replace(out_catalog_dir)
     if out_catalog_dir.exists():
@@ -608,6 +707,37 @@ def build_runtime_indexes(
     return ino, ro
 
 
+def describe_devices(root: Path, device_profile: Path | None, version: str = "") -> dict[str, object]:
+    """Choose the device type that a simulator gets by default, from the ones below `root`."""
+    root = Path(root).resolve()
+    if device_profile is None:
+        devicetypes = root / "Library/Developer/CoreSimulator/Profiles/DeviceTypes"
+        preferred = devicetypes / "iPhone 17e.simdevicetype/Contents/Resources/profile.plist"
+        if preferred.is_file():
+            device_profile = preferred
+        else:
+            candidates = sorted(devicetypes.glob("*.simdevicetype/Contents/Resources/profile.plist"))
+            if not candidates:
+                raise FileNotFoundError(f"No profile.plist found under {devicetypes}")
+            device_profile = candidates[0]
+    else:
+        device_profile = Path(device_profile).resolve()
+        if not device_profile.is_file():
+            raise FileNotFoundError(f"Missing device profile plist: {device_profile}")
+        if not device_profile.is_relative_to(root):
+            raise ValueError(f"Device profile {device_profile} must live under --coresim-root {root}")
+
+    profile = plistlib.loads(device_profile.read_bytes())
+    return {
+        "coresim_root": str(root),
+        "coresimulator_version": version,
+        "device_profile_rel": str(device_profile.relative_to(root)),
+        "device_profile_sha256": sha256_file(device_profile),
+        "device_type_name": device_profile.parent.parent.parent.name.removesuffix(".simdevicetype"),
+        "model_identifier": str(profile.get("modelIdentifier", "")),
+    }
+
+
 def verify_coresim_root(coresim_root: Path, device_profile: Path | None) -> dict[str, object]:
     """Verify user-supplied CoreSimulator frameworks and device type profile exist readably."""
     coresim_root = Path(coresim_root).resolve()
@@ -635,52 +765,31 @@ def verify_coresim_root(coresim_root: Path, device_profile: Path | None) -> dict
     if not (sim_hid / "SimulatorHID").is_file():
         raise FileNotFoundError(f"Missing SimulatorHID binary under: {sim_hid}")
 
-    if device_profile is None:
-        devicetypes = coresim_root / "Library/Developer/CoreSimulator/Profiles/DeviceTypes"
-        preferred = devicetypes / "iPhone 17e.simdevicetype/Contents/Resources/profile.plist"
-        if preferred.is_file():
-            device_profile = preferred
-        else:
-            candidates = sorted(devicetypes.glob("*.simdevicetype/Contents/Resources/profile.plist"))
-            if not candidates:
-                raise FileNotFoundError(f"No profile.plist found under {devicetypes}")
-            device_profile = candidates[0]
-    else:
-        device_profile = Path(device_profile).resolve()
-        if not device_profile.is_file():
-            raise FileNotFoundError(f"Missing device profile plist: {device_profile}")
-        if not device_profile.is_relative_to(coresim_root):
-            raise ValueError(f"Device profile {device_profile} must live under --coresim-root {coresim_root}")
-
-    profile = plistlib.loads(device_profile.read_bytes())
     cs_info = plistlib.loads(coresim_info.read_bytes())
-    return {
-        "coresim_root": str(coresim_root),
-        "coresimulator_version": str(cs_info.get("CFBundleVersion", "")),
-        "device_profile_rel": str(device_profile.relative_to(coresim_root)),
-        "device_profile_sha256": sha256_file(device_profile),
-        "device_type_name": device_profile.parent.parent.parent.name.removesuffix(".simdevicetype"),
-        "model_identifier": str(profile.get("modelIdentifier", "")),
-    }
+    return describe_devices(coresim_root, device_profile, str(cs_info.get("CFBundleVersion", "")))
 
 
 def verify_dyld_cache_dir(dyld_cache_dir: Path | None) -> dict[str, object] | None:
-    """Validate optional uncompressed `dyld_sim_shared_cache_x86_64*` directory."""
+    """Validate an optional uncompressed `dyld_sim_shared_cache_<arch>*` directory of one architecture."""
     if dyld_cache_dir is None:
         return None
     cache_dir = Path(dyld_cache_dir).resolve()
     if not cache_dir.is_dir():
         raise FileNotFoundError(f"Missing dyld shared cache dir: {cache_dir}")
+    found = [arch for arch, cache in DYLD_CACHES.items() if (cache_dir / cache.files[0]).is_file()]
+    if not found:
+        raise FileNotFoundError(f"Missing dyld shared cache file: {cache_dir}/dyld_sim_shared_cache_<arch>")
+    if len(found) > 1:
+        raise ValueError(f"dyld shared cache dir mixes {' and '.join(found)}: {cache_dir}")
     files: dict[str, int] = {}
-    for rel in EXPECTED_DYLD_CACHE_FILES:
+    for rel in DYLD_CACHES[found[0]].files:
         p = cache_dir / rel
         if not p.is_file() or p.stat().st_size == 0:
             raise FileNotFoundError(f"Missing or empty dyld shared cache file: {p}")
         files[rel] = p.stat().st_size
-    return {"path": str(cache_dir), "files": files}
+    return {"path": str(cache_dir), "arch": found[0], "files": files}
 
 
-DYLD_CACHE_HEADER_MAGIC = b"dyld_v1  x86_64"
 DYLD_CACHE_VERIFY_PATHS = (
     "/usr/lib/libobjc.A.dylib",
     "/usr/lib/system/libdyld.dylib",
@@ -692,16 +801,16 @@ DYLD_SIM_RESOURCES_FILES = (
 )
 
 
-def verify_dyld_cache_matches_runtime(cache_dir: Path, runtime_root: Path) -> dict[str, object]:
-    """Verify `dyld_sim_shared_cache_x86_64` image `(inode, mtime)` entries match `runtime_root`."""
-    header_path = Path(cache_dir).resolve() / "dyld_sim_shared_cache_x86_64"
+def verify_dyld_cache_matches_runtime(cache_dir: Path, runtime_root: Path, arch: str) -> dict[str, object]:
+    """Verify `dyld_sim_shared_cache_<arch>` image `(inode, mtime)` entries match `runtime_root`."""
+    header_path = Path(cache_dir).resolve() / DYLD_CACHES[arch].files[0]
     rr = Path(runtime_root).resolve()
     if not header_path.is_file():
         raise FileNotFoundError(f"Missing dyld shared cache header: {header_path}")
 
     with header_path.open("rb") as fh:
         hdr = fh.read(512)
-        if len(hdr) < 512 or not hdr.startswith(DYLD_CACHE_HEADER_MAGIC):
+        if len(hdr) < 512 or not hdr.startswith(DYLD_CACHES[arch].magic):
             raise ValueError(f"Unexpected dyld cache header magic in {header_path}: {hdr[:16]!r}")
         images_off, images_cnt = struct.unpack_from("<2I", hdr, 0x1C0)
         if images_off == 0 or images_cnt == 0:
@@ -781,6 +890,37 @@ def _ensure_uncompressed_dir_if_btrfs(target_dir: Path) -> None:
         raise RuntimeError(f"Expected compression=none on {target_dir}, got {prop!r}")
 
 
+SIM_RESOURCES_MOUNT = "/var/lib/xsim/sim-resources"
+DYLD_CACHE_PREFIX = "/tmp/xsim-dyld/pfx"
+
+
+def dyld_cache_script(arch: str, *, force: bool = False, verbose: bool = True) -> str:
+    """Return the in-container script that runs Apple's cache builder on the mounted runtime."""
+    tools = darwin_path("/usr/local/libexec/xsim/dyld-cache-tools")
+    resources = darwin_path(SIM_RESOURCES_MOUNT)
+    flags = (" -verbose -stats" if verbose else "") + (" -force" if force else "")
+    return (
+        "set -eu\n"
+        "trap 'darling shutdown >/dev/null 2>&1 || true' EXIT\n"
+        # Not `darling shell`, which starts the login shell of the container user's account. Outside a
+        # simulator boot that is the default /bin/zsh, which the image does not have.
+        "darling exec /usr/libexec/darling/usr/bin/env "
+        f"DYLD_LIBRARY_PATH={shlex.quote(tools)} "
+        f"DYLD_FALLBACK_LIBRARY_PATH={shlex.quote(tools)} "
+        f"DYLD_INSERT_LIBRARIES={shlex.quote(tools + '/redirect_host_libs.dylib')} "
+        f"XSIM_DYLD_STUB_LIBS_DIR={shlex.quote(tools + '/stub-host-libs')} "
+        f"{shlex.quote(resources + '/update_dyld_sim_shared_cache')} "
+        f"-root {shlex.quote(darwin_path(CONTAINER_RUNTIME_MOUNT))} "
+        f"-cache_dir {shlex.quote(darwin_path(CONTAINER_DYLD_CACHE_MOUNT))} "
+        f"-arch {shlex.quote(arch)} "
+        f"-dylib_order_file {shlex.quote(resources + '/dylib-order.txt')} "
+        f"-dirty_data_order_file {shlex.quote(resources + '/dirty-data-segments-order.txt')}"
+        f"{flags}\n"
+        f"chmod 0755 {shlex.quote(CONTAINER_DYLD_CACHE_MOUNT)}\n"
+        f"chmod 0644 {shlex.quote(CONTAINER_DYLD_CACHE_MOUNT)}/*\n"
+    )
+
+
 def build_dyld_sim_shared_cache(
     *,
     runtime_root: Path,
@@ -788,10 +928,11 @@ def build_dyld_sim_shared_cache(
     out_cache_dir: Path,
     image: str,
     engine: str,
+    arch: str = "x86_64",
     force: bool = False,
     min_free_gib: int = DEFAULT_MIN_FREE_GIB,
 ) -> dict[str, object]:
-    """Build an uncompressed `dyld_sim_shared_cache_x86_64*` directory matching `runtime_root`."""
+    """Build an uncompressed `dyld_sim_shared_cache_<arch>*` directory matching `runtime_root`."""
     rr = Path(runtime_root).resolve()
     res_dir = Path(sim_resources_dir).resolve()
     cache_dir = Path(out_cache_dir).resolve()
@@ -804,7 +945,7 @@ def build_dyld_sim_shared_cache(
     if not force and cache_dir.is_dir():
         try:
             existing = verify_dyld_cache_dir(cache_dir)
-            matched = verify_dyld_cache_matches_runtime(cache_dir, rr)
+            matched = verify_dyld_cache_matches_runtime(cache_dir, rr, arch)
         except (FileNotFoundError, ValueError):
             pass
         else:
@@ -823,51 +964,27 @@ def build_dyld_sim_shared_cache(
     staged.mkdir(parents=True, exist_ok=True)
     _ensure_uncompressed_dir_if_btrfs(staged)
 
-    res_mount = "/var/lib/xsim/sim-resources"
-    tools_darwin = "/Volumes/SystemRoot/usr/local/libexec/xsim/dyld-cache-tools"
-    res_darwin = darwin_path(res_mount)
-    rr_darwin = darwin_path(CONTAINER_RUNTIME_MOUNT)
-    cache_darwin = darwin_path(CONTAINER_DYLD_CACHE_MOUNT)
-    force_flag = " -force" if force else ""
-    container_script = (
-        "set -eu\n"
-        "trap 'darling shutdown >/dev/null 2>&1 || true' EXIT\n"
-        "darling shell /usr/bin/env "
-        f"DYLD_LIBRARY_PATH={shlex.quote(tools_darwin)} "
-        f"DYLD_FALLBACK_LIBRARY_PATH={shlex.quote(tools_darwin)} "
-        f"DYLD_INSERT_LIBRARIES={shlex.quote(tools_darwin + '/redirect_host_libs.dylib')} "
-        f"XSIM_DYLD_STUB_LIBS_DIR={shlex.quote(tools_darwin + '/stub-host-libs')} "
-        f"{shlex.quote(res_darwin + '/update_dyld_sim_shared_cache')} "
-        f"-root {shlex.quote(rr_darwin)} "
-        f"-cache_dir {shlex.quote(cache_darwin)} "
-        "-arch x86_64 "
-        f"-dylib_order_file {shlex.quote(res_darwin + '/dylib-order.txt')} "
-        f"-dirty_data_order_file {shlex.quote(res_darwin + '/dirty-data-segments-order.txt')} "
-        f"-verbose -stats{force_flag}\n"
-        f"chmod 0755 {shlex.quote(CONTAINER_DYLD_CACHE_MOUNT)}\n"
-        f"chmod 0644 {shlex.quote(CONTAINER_DYLD_CACHE_MOUNT)}/*\n"
-    )
     argv = build_oci_run_argv(
         engine=engine,
         image=image,
         session_id=f"dyldcache-{os.getpid()}",
         mounts=(
             (rr, CONTAINER_RUNTIME_MOUNT, "ro"),
-            (res_dir, res_mount, "ro"),
+            (res_dir, SIM_RESOURCES_MOUNT, "ro"),
             (staged, CONTAINER_DYLD_CACHE_MOUNT, "rw"),
         ),
         env_vars=(
-            ("DPREFIX", "/tmp/xsim-dyld/pfx"),
+            ("DPREFIX", DYLD_CACHE_PREFIX),
             ("DSERVER_LOG_LEVEL", "warning"),
         ),
-        command=("bash", "-c", container_script),
+        command=("bash", "-c", dyld_cache_script(arch, force=force)),
     )
     img_idx = argv.index(image)
     argv[img_idx:img_idx] = ["--tmpfs", "/tmp/xsim-dyld:rw,size=256m"]
     subprocess.run(argv, check=True)
 
     verify_dyld_cache_dir(staged)
-    matched = verify_dyld_cache_matches_runtime(staged, rr)
+    matched = verify_dyld_cache_matches_runtime(staged, rr, arch)
 
     old_dir = cache_dir.with_name(cache_dir.name + ".old")
     if old_dir.exists():
@@ -942,6 +1059,44 @@ def extract_toolchain_from_image(image: str, engine: str, toolchain_dir: Path) -
     return receipt
 
 
+UNPACK_SCRIPT = """
+set -eu
+mkdir -p /tmp/ios-mount
+apfs-fuse -o ro /ios.dmg /tmp/ios-mount
+trap 'fusermount3 -u /tmp/ios-mount || true' EXIT
+rr=""
+for cand in \\
+    /tmp/ios-mount/root/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot \\
+    /tmp/ios-mount/root/*.simruntime/Contents/Resources/RuntimeRoot \\
+    /tmp/ios-mount/root/RuntimeRoot; do
+  if [ -f "$cand/System/Library/CoreServices/SystemVersion.plist" ]; then
+    rr="$cand"
+    break
+  fi
+done
+if [ -z "$rr" ]; then
+  plist=$(find /tmp/ios-mount/root -maxdepth 15 \\
+    -path '*/Contents/Resources/RuntimeRoot/System/Library/CoreServices/SystemVersion.plist' | head -n 1 || true)
+  if [ -n "$plist" ]; then
+    rr=$(dirname "$(dirname "$(dirname "$(dirname "$plist")")")")
+  fi
+fi
+if [ -z "$rr" ]; then
+  echo "RuntimeRoot SystemVersion.plist not found in DMG" >&2
+  exit 2
+fi
+echo "Unpacking $rr ..." >&2
+cp -dR --preserve=mode,timestamps "$rr"/. /var/lib/xsim/unpack/
+if [ -d /var/lib/xsim/sim-resources ]; then
+  for name in update_dyld_sim_shared_cache dylib-order.txt dirty-data-segments-order.txt; do
+    if [ -f "$rr/../$name" ]; then
+      cp --preserve=mode,timestamps "$rr/../$name" /var/lib/xsim/sim-resources/
+    fi
+  done
+fi
+"""
+
+
 def unpack_runtime_root_from_dmg(
     *,
     dmg_path: Path,
@@ -962,35 +1117,6 @@ def unpack_runtime_root_from_dmg(
         shutil.rmtree(staged)
     staged.mkdir(parents=True, exist_ok=True)
 
-    container_script = """
-set -eu
-mkdir -p /ios-mount
-apfs-fuse -o ro /ios.dmg /ios-mount
-trap 'fusermount3 -u /ios-mount || true' EXIT
-rr=""
-for cand in \\
-    /ios-mount/root/Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime/Contents/Resources/RuntimeRoot \\
-    /ios-mount/root/*.simruntime/Contents/Resources/RuntimeRoot \\
-    /ios-mount/root/RuntimeRoot; do
-  if [ -f "$cand/System/Library/CoreServices/SystemVersion.plist" ]; then
-    rr="$cand"
-    break
-  fi
-done
-if [ -z "$rr" ]; then
-  plist=$(find /ios-mount/root -maxdepth 15 \\
-    -path '*/Contents/Resources/RuntimeRoot/System/Library/CoreServices/SystemVersion.plist' | head -n 1 || true)
-  if [ -n "$plist" ]; then
-    rr=$(dirname "$(dirname "$(dirname "$(dirname "$plist")")")")
-  fi
-fi
-if [ -z "$rr" ]; then
-  echo "RuntimeRoot SystemVersion.plist not found in DMG" >&2
-  exit 2
-fi
-echo "Unpacking $rr ..." >&2
-cp -dR --preserve=mode,timestamps "$rr"/. /var/lib/xsim/unpack/
-"""
     session_id = f"unpack-{os.getpid()}"
     argv = build_oci_run_argv(
         engine=engine,
@@ -1000,7 +1126,7 @@ cp -dR --preserve=mode,timestamps "$rr"/. /var/lib/xsim/unpack/
             (dmg_path, "/ios.dmg", "ro"),
             (staged, "/var/lib/xsim/unpack", "rw"),
         ),
-        command=("bash", "-c", container_script),
+        command=("bash", "-c", UNPACK_SCRIPT),
     )
     subprocess.run(argv, check=True)
     make_tree_readonly(staged)
@@ -1025,6 +1151,7 @@ def build_per_runtime_bridges(
     sim_system_dir: Path,
     bridges_dir: Path,
     clean_dir: bool = True,
+    arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile the two runtime-bound Mach-O adapters (`libsystem_sim_kernel.dylib` & `XsimBootstrapSpawn.dylib`)."""
     clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
@@ -1036,11 +1163,18 @@ def build_per_runtime_bridges(
     else:
         bridges_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=bridges_dir) as tmp:
-        return _compile_runtime_pair(runtime_root, sysroot_dir, bridges_dir, Path(tmp), clang, lld, objdump)
+        return _compile_runtime_pair(runtime_root, sysroot_dir, bridges_dir, Path(tmp), clang, lld, objdump, arch)
 
 
 def _compile_runtime_pair(
-    runtime_root: Path, sysroot_dir: Path, bridges_dir: Path, work: Path, clang: str, lld: str, objdump: str
+    runtime_root: Path,
+    sysroot_dir: Path,
+    bridges_dir: Path,
+    work: Path,
+    clang: str,
+    lld: str,
+    objdump: str,
+    arch: str,
 ) -> dict[str, object]:
     link_dir = work / "sim-link"
     link_dir.mkdir()
@@ -1050,17 +1184,17 @@ def _compile_runtime_pair(
     if not orig_sim_kernel.is_file():
         raise FileNotFoundError(f"Missing original simulator kernel dylib: {orig_sim_kernel}")
     exports_text = subprocess.check_output(
-        [objdump, "--macho", "--arch=x86_64", "--exports-trie", str(orig_sim_kernel)],
+        [objdump, "--macho", f"--arch={arch}", "--exports-trie", str(orig_sim_kernel)],
         text=True,
     )
     orig_install_name = darwin_path(f"{CONTAINER_RUNTIME_MOUNT}/usr/lib/system/libsystem_sim_kernel.dylib")
-    tbd_text, export_names = build_sim_kernel_tbd(exports_text, orig_install_name)
+    tbd_text, export_names = build_sim_kernel_tbd(exports_text, orig_install_name, arch)
     tbd_path = work / "original-sim-kernel.tbd"
     tbd_path.write_text(tbd_text)
 
     base_cflags = [
         clang,
-        "--target=x86_64-apple-macos11.0",
+        f"--target={arch}-apple-macos11.0",
         "-std=c11",
         "-O2",
         "-ffreestanding",
@@ -1090,7 +1224,7 @@ def _compile_runtime_pair(
             lld,
             "-dylib",
             "-arch",
-            "x86_64",
+            arch,
             "-platform_version",
             "macos",
             "11.0",
@@ -1121,7 +1255,7 @@ def _compile_runtime_pair(
     set_macho_platform(sim_kernel_out, 7)
 
     built_exports = subprocess.check_output(
-        [objdump, "--macho", "--arch=x86_64", "--exports-trie", str(sim_kernel_out)],
+        [objdump, "--macho", f"--arch={arch}", "--exports-trie", str(sim_kernel_out)],
         text=True,
     )
     for sym in EXPECTED_SIM_KERNEL_EXPORTS:
@@ -1132,7 +1266,7 @@ def _compile_runtime_pair(
     trampoline = runtime_root / "sbin/launchd_sim_trampoline"
     if not trampoline.is_file():
         raise FileNotFoundError(f"Missing Apple host trampoline: {trampoline}")
-    tramp_macros, tramp_meta = extract_trampoline_macros(trampoline.read_bytes())
+    tramp_macros, tramp_meta = extract_trampoline_macros(trampoline.read_bytes(), arch)
 
     spawn_objs: list[Path] = []
     for src_name, extra in (
@@ -1154,7 +1288,7 @@ def _compile_runtime_pair(
             lld,
             "-dylib",
             "-arch",
-            "x86_64",
+            arch,
             "-platform_version",
             "macos",
             "11.0",
@@ -1243,6 +1377,8 @@ def compile_iokit_power_bridge(output_path: Path) -> dict[str, object]:
 def compile_spawn_stdio_bridge(
     output_path: Path,
     runtime_version: str = "26.5",
+    *,
+    arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile opt-in iOS-simulator stdio capture dylib from `adapters/display/spawn_stdio_sim.c`."""
     clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
@@ -1259,7 +1395,7 @@ def compile_spawn_stdio_bridge(
         subprocess.run(
             [
                 clang,
-                f"--target=x86_64-apple-ios{runtime_version}-simulator",
+                f"--target={arch}-apple-ios{runtime_version}-simulator",
                 "-std=c11",
                 "-O2",
                 "-ffreestanding",
@@ -1278,13 +1414,13 @@ def compile_spawn_stdio_bridge(
         tbd.write_text(
             "--- !tapi-tbd\n"
             "tbd-version:     4\n"
-            "targets:         [ x86_64-ios-simulator ]\n"
+            f"targets:         [ {arch}-ios-simulator ]\n"
             "install-name:    '/usr/lib/libSystem.B.dylib'\n"
             "current-version: 1.0.0\n"
             "compatibility-version: 1.0.0\n"
             "exports:\n"
-            "  - targets:         [ x86_64-ios-simulator ]\n"
-            "    symbols:         [ _close, _dup2, _getenv, _open, _unsetenv ]\n"
+            f"  - targets:         [ {arch}-ios-simulator ]\n"
+            "    symbols:         [ ___stdoutp, _close, _dup2, _getenv, _open, _setvbuf, _unsetenv ]\n"
             "...\n"
         )
         install_name = darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/XsimSpawnStdioSim.dylib")
@@ -1292,7 +1428,7 @@ def compile_spawn_stdio_bridge(
             [
                 lld,
                 "-arch",
-                "x86_64",
+                arch,
                 "-platform_version",
                 "ios-simulator",
                 runtime_version,
@@ -1318,6 +1454,8 @@ def compile_spawn_stdio_bridge(
 def compile_indigo_input_bridge(
     output_path: Path,
     sysroot_dir: Path,
+    *,
+    arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile host Mach-O `indigo-input-bridge` from `adapters/display/indigo_input_bridge.c`."""
     clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
@@ -1342,7 +1480,7 @@ def compile_indigo_input_bridge(
             subprocess.run(
                 [
                     clang,
-                    "--target=x86_64-apple-macos11.0",
+                    f"--target={arch}-apple-macos11.0",
                     "-ffreestanding",
                     "-O2",
                     "-Wall",
@@ -1363,7 +1501,7 @@ def compile_indigo_input_bridge(
             [
                 lld,
                 "-arch",
-                "x86_64",
+                arch,
                 "-platform_version",
                 "macos",
                 "11.0",
@@ -1375,6 +1513,217 @@ def compile_indigo_input_bridge(
                 "-o",
                 str(staged),
                 *objs,
+            ],
+            check=True,
+        )
+        staged.chmod(0o555)
+        staged.replace(output_path)
+    return {
+        "path": str(output_path),
+        "sha256": sha256_file(output_path),
+    }
+
+
+def compile_sfb_listener_bridge(
+    output_path: Path,
+    sysroot_dir: Path,
+    *,
+    arch: str = "x86_64",
+) -> dict[str, object]:
+    """Compile host Mach-O `sfb-listener`, the display server for Apple's screen library."""
+    return _compile_display_server("sfb_listener.c", output_path, sysroot_dir, arch=arch)
+
+
+def compile_screen_server_bridge(
+    output_path: Path,
+    sysroot_dir: Path,
+    *,
+    arch: str = "x86_64",
+) -> dict[str, object]:
+    """Compile host Mach-O `screen-server`, the display server for xsim's own screen library."""
+    return _compile_display_server("screen_server.c", output_path, sysroot_dir, arch=arch)
+
+
+def _compile_display_server(source: str, output_path: Path, sysroot_dir: Path, *, arch: str) -> dict[str, object]:
+    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
+    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    adapters_display = REPO_ROOT / "adapters" / "display"
+    sources: tuple[Path, ...] = (
+        adapters_display / source,
+        adapters_display / "iosurface_export.c",
+        adapters_display / "bootstrap_legacy.c",
+        adapters_display / "bootstrap_host.c",
+    )
+    for src in sources:
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing {output_path.name} source: {src}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        work = Path(tmp)
+        staged = work / output_path.name
+        objs: list[str] = []
+        for idx, src in enumerate(sources):
+            obj = work / f"obj-{idx}-{src.stem}.o"
+            subprocess.run(
+                [
+                    clang,
+                    f"--target={arch}-apple-macos11.0",
+                    "-ffreestanding",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fno-stack-protector",
+                    "-fblocks",
+                    "-c",
+                    str(src),
+                    "-o",
+                    str(obj),
+                ],
+                check=True,
+            )
+            objs.append(str(obj))
+        cf_tbd = work / "CoreFoundation.tbd"
+        cf_tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            f"targets:         [ {arch}-macos ]\n"
+            "install-name:    '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'\n"
+            "exports:\n"
+            f"  - targets:         [ {arch}-macos ]\n"
+            "    symbols:         [ _CFRelease ]\n"
+            "...\n"
+        )
+        iosurf_tbd = work / "XsimIOSurface.tbd"
+        iosurf_tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            f"targets:         [ {arch}-macos ]\n"
+            "install-name:    '@rpath/XsimIOSurface.dylib'\n"
+            "exports:\n"
+            f"  - targets:         [ {arch}-macos ]\n"
+            "    symbols:\n"
+            "      - _IOSurfaceGetBaseAddress\n"
+            "      - _IOSurfaceGetBytesPerRow\n"
+            "      - _IOSurfaceGetHeight\n"
+            "      - _IOSurfaceGetID\n"
+            "      - _IOSurfaceGetPixelFormat\n"
+            "      - _IOSurfaceGetWidth\n"
+            "      - _IOSurfaceLock\n"
+            "      - _IOSurfaceLookupFromMachPort\n"
+            "      - _IOSurfaceUnlock\n"
+            "...\n"
+        )
+        disp_rpath = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
+        subprocess.run(
+            [
+                lld,
+                "-arch",
+                arch,
+                "-platform_version",
+                "macos",
+                "11.0",
+                "11.0",
+                "-syslibroot",
+                str(sysroot_dir),
+                f"-L{sysroot_dir / 'usr/lib'}",
+                "-lSystem",
+                str(cf_tbd),
+                str(iosurf_tbd),
+                "-rpath",
+                "@executable_path",
+                "-rpath",
+                disp_rpath,
+                "-o",
+                str(staged),
+                *objs,
+            ],
+            check=True,
+        )
+        staged.chmod(0o555)
+        staged.replace(output_path)
+    return {
+        "path": str(output_path),
+        "sha256": sha256_file(output_path),
+    }
+
+
+def compile_fast_fs_bridge(
+    output_path: Path,
+    runtime_version: str = "26.5",
+    *,
+    arch: str = "x86_64",
+) -> dict[str, object]:
+    """Build `XsimFastFsSim.dylib` (realpath$DARWIN_EXTSN fast path) for simulator processes."""
+    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
+    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    src = REPO_ROOT / "adapters" / "kernel" / "realpath_fast_sim.c"
+    if not src.is_file():
+        raise FileNotFoundError(f"Missing realpath_fast_sim source: {src}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        work = Path(tmp)
+        obj = work / "realpath_fast_sim.o"
+        sys_tbd = work / "libSystem.B.tbd"
+        kern_tbd = work / "libsystem_kernel.tbd"
+        staged = work / output_path.name
+        subprocess.run(
+            [
+                clang,
+                f"--target={arch}-apple-ios{runtime_version}-simulator",
+                "-std=c11",
+                "-ffreestanding",
+                "-O2",
+                "-fPIC",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fno-stack-protector",
+                "-c",
+                str(src),
+                "-o",
+                str(obj),
+            ],
+            check=True,
+        )
+        sys_tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            f"targets:         [ {arch}-ios-simulator ]\n"
+            "install-name:    '/usr/lib/system/libsystem_c.dylib'\n"
+            "exports:\n"
+            f"  - targets:         [ {arch}-ios-simulator ]\n"
+            "    symbols:         [ '_realpath$DARWIN_EXTSN' ]\n"
+            "...\n"
+        )
+        kern_tbd.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version:     4\n"
+            f"targets:         [ {arch}-ios-simulator ]\n"
+            "install-name:    '/usr/lib/system/libsystem_kernel.dylib'\n"
+            "exports:\n"
+            f"  - targets:         [ {arch}-ios-simulator ]\n"
+            "    symbols:         [ ___linux_syscall ]\n"
+            "...\n"
+        )
+        install_name = darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/XsimFastFsSim.dylib")
+        subprocess.run(
+            [
+                lld,
+                "-arch",
+                arch,
+                "-platform_version",
+                "ios-simulator",
+                runtime_version,
+                runtime_version,
+                "-dylib",
+                "-install_name",
+                install_name,
+                "-o",
+                str(staged),
+                str(obj),
+                str(sys_tbd),
+                str(kern_tbd),
             ],
             check=True,
         )
@@ -1425,6 +1774,11 @@ def compile_a11y_host_bridge(
             check=True,
         )
         symbols = (
+            "__dyld_image_count",
+            "__dyld_get_image_header",
+            "__dyld_get_image_name",
+            "__dyld_get_shared_cache_range",
+            "_dyld_image_path_containing_address",
             "___error",
             "_bzero",
             "_calloc",
@@ -1491,9 +1845,223 @@ def compile_a11y_host_bridge(
     return {"path": str(output_path), "sha256": sha256_file(output_path)}
 
 
+INPUT_CLIENT_IMPORTS: dict[str, tuple[str, ...]] = {
+    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation": (
+        "_CFArrayCreate",
+        "_CFDictionaryCreateMutable",
+        "_CFDictionaryGetValue",
+        "_CFDictionaryRemoveValue",
+        "_CFDictionarySetValue",
+        "_CFNumberCreate",
+        "_CFRelease",
+        "_CFRetain",
+        "___CFConstantStringClassReference",
+        "_kCFBooleanTrue",
+        "_kCFTypeArrayCallBacks",
+        "_kCFTypeDictionaryKeyCallBacks",
+        "_kCFTypeDictionaryValueCallBacks",
+    ),
+    "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit": (
+        "_IOHIDEventAppendEvent",
+        "_IOHIDEventCreateDigitizerEvent",
+        "_IOHIDEventCreateDigitizerFingerEvent",
+        "_IOHIDEventCreateKeyboardEvent",
+        "_IOHIDEventSetIntegerValue",
+        "__IOHIDEventSystemAddService",
+        "__IOHIDServiceCreateVirtual",
+        "__IOHIDServiceDispatchEvent",
+    ),
+    "/usr/lib/libobjc.A.dylib": (
+        "_OBJC_CLASS_$_NSObject",
+        "_OBJC_METACLASS_$_NSObject",
+        "__objc_empty_cache",
+        "_objc_msgSendSuper2",
+        "_objc_release",
+    ),
+    "/usr/lib/libSystem.B.dylib": (
+        "_NDR_record",
+        "_bootstrap_look_up",
+        "_bootstrap_port",
+        "_clock_gettime",
+        "_dispatch_async_f",
+        "_dispatch_release",
+        "_dispatch_retain",
+        "_fflush",
+        "_free",
+        "_mach_msg",
+        "_mach_msg_destroy",
+        "_mach_port_allocate",
+        "_mach_port_deallocate",
+        "_mach_port_destroy",
+        "_mach_reply_port",
+        "_mach_task_self_",
+        "_malloc",
+        "_memset",
+        "_os_unfair_lock_lock",
+        "_os_unfair_lock_unlock",
+        "_printf",
+        "_pthread_create",
+        "_pthread_detach",
+        "_usleep",
+    ),
+}
+
+SCREEN_CLIENT_IMPORTS: dict[str, tuple[str, ...]] = {
+    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation": (
+        "_CFArrayCreate",
+        "_CFArrayGetCount",
+        "_CFArrayGetValueAtIndex",
+        "_CFDictionaryCreate",
+        "_CFEqual",
+        "_CFErrorCreate",
+        "_CFRelease",
+        "_CFRetain",
+        "_CFSetApplyFunction",
+        "_CFSetContainsValue",
+        "_CFSetCreate",
+        "_CFSetCreateMutable",
+        "_CFSetCreateMutableCopy",
+        "_CFSetRemoveValue",
+        "_CFSetSetValue",
+        "_CFStringCreateWithCString",
+        "___CFConstantStringClassReference",
+        "_kCFAllocatorDefault",
+        "_kCFErrorLocalizedDescriptionKey",
+        "_kCFTypeArrayCallBacks",
+        "_kCFTypeDictionaryKeyCallBacks",
+        "_kCFTypeDictionaryValueCallBacks",
+        "_kCFTypeSetCallBacks",
+    ),
+    "/System/Library/Frameworks/IOSurface.framework/IOSurface": (
+        "_IOSurfaceCreateMachPort",
+        "_IOSurfaceGetHeight",
+        "_IOSurfaceGetID",
+        "_IOSurfaceGetWidth",
+    ),
+    "/usr/lib/libobjc.A.dylib": (
+        "_OBJC_CLASS_$_NSObject",
+        "_OBJC_METACLASS_$_NSObject",
+        "__objc_empty_cache",
+        "_objc_alloc_init",
+        "_objc_msgSendSuper2",
+    ),
+    "/usr/lib/libSystem.B.dylib": (
+        "__Block_copy",
+        "__Block_object_assign",
+        "__Block_object_dispose",
+        "__Block_release",
+        "__NSConcreteGlobalBlock",
+        "__NSConcreteStackBlock",
+        "_dispatch_async",
+        "_dispatch_once",
+        "_dispatch_queue_create",
+        "_dispatch_release",
+        "_dispatch_retain",
+        "_mach_msg",
+        "_mach_port_allocate",
+        "_mach_port_deallocate",
+        "_mach_port_mod_refs",
+        "_mach_task_self_",
+        "_memcpy",
+        "_memset",
+        "_mig_get_reply_port",
+    ),
+}
+
+
+def write_library_stubs(directory: Path, imports: Mapping[str, Sequence[str]], arch: str) -> list[str]:
+    """Write one linker stub for each library of iOS in `imports`, so that linking needs no Apple SDK."""
+    stubs: list[str] = []
+    for library, symbols in imports.items():
+        stub = directory / f"{Path(library).name}.tbd"
+        stub.write_text(
+            "--- !tapi-tbd\n"
+            "tbd-version: 4\n"
+            f"targets: [ {arch}-ios-simulator ]\n"
+            f"install-name: '{library}'\n"
+            "exports:\n"
+            f"  - targets: [ {arch}-ios-simulator ]\n"
+            f"    symbols: [ {', '.join(symbols)} ]\n"
+            "...\n"
+        )
+        stubs.append(str(stub))
+    return stubs
+
+
+def _compile_ios_library(
+    sources: Sequence[str], imports: Mapping[str, Sequence[str]], output_path: Path, runtime_version: str, arch: str
+) -> dict[str, object]:
+    """Compile display adapters into one library that iOS loads by its path. `imports` lists the functions of iOS."""
+    if arch not in ("x86_64", "arm64"):
+        raise ValueError(f"Unsupported simulator architecture: {arch}")
+    clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
+    lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        work = Path(tmp)
+        staged = work / output_path.name
+        target = f"{arch}-apple-ios{runtime_version}-simulator"
+        flags = [
+            "-ffreestanding",
+            "-O2",
+            "-fPIC",
+            "-fblocks",
+            "-fno-objc-arc",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fno-stack-protector",
+        ]
+        inputs: list[str] = []
+        for name in sources:
+            src = REPO_ROOT / "adapters" / "display" / name
+            if not src.is_file():
+                raise FileNotFoundError(f"Missing source of {output_path.name}: {src}")
+            obj = work / f"{src.stem}.o"
+            subprocess.run([clang, f"--target={target}", *flags, "-c", str(src), "-o", str(obj)], check=True)
+            inputs.append(str(obj))
+        inputs += write_library_stubs(work, imports, arch)
+        platform = ["-arch", arch, "-platform_version", "ios-simulator", runtime_version, runtime_version]
+        inside = output_path.name if output_path.suffix else f"{output_path.parent.name}/{output_path.name}"
+        name = ["-install_name", darwin_path(f"{CONTAINER_PREPARED_MOUNT}/bridges/{inside}")]
+        subprocess.run([lld, *platform, "-dylib", *name, "-o", str(staged), *inputs], check=True)
+        staged.chmod(0o555)
+        staged.replace(output_path)
+    return {"path": str(output_path), "sha256": sha256_file(output_path)}
+
+
+def compile_screen_client_bridge(
+    output_path: Path, runtime_version: str = "26.5", *, arch: str = "x86_64"
+) -> dict[str, object]:
+    """Compile the screen library that iOS loads, in place of Apple's SimFramebuffer from Xcode."""
+    return _compile_ios_library(["screen_client_sim.m"], SCREEN_CLIENT_IMPORTS, output_path, runtime_version, arch)
+
+
+def compile_input_client_bridge(
+    framework: Path, runtime_version: str = "26.5", *, arch: str = "x86_64"
+) -> dict[str, object]:
+    """Compile the touch and key library that iOS loads as a bundle, in place of Apple's SimulatorHID from Xcode."""
+    name = framework.stem
+    sources = ["input_client_sim.m", "bootstrap_legacy.c"]
+    result = _compile_ios_library(sources, INPUT_CLIENT_IMPORTS, framework / name, runtime_version, arch)
+    info = {
+        "CFBundleExecutable": name,
+        "CFBundleIdentifier": f"org.xsim.{name}",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": name,
+        "CFBundlePackageType": "FMWK",
+        "CFBundleVersion": "1",
+        "NSPrincipalClass": "XsimInput",
+    }
+    (framework / "Info.plist").write_bytes(plistlib.dumps(info))
+    return result
+
+
 def compile_audio_host_bridge(
     output_path: Path,
     runtime_version: str = "26.5",
+    *,
+    arch: str = "x86_64",
 ) -> dict[str, object]:
     """Compile iOS-simulator CoreAudio HAL interpose dylib from `adapters/display/audio_host_sim.c`."""
     clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
@@ -1511,7 +2079,7 @@ def compile_audio_host_bridge(
         subprocess.run(
             [
                 clang,
-                f"--target=x86_64-apple-ios{runtime_version}-simulator",
+                f"--target={arch}-apple-ios{runtime_version}-simulator",
                 "-std=c11",
                 "-O2",
                 "-ffreestanding",
@@ -1531,12 +2099,12 @@ def compile_audio_host_bridge(
         sys_tbd.write_text(
             "--- !tapi-tbd\n"
             "tbd-version:     4\n"
-            "targets:         [ x86_64-ios-simulator ]\n"
+            f"targets:         [ {arch}-ios-simulator ]\n"
             "install-name:    '/usr/lib/libSystem.B.dylib'\n"
             "current-version: 1.0.0\n"
             "compatibility-version: 1.0.0\n"
             "exports:\n"
-            "  - targets:         [ x86_64-ios-simulator ]\n"
+            f"  - targets:         [ {arch}-ios-simulator ]\n"
             "    symbols:\n"
             "      - ___error\n"
             "      - _close\n"
@@ -1544,6 +2112,7 @@ def compile_audio_host_bridge(
             "      - _dlsym\n"
             "      - _getenv\n"
             "      - _mach_absolute_time\n"
+            "      - _mach_timebase_info\n"
             "      - _memcpy\n"
             "      - _memset\n"
             "      - _nanosleep\n"
@@ -1561,20 +2130,26 @@ def compile_audio_host_bridge(
         ca_tbd.write_text(
             "--- !tapi-tbd\n"
             "tbd-version:     4\n"
-            "targets:         [ x86_64-ios-simulator ]\n"
+            f"targets:         [ {arch}-ios-simulator ]\n"
             "install-name:    '/System/Library/Frameworks/CoreAudio.framework/CoreAudio'\n"
             "current-version: 1.0.0\n"
             "compatibility-version: 1.0.0\n"
             "exports:\n"
-            "  - targets:         [ x86_64-ios-simulator ]\n"
+            f"  - targets:         [ {arch}-ios-simulator ]\n"
             "    symbols:\n"
             "      - _AudioDeviceCreateIOProcID\n"
             "      - _AudioDeviceCreateIOProcIDWithBlock\n"
             "      - _AudioDeviceDestroyIOProcID\n"
             "      - _AudioDeviceGetCurrentTime\n"
+            "      - _AudioDeviceGetNearestStartTime\n"
             "      - _AudioDeviceStart\n"
+            "      - _AudioDeviceStartAtTime\n"
             "      - _AudioDeviceStop\n"
+            "      - _AudioDeviceTranslateTime\n"
+            "      - _AudioHardwareCreateAggregateDevice\n"
+            "      - _AudioHardwareDestroyAggregateDevice\n"
             "      - _AudioObjectAddPropertyListener\n"
+            "      - _AudioObjectExists\n"
             "      - _AudioObjectGetPropertyData\n"
             "      - _AudioObjectGetPropertyDataSize\n"
             "      - _AudioObjectHasProperty\n"
@@ -1588,7 +2163,7 @@ def compile_audio_host_bridge(
             [
                 lld,
                 "-arch",
-                "x86_64",
+                arch,
                 "-platform_version",
                 "ios-simulator",
                 runtime_version,
@@ -1621,6 +2196,7 @@ APPCTL_ENTITLEMENTS: dict[str, object] = {
     "com.apple.backboardd.debugapplications": True,
     "com.apple.backboardd.launchapplications": True,
     "com.apple.backboardd.setDeviceOrientation": True,
+    "com.apple.das.bgassertions": True,
     "com.apple.frontboard.debugapplications": True,
     "com.apple.frontboard.launchapplications": True,
     "com.apple.frontboard.open": True,
@@ -1695,14 +2271,146 @@ def resolve_ios_sim_sdk(sdk_root: Path | None = None) -> Path | None:
     return None
 
 
+# What `xsim_appctl.m` uses of iOS. A new function in the source needs its name here.
+APPCTL_IMPORTS: dict[str, tuple[str, ...]] = {
+    "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation": (
+        "_CFNotificationCenterGetDarwinNotifyCenter",
+        "_CFNotificationCenterPostNotification",
+        "_CFPreferencesAppSynchronize",
+        "_CFPreferencesCopyAppValue",
+        "_CFPreferencesSetAppValue",
+        "_CFPreferencesSetValue",
+        "_CFRelease",
+        "_CFStringGetLength",
+        "_OBJC_CLASS_$_NSArray",
+        "_OBJC_CLASS_$_NSData",
+        "_OBJC_CLASS_$_NSDictionary",
+        "_OBJC_CLASS_$_NSLocale",
+        "_OBJC_CLASS_$_NSMutableArray",
+        "_OBJC_CLASS_$_NSMutableData",
+        "_OBJC_CLASS_$_NSMutableDictionary",
+        "_OBJC_CLASS_$_NSURL",
+        "___CFConstantStringClassReference",
+        "___NSArray0__",
+        "___NSDictionary0__",
+        "_kCFBooleanFalse",
+        "_kCFBooleanTrue",
+        "_kCFPreferencesAnyApplication",
+        "_kCFPreferencesAnyHost",
+        "_kCFPreferencesCurrentUser",
+    ),
+    "/System/Library/Frameworks/Foundation.framework/Foundation": (
+        "_NSCocoaErrorDomain",
+        "_NSPOSIXErrorDomain",
+        "_NSTemporaryDirectory",
+        "_NSURLErrorDomain",
+        "_NSUnderlyingErrorKey",
+        "_OBJC_CLASS_$_NSFileManager",
+        "_OBJC_CLASS_$_NSJSONSerialization",
+        "_OBJC_CLASS_$_NSLock",
+        "_OBJC_CLASS_$_NSString",
+        "_OBJC_CLASS_$_NSThread",
+        "_OBJC_CLASS_$_NSUUID",
+    ),
+    "/usr/lib/libobjc.A.dylib": (
+        "___objc_personality_v0",
+        "_objc_alloc",
+        "_objc_alloc_init",
+        "_objc_autoreleasePoolPop",
+        "_objc_autoreleasePoolPush",
+        "_objc_autoreleaseReturnValue",
+        "_objc_enumerationMutation",
+        "_objc_getClass",
+        "_objc_msgSend",
+        "_objc_release",
+        "_objc_retain",
+        "_objc_retainAutorelease",
+        "_objc_retainAutoreleasedReturnValue",
+        "_objc_retainBlock",
+        "_objc_storeStrong",
+        "_objc_unsafeClaimAutoreleasedReturnValue",
+        "_sel_registerName",
+    ),
+    "/usr/lib/libSystem.B.dylib": (
+        "__Block_object_assign",
+        "__Block_object_dispose",
+        "__NSConcreteGlobalBlock",
+        "__NSConcreteStackBlock",
+        "__NSGetExecutablePath",
+        "__Unwind_Resume",
+        "___stack_chk_fail",
+        "___stack_chk_guard",
+        "___stderrp",
+        "___stdoutp",
+        "_close",
+        "_dispatch_semaphore_create",
+        "_dispatch_semaphore_signal",
+        "_dispatch_semaphore_wait",
+        "_dispatch_time",
+        "_dlerror",
+        "_dlopen",
+        "_dlsym",
+        "_environ",
+        "_fflush",
+        "_fprintf",
+        "_fwrite",
+        "_getenv",
+        "_getpid",
+        "_kill",
+        "_notify_cancel",
+        "_notify_get_state",
+        "_notify_post",
+        "_notify_register_check",
+        "_notify_set_state",
+        "_perror",
+        "_pipe",
+        "_posix_spawn",
+        "_posix_spawn_file_actions_addclose",
+        "_posix_spawn_file_actions_adddup2",
+        "_posix_spawn_file_actions_destroy",
+        "_posix_spawn_file_actions_init",
+        "_printf",
+        "_putchar",
+        "_puts",
+        "_read",
+        "_setsid",
+        "_stat",
+        "_strcasecmp",
+        "_strchr",
+        "_strcmp",
+        "_strlen",
+        "_strncmp",
+        "_strspn",
+        "_strtod",
+        "_strtol",
+        "_usleep",
+        "_utimes",
+        "dyld_stub_binder",
+    ),
+}
+
+
 def compile_appctl_bridge(
     output_path: Path,
     runtime_version: str = "26.5",
-    sdk_root: Path | None = None,
+    headers: Path | None = None,
+    *,
+    arch: str = "x86_64",
 ) -> dict[str, object] | None:
-    """Compile and ad-hoc sign `runtime/xsim_appctl.m` for in-guest lifecycle control."""
-    sdk = resolve_ios_sim_sdk(sdk_root)
-    if sdk is None:
+    """Compile and ad-hoc sign `runtime/xsim_appctl.m` for in-guest lifecycle control.
+
+    `headers` is an SDK directory. Darling's own is enough and the image build passes it. Without it, preparation
+    outside the image looks for Apple's.
+    """
+    if arch not in ("x86_64", "arm64"):
+        raise ValueError(f"Unsupported simulator architecture: {arch}")
+    headers = headers or resolve_ios_sim_sdk()
+    if headers is None:
+        print(
+            "warning: xsim-appctl was not built because iPhoneSimulator.sdk was not found (set XSIM_IOS_SDK). "
+            "App launch, installs on a booted device, clipboard, push and `simctl ui` will not work.",
+            file=sys.stderr,
+        )
         return None
     clang = find_llvm_tool(("clang-19",), ("/usr/lib/llvm-19/bin/clang-19",))
     lld = find_llvm_tool(("ld64.lld",), ("/usr/lib/llvm-19/bin/ld64.lld",))
@@ -1732,9 +2440,12 @@ def compile_appctl_bridge(
         subprocess.run(
             [
                 clang,
-                "--target=x86_64-apple-ios17.0-simulator",
+                f"--target={arch}-apple-ios17.0-simulator",
                 "-isysroot",
-                str(sdk),
+                str(headers),
+                # Darling's headers are for macOS. This name selects the simulator's variant of `stat`.
+                "-Wno-incompatible-sysroot",
+                "-DPLATFORM_iPhoneSimulator",
                 "-fobjc-arc",
                 "-O2",
                 "-Wall",
@@ -1751,24 +2462,19 @@ def compile_appctl_bridge(
             [
                 lld,
                 "-arch",
-                "x86_64",
+                arch,
                 "-platform_version",
                 "ios-simulator",
                 "17.0",
                 runtime_version,
-                "-syslibroot",
-                str(sdk),
                 "-sectcreate",
                 "__TEXT",
                 "__info_plist",
                 str(info_plist),
-                "-framework",
-                "Foundation",
-                "-lobjc",
-                "-lSystem",
                 "-o",
                 str(staged),
                 str(obj),
+                *write_library_stubs(work, APPCTL_IMPORTS, arch),
             ],
             check=True,
         )
@@ -1781,10 +2487,35 @@ def compile_appctl_bridge(
     }
 
 
+class ImageInputs(NamedTuple):
+    image_id: str
+    sysroot: Path
+    sim_system: Path
+    power_bridge: Path
+    # The image has no headers for it, so it carries a compiled `xsim-appctl`.
+    appctl: Path
+
+
+def install_prebuilt_bridge(source: Path, destination: Path) -> dict[str, object]:
+    shutil.copyfile(source, destination)
+    destination.chmod(0o755)
+    return {"path": str(destination), "sha256": sha256_file(destination)}
+
+
 def _build_bridges(
-    *, runtime_root: Path, sysroot_dir: Path, sim_system_dir: Path, bridges_dir: Path, runtime_version: str
+    *,
+    runtime_root: Path,
+    sysroot_dir: Path,
+    sim_system_dir: Path,
+    bridges_dir: Path,
+    runtime_version: str,
+    power_bridge: Path | None = None,
+    appctl: Path | None = None,
 ) -> dict[str, object]:
     """Clean once, compile independently, then assemble receipts in manifest order."""
+    arch = sysroot_arch(sysroot_dir)
+    host_arch = display_arch(sysroot_dir)
+    guest: dict[str, Any] = {"runtime_version": runtime_version, "arch": arch}
     _reset_bridges_dir(bridges_dir)
     pool = ThreadPoolExecutor(max_workers=_MAX_WORKERS)
     try:
@@ -1795,31 +2526,42 @@ def _build_bridges(
             sim_system_dir=sim_system_dir,
             bridges_dir=bridges_dir,
             clean_dir=False,
+            arch=arch,
         )
+        power = bridges_dir / "iokit-power-bridge"
         jobs = {
-            "iokit_power_bridge": pool.submit(compile_iokit_power_bridge, bridges_dir / "iokit-power-bridge"),
+            "iokit_power_bridge": pool.submit(compile_iokit_power_bridge, power)
+            if power_bridge is None
+            else pool.submit(install_prebuilt_bridge, power_bridge, power),
             "spawn_stdio_sim": pool.submit(
-                compile_spawn_stdio_bridge, bridges_dir / "XsimSpawnStdioSim.dylib", runtime_version=runtime_version
+                compile_spawn_stdio_bridge, bridges_dir / "XsimSpawnStdioSim.dylib", **guest
             ),
-            "audio_host_sim": pool.submit(
-                compile_audio_host_bridge, bridges_dir / "XsimAudioHostSim.dylib", runtime_version=runtime_version
-            ),
-            "a11y_host_sim": pool.submit(
-                compile_a11y_host_bridge, bridges_dir / "XsimA11yHostSim.dylib", runtime_version=runtime_version
-            ),
+            "audio_host_sim": pool.submit(compile_audio_host_bridge, bridges_dir / "XsimAudioHostSim.dylib", **guest),
+            "a11y_host_sim": pool.submit(compile_a11y_host_bridge, bridges_dir / "XsimA11yHostSim.dylib", **guest),
             "webinspector_sim": pool.submit(
-                compile_webinspector_bridge, bridges_dir / "XsimWebInspectorSim.dylib", runtime_version=runtime_version
+                compile_webinspector_bridge, bridges_dir / "XsimWebInspectorSim.dylib", **guest
             ),
             "xcuitest_bridge": pool.submit(
-                compile_xcuitest_bridge, None, bridges_dir / "XsimXCUITestBridge.dylib", runtime_version=runtime_version
+                compile_xcuitest_bridge, None, bridges_dir / "XsimXCUITestBridge.dylib", **guest
             ),
-            "net_proxy_sim": pool.submit(
-                compile_net_proxy_bridge, bridges_dir / "XsimNetProxySim.dylib", runtime_version=runtime_version
-            ),
+            "net_proxy_sim": pool.submit(compile_net_proxy_bridge, bridges_dir / "XsimNetProxySim.dylib", **guest),
             "indigo_input_bridge": pool.submit(
-                compile_indigo_input_bridge, bridges_dir / "indigo-input-bridge", sysroot_dir
+                compile_indigo_input_bridge, bridges_dir / "indigo-input-bridge", sysroot_dir, arch=host_arch
             ),
-            "appctl": pool.submit(compile_appctl_bridge, bridges_dir / "xsim-appctl", runtime_version=runtime_version),
+            "sfb_listener": pool.submit(
+                compile_sfb_listener_bridge, bridges_dir / "sfb-listener", sysroot_dir, arch=host_arch
+            ),
+            "screen_client_sim": pool.submit(
+                compile_screen_client_bridge, bridges_dir / "XsimScreenSim.dylib", **guest
+            ),
+            "input_client_sim": pool.submit(compile_input_client_bridge, bridges_dir / "XsimInput.framework", **guest),
+            "screen_server": pool.submit(
+                compile_screen_server_bridge, bridges_dir / "screen-server", sysroot_dir, arch=host_arch
+            ),
+            "fast_fs_sim": pool.submit(compile_fast_fs_bridge, bridges_dir / "XsimFastFsSim.dylib", **guest),
+            "appctl": pool.submit(compile_appctl_bridge, bridges_dir / "xsim-appctl", **guest)
+            if appctl is None
+            else pool.submit(install_prebuilt_bridge, appctl, bridges_dir / "xsim-appctl"),
         }
         for job in as_completed([pair, *jobs.values()]):
             job.result()
@@ -1902,7 +2644,7 @@ def build_overlay(
 def prepare_runtime(
     *,
     out_dir: Path,
-    coresim_root: Path,
+    coresim_root: Path | None = None,
     dmg_path: Path | None = None,
     runtime_root: Path | None = None,
     unpack_runtime_root: bool = False,
@@ -1916,6 +2658,7 @@ def prepare_runtime(
     image: str = DEFAULT_IMAGE,
     engine: str = "podman",
     min_free_gib: int = DEFAULT_MIN_FREE_GIB,
+    worker: ImageInputs | None = None,
 ) -> dict[str, object]:
     """Prepare bridges, catalog, and clean read-only overlay for a simulator runtime."""
     if (dmg_path is None) == (runtime_root is None):
@@ -1924,6 +2667,8 @@ def prepare_runtime(
         raise ValueError("--catalog-dir is required (XSIM_CATALOG_V2 server.v2.tsv + entitlements.bin)")
 
     want_build_cache = build_dyld_cache or rebuild_dyld_cache
+    if worker and (want_build_cache or dmg_path is not None or unpack_runtime_root):
+        raise ValueError("Image worker requires an extracted RuntimeRoot and does not launch engines")
     if dyld_cache_dir is not None and want_build_cache:
         raise ValueError("Cannot combine --dyld-cache-dir with --build-dyld-cache or --rebuild-dyld-cache")
 
@@ -1947,7 +2692,17 @@ def prepare_runtime(
     out_dir.mkdir(parents=True, exist_ok=True)
     check_disk_floor(out_dir, min_free_gib)
 
-    coresim_info = verify_coresim_root(coresim_root, device_profile)
+    own_devices = out_dir / "devices"
+    write_device_types(own_devices)
+    if coresim_root is None:
+        coresim_info = describe_devices(own_devices, device_profile)
+    else:
+        if coresim_root.is_file():
+            source = coresim_root
+            coresim_root = out_dir / "CoreSimulator"
+            coresim_archive.extract(source, coresim_root)
+            coresim_root.chmod(0o555)
+        coresim_info = verify_coresim_root(coresim_root, device_profile)
     dyld_cache_info = verify_dyld_cache_dir(dyld_cache_dir)
 
     if dmg_path is not None:
@@ -1990,7 +2745,15 @@ def prepare_runtime(
         raise FileNotFoundError(f"Invalid RuntimeRoot (missing SystemVersion.plist or launchd_sim): {resolved_rr}")
     sys_ver = plistlib.loads(sys_ver_path.read_bytes())
 
-    toolchain = extract_toolchain_from_image(image, engine, out_dir / "toolchain-cache")
+    if (worker is not None or dmg_path is not None) and sys_ver.get("ProductVersion") != "26.5":
+        raise ValueError("DMG preparation only supports iOS 26.5 simulator bridges")
+    if worker is not None:
+        toolchain = {"image_id": worker.image_id, "sysroot": worker.sysroot, "sim_system": worker.sim_system}
+    else:
+        toolchain = extract_toolchain_from_image(image, engine, out_dir / "toolchain-cache")
+    arch = sysroot_arch(Path(str(toolchain["sysroot"])))
+    if dyld_cache_info is not None and dyld_cache_info["arch"] != arch:
+        raise ValueError(f"{dyld_cache_dir} is for {dyld_cache_info['arch']} simulators, this image runs {arch} ones")
     with ThreadPoolExecutor(max_workers=2) as cache_pool:
         cache_job = None
         if want_build_cache:
@@ -2002,10 +2765,11 @@ def prepare_runtime(
                 out_cache_dir=out_dir / "dyld-cache",
                 image=image,
                 engine=engine,
+                arch=arch,
                 force=rebuild_dyld_cache,
                 min_free_gib=min_free_gib,
             )
-        catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog")
+        catalog_info = verify_and_install_catalog_v2(catalog_dir, out_dir / "catalog", launchd_sim=launchd_sim)
         index_job = cache_pool.submit(
             build_runtime_indexes,
             resolved_rr,
@@ -2014,12 +2778,15 @@ def prepare_runtime(
             out_dir / "catalog" / "ro-hash-index.bin",
             force=reunpack,
         )
+        power = worker.power_bridge if worker else REPO_ROOT / "iokit-power-bridge"
         bridges = _build_bridges(
             runtime_root=resolved_rr,
             sysroot_dir=Path(str(toolchain["sysroot"])),
             sim_system_dir=Path(str(toolchain["sim_system"])),
             bridges_dir=out_dir / "bridges",
             runtime_version=str(sys_ver.get("ProductVersion", "26.5")),
+            power_bridge=power if worker or power.is_file() else None,
+            appctl=worker.appctl if worker else None,
         )
         overlay_info = build_overlay(
             runtime_root=resolved_rr,
@@ -2034,6 +2801,7 @@ def prepare_runtime(
             dyld_cache_info["verified_against_runtime"] = verify_dyld_cache_matches_runtime(
                 Path(dyld_cache_dir).resolve(),
                 resolved_rr,
+                arch,
             )
 
     manifest = {
@@ -2043,6 +2811,7 @@ def prepare_runtime(
         "image_id": toolchain["image_id"],
         "runtime_root": str(resolved_rr),
         "runtime_version": str(sys_ver.get("ProductVersion", "")),
+        "simulator_arch": arch,
         "runtime_build": str(sys_ver.get("ProductBuildVersion", "")),
         "system_version_sha256": sha256_file(sys_ver_path),
         "launchd_sim_sha256": sha256_file(launchd_sim),
@@ -2106,6 +2875,7 @@ def rebuild_bridges_only(
         bridges_dir=out_dir / "bridges",
         overlay_dir=out_dir / "overlay",
     )
+    write_device_types(out_dir / "devices")
     manifest["bridges"] = bridges
     manifest["overlay"] = overlay_info
     tsv_path = out_dir / "catalog" / "server.v2.tsv"
@@ -2251,14 +3021,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Copy RuntimeRoot into <out-dir>/RuntimeRoot (read-only) to avoid FUSE overhead during boot",
     )
     parser.add_argument("--reunpack", action="store_true", help="Force re-unpacking RuntimeRoot if already present")
-    parser.add_argument("--coresim-root", type=Path, help="CoreSimulator framework + profiles tree")
+    parser.add_argument(
+        "--coresim-root",
+        type=Path,
+        help="Optional: Apple's own parts from a CoreSimulator tree, universal Xcode XIP or XcodeSystemResources.pkg",
+    )
     parser.add_argument("--device-profile", type=Path, help="Explicit device profile.plist under --coresim-root")
     parser.add_argument("--catalog-dir", type=Path, help="Verified XSIM_CATALOG_V2 directory")
-    parser.add_argument("--dyld-cache-dir", type=Path, help="Optional uncompressed dyld_sim_shared_cache_x86_64 dir")
+    parser.add_argument("--dyld-cache-dir", type=Path, help="Optional uncompressed dyld_sim_shared_cache_<arch> dir")
     parser.add_argument(
         "--build-dyld-cache",
         action="store_true",
-        help="Build matching uncompressed dyld_sim_shared_cache_x86_64 in <out-dir>/dyld-cache",
+        help="Build matching uncompressed dyld_sim_shared_cache_<arch> in <out-dir>/dyld-cache",
     )
     parser.add_argument(
         "--rebuild-dyld-cache",
@@ -2280,8 +3054,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if not args.rebuild_bridges_only and args.stage_nvme_from is None:
         if (args.dmg is None) == (args.runtime_root is None):
             parser.error("one of --dmg or --runtime-root is required unless --rebuild-bridges-only is passed")
-        if args.coresim_root is None:
-            parser.error("--coresim-root is required unless --rebuild-bridges-only is passed")
         if args.catalog_dir is None:
             parser.error("--catalog-dir is required unless --rebuild-bridges-only is passed")
     return args

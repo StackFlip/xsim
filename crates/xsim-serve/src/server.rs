@@ -33,6 +33,7 @@ pub struct ServeHandle {
     shutdown: Arc<AtomicBool>,
     http_addr: Option<SocketAddr>,
     sessions: Arc<Sessions>,
+    host_port_sockets: Vec<PathBuf>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -64,21 +65,17 @@ impl ServeHandle {
 
         let (display_listener, input_listener, audio_listener, tcp_listener, unix_http_listener) =
             bind_endpoints(config)?;
-        let a11y_listener = bind_optional_listener(config.a11y_socket.as_deref(), "a11y_socket")?;
-        let webinspector_listener =
-            bind_optional_listener(config.webinspector_socket.as_deref(), "webinspector_socket")?;
-        let mdns_listener = bind_optional_listener(config.mdns_socket.as_deref(), "mdns_socket")?;
-        let http_addr = tcp_listener
-            .as_ref()
-            .and_then(|listener| listener.local_addr().ok());
+        let (a11y_listener, webinspector_listener, mdns_listener) =
+            bind_optional_endpoints(config)?;
+        let http_addr = tcp_listener.as_ref().and_then(|l| l.local_addr().ok());
 
         let store = Arc::new(FrameStore::new());
         let input = Arc::new(InputForwarder::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
         let audio = config.audio_socket.as_ref().map(|_| {
             let source = mic_source(options.mic_source.as_deref());
             Arc::new(AudioServer::new(config.audio_backend).with_live_source(source))
         });
-        let shutdown = Arc::new(AtomicBool::new(false));
         let trace = config.verbosity == LogVerbosity::FrameTrace;
 
         let mut threads = spawn_ingest_and_media_threads(
@@ -92,6 +89,8 @@ impl ServeHandle {
             &shutdown,
             trace,
         );
+        let host_port_sockets =
+            start_host_port_bridges(config, &options.allow_host_ports, &shutdown, &mut threads)?;
 
         let prefetch = options.dyld_prefetch_enabled;
         let sessions = Arc::new(Sessions::default());
@@ -125,6 +124,7 @@ impl ServeHandle {
             shutdown,
             http_addr,
             sessions,
+            host_port_sockets,
             threads,
         })
     }
@@ -190,11 +190,14 @@ impl ServeHandle {
         self.shutdown.store(true, Ordering::SeqCst);
         self.sessions.cancel();
         self.store.mark_shutdown();
-        wake_accept_loops(&self.config, self.http_addr);
+        wake_accept_loops(&self.config, self.http_addr, &self.host_port_sockets);
         while let Some(handle) = self.threads.pop() {
             handle.join().ok();
         }
         self.sessions.wait_drained();
+        for sock in &self.host_port_sockets {
+            fs::remove_file(sock).ok();
+        }
         fs::remove_file(&self.config.display_socket).ok();
         fs::remove_file(&self.config.input_socket).ok();
         fs::remove_file(&self.shm_path).ok();
@@ -214,6 +217,20 @@ impl ServeHandle {
             fs::remove_file(serve_sock).ok();
         }
     }
+}
+
+type OptionalEndpoints = (
+    Option<UnixListener>,
+    Option<UnixListener>,
+    Option<UnixListener>,
+);
+
+fn bind_optional_endpoints(config: &ServeConfig) -> Result<OptionalEndpoints, String> {
+    Ok((
+        bind_optional_listener(config.a11y_socket.as_deref(), "a11y_socket")?,
+        bind_optional_listener(config.webinspector_socket.as_deref(), "webinspector_socket")?,
+        bind_optional_listener(config.mdns_socket.as_deref(), "mdns_socket")?,
+    ))
 }
 
 fn bind_optional_listener(path: Option<&Path>, name: &str) -> Result<Option<UnixListener>, String> {
@@ -332,7 +349,46 @@ fn spawn_ingest_and_media_threads(
     threads
 }
 
-fn wake_accept_loops(config: &ServeConfig, http_addr: Option<SocketAddr>) {
+fn start_host_port_bridges(
+    config: &ServeConfig,
+    raw_ports: &[u16],
+    shutdown: &Arc<AtomicBool>,
+    threads: &mut Vec<JoinHandle<()>>,
+) -> Result<Vec<PathBuf>, String> {
+    let ports = crate::host_ports::validate_allow_host_ports(raw_ports)?;
+    if ports.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sock_dir = config
+        .serve_socket
+        .as_deref()
+        .or(Some(config.display_socket.as_path()))
+        .and_then(Path::parent)
+        .ok_or_else(|| "unable to determine socket directory for --allow-host-port".to_owned())?;
+    let mut sockets = Vec::with_capacity(ports.len());
+    for port in ports {
+        let path = crate::host_ports::host_port_socket_path(sock_dir, port);
+        let listener = bind_unix_listener_blocking(&path).map_err(|e| {
+            format!(
+                "bind host port bridge {} (port {port}) failed: {e}",
+                path.display()
+            )
+        })?;
+        threads.push(crate::host_ports::spawn_host_port_bridge(
+            listener,
+            port,
+            Arc::clone(shutdown),
+        ));
+        sockets.push(path);
+    }
+    Ok(sockets)
+}
+
+fn wake_accept_loops(
+    config: &ServeConfig,
+    http_addr: Option<SocketAddr>,
+    host_port_sockets: &[PathBuf],
+) {
     drop(UnixStream::connect(&config.display_socket));
     drop(UnixStream::connect(&config.input_socket));
     if let Some(sock) = &config.a11y_socket {
@@ -345,6 +401,9 @@ fn wake_accept_loops(config: &ServeConfig, http_addr: Option<SocketAddr>) {
         drop(UnixStream::connect(sock));
     }
     if let Some(sock) = &config.mdns_socket {
+        drop(UnixStream::connect(sock));
+    }
+    for sock in host_port_sockets {
         drop(UnixStream::connect(sock));
     }
     if let Some(serve_sock) = &config.serve_socket {
