@@ -63,6 +63,11 @@ and two test threads per test binary. Pass a different positive limit with
 full check per final revision. Finish builds before measuring boot or frame
 timings. Reuse the same release binaries for both engines at that revision.
 
+For VM checks, wait on the running command or a [per-run readiness
+marker](docs/portability-matrix.md#waiting-for-a-vm-check). Keep the wait
+inside the guest, stop on failure as well as success, and preserve the
+trial deadline. Keep deliberate sampling and settling intervals intact.
+
 When a live run stalls, capture host CPU pressure and the guest cgroup's
 `memory.pressure`, `memory.events` and `memory.swap.current` before shutdown.
 A zero kill count can coexist with long reclaim stalls. Check these counters
