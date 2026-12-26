@@ -2205,14 +2205,15 @@ fn notify_scope_change() {
 }
 
 enum ListenerEvent {
-    Ready,
+    Accepted(UnixStream),
+    Recheck,
     ScopesChanged,
     Stop,
 }
 
 fn wait_for_listener(
     listener: &UnixListener,
-    mut wake: &UnixStream,
+    wake: &UnixStream,
     timeout_ms: i32,
 ) -> io::Result<ListenerEvent> {
     let entry = |fd| libc::pollfd {
@@ -2226,13 +2227,53 @@ fn wait_for_listener(
         return Err(io::Error::last_os_error());
     }
     let [_, notification] = fds;
-    // EOF means unbind or signal. Otherwise recheck the endpoint map and deadline.
-    if notification.revents == 0 {
-        Ok(ListenerEvent::Ready)
-    } else if wake.read(&mut [0; 256])? == 0 {
-        Ok(ListenerEvent::Stop)
-    } else {
-        Ok(ListenerEvent::ScopesChanged)
+    if notification.revents != 0 {
+        return read_wake(wake);
+    }
+    // Try accept even at the idle deadline so a queued connection can bind.
+    match listener.accept() {
+        Ok((stream, _)) => Ok(ListenerEvent::Accepted(stream)),
+        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(ListenerEvent::Recheck),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_wake(mut wake: &UnixStream) -> io::Result<ListenerEvent> {
+    match wake.read(&mut [0; 256]) {
+        Ok(0) => Ok(ListenerEvent::Stop),
+        Ok(_) => Ok(ListenerEvent::ScopesChanged),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(ListenerEvent::Recheck)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// A queued connection keeps the listener readable under EMFILE. Wait only on
+// the wake socket, using a timed read so even a failing poll cannot spin.
+fn wait_for_retry(wake: &UnixStream, timeout_ms: i32, first_failure: bool) -> ListenerEvent {
+    const RETRY: Duration = Duration::from_millis(100);
+    let delay = u64::try_from(timeout_ms).map_or(RETRY, |ms| Duration::from_millis(ms).min(RETRY));
+    if delay.is_zero() {
+        return ListenerEvent::Recheck;
+    }
+    match wake
+        .set_read_timeout(Some(delay))
+        .and_then(|()| read_wake(wake))
+    {
+        Ok(event) => event,
+        Err(err) => {
+            if first_failure {
+                log_line(&format!("xsim-gpud listener wake failed: {err}"));
+            }
+            thread::sleep(delay);
+            ListenerEvent::Recheck
+        }
     }
 }
 
@@ -2273,27 +2314,38 @@ fn accept_loop_until(
     mut timer: Option<IdleTimer>,
 ) {
     let mut workers = Vec::new();
+    let mut failed = false;
     while !SHUTDOWN.load(Ordering::Acquire) {
-        let timeout_ms = timer
-            .as_ref()
-            .map_or(-1, |t| t.poll_timeout(Instant::now()));
-        match wait_for_listener(listener, wake, timeout_ms) {
-            Ok(ListenerEvent::Stop) => break,
-            Ok(ListenerEvent::Ready) => {}
-            Ok(ListenerEvent::ScopesChanged) => {
+        let timeout_ms = || {
+            timer
+                .as_ref()
+                .map_or(-1, |t| t.poll_timeout(Instant::now()))
+        };
+        let event = match wait_for_listener(listener, wake, timeout_ms()) {
+            Ok(event) => {
+                failed = false;
+                event
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if !failed {
+                    log_line(&format!("xsim-gpud listener failed, retrying: {e}"));
+                }
+                let event = wait_for_retry(wake, timeout_ms(), !failed);
+                failed = true;
+                event
+            }
+        };
+        match event {
+            ListenerEvent::Stop => break,
+            ListenerEvent::Recheck => {}
+            ListenerEvent::ScopesChanged => {
                 // A bind and unbind may have coalesced into one wakeup.
                 if let Some(timer) = &mut timer {
                     timer.since = None;
                 }
             }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => {
-                log_line(&format!("xsim-gpud listener poll failed: {e}"));
-                break;
-            }
-        }
-        match listener.accept() {
-            Ok((stream, _)) => {
+            ListenerEvent::Accepted(stream) => {
                 if let Some(timer) = &mut timer {
                     timer.since = None;
                 }
@@ -2312,11 +2364,6 @@ fn accept_loop_until(
                     Err(e) => log_line(&format!("failed to spawn client thread: {e}")),
                 }
             }
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
-            Err(e) => {
-                log_line(&format!("xsim-gpud accept error: {e}"));
-                break;
-            }
         }
         if let Some(timer) = &mut timer {
             let endpoints = handles
@@ -2330,9 +2377,6 @@ fn accept_loop_until(
                 break;
             }
         }
-    }
-    if initial_scope == 0 {
-        SHUTDOWN.store(true, Ordering::Release);
     }
     stop_clients(workers);
 }
@@ -2455,6 +2499,25 @@ mod tests {
     };
     use crate::config::BackendPreference;
     use crate::protocol::{MVH_MAGIC, RESP_SIZE, create_memfd_with_bytes, send_req_with_fds};
+
+    #[test]
+    fn listener_backoff_observes_scope_changes_stop_and_expired_deadlines() {
+        let (mut notify, wake) = UnixStream::pair().unwrap();
+        assert!(matches!(
+            wait_for_retry(&wake, 0, true),
+            ListenerEvent::Recheck
+        ));
+        notify.write_all(&[1]).unwrap();
+        assert!(matches!(
+            wait_for_retry(&wake, -1, true),
+            ListenerEvent::ScopesChanged
+        ));
+        drop(notify);
+        assert!(matches!(
+            wait_for_retry(&wake, -1, true),
+            ListenerEvent::Stop
+        ));
+    }
 
     #[test]
     fn idle_expiry_requires_a_full_interval_without_device_scopes() {
