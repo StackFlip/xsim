@@ -7,7 +7,6 @@ import argparse
 import base64
 import gzip
 import hashlib
-import io
 import json
 import os
 import re
@@ -169,16 +168,16 @@ def inspect_tarball_safety(tar_path: Path) -> list[str]:
 
 
 def _add_deterministic_file(tf: tarfile.TarFile, arcname: str, src: Path, mode: int) -> None:
-    data = src.read_bytes()
     info = tarfile.TarInfo(name=arcname)
-    info.size = len(data)
     info.mode = mode
     info.mtime = 0
     info.uid = 0
     info.gid = 0
     info.uname = "root"
     info.gname = "root"
-    tf.addfile(info, io.BytesIO(data))
+    with src.open("rb") as stream:
+        info.size = os.fstat(stream.fileno()).st_size
+        tf.addfile(info, stream)
 
 
 def _write_deterministic_tar_gz(entries: list[tuple[str, Path, int]], out_path: Path) -> None:
@@ -679,8 +678,12 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
         if not req.is_file():
             raise FileNotFoundError(f"missing required release artifact in {dist_dir}: {req.name}")
 
+    # Both signed documents describe the same bytes. Verification independently
+    # re-reads each artifact after signing.
+    digests = {path: sha256_file(path) for path in files}
+
     def _asset_obj(path: Path) -> dict[str, Any]:
-        digest = sha256_file(path)
+        digest = digests[path]
         size = path.stat().st_size
         url = f"{base_url}/{path.name}"
         validate_url_not_apple(url)
@@ -714,9 +717,10 @@ def cmd_build_manifest(args: argparse.Namespace) -> int:
     manifest_path = dist_dir / "xsim-release-manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
-    sum_targets = sorted([*files, manifest_path], key=lambda p: p.name)
+    digests[manifest_path] = sha256_file(manifest_path)
+    sum_targets = sorted(digests, key=lambda p: p.name)
     sums_path = dist_dir / "SHA256SUMS"
-    sums_lines = [f"{sha256_file(p)}  {p.name}\n" for p in sum_targets]
+    sums_lines = [f"{digests[p]}  {p.name}\n" for p in sum_targets]
     sums_path.write_text("".join(sums_lines), encoding="utf-8")
 
     manifest_sig = dist_dir / "xsim-release-manifest.json.sig"

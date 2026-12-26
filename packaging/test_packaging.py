@@ -297,6 +297,14 @@ class ReleaseVerificationTests(unittest.TestCase):
         build_release._sign_ed25519(self.manifest, self.secret, self.dist / "xsim-release-manifest.json.sig")
         self.sign_sums("".join(f"{build_release.sha256_file(p)}  {p.name}\n" for p in (*self.files, self.manifest)))
 
+    def test_manifest_hashes_each_artifact_once_and_verification_reads_again(self) -> None:
+        with patch.object(build_release, "sha256_file", wraps=build_release.sha256_file) as digest:
+            self.build()
+        self.assertCountEqual([call.args[0] for call in digest.call_args_list], [*self.files, self.manifest])
+        self.files.oci.write_bytes(b"tampered after signing")
+        with self.assertRaisesRegex(RuntimeError, "SHA256SUMS mismatch"):
+            self.verify()
+
     def test_verified_receipt_and_both_sets_of_binaries(self) -> None:
         with (
             contextlib.redirect_stdout(io.StringIO()) as output,
