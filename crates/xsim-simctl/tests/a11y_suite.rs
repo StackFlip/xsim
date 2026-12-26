@@ -319,6 +319,18 @@ fn spawn_mock_serve_sock(
     sock_path: &Path,
     png_bytes: Vec<u8>,
 ) -> (Arc<AtomicBool>, thread::JoinHandle<Vec<InputEvent>>) {
+    spawn_mock_display(
+        sock_path,
+        Some(png_bytes),
+        br#"{"ok":true,"frames_received":1,"input_connected":true}"#,
+    )
+}
+
+fn spawn_mock_display(
+    sock_path: &Path,
+    png_bytes: Option<Vec<u8>>,
+    health: &'static [u8],
+) -> (Arc<AtomicBool>, thread::JoinHandle<Vec<InputEvent>>) {
     let stop = Arc::new(AtomicBool::new(false));
     let listener = UnixListener::bind(sock_path);
     assert!(listener.is_ok());
@@ -334,14 +346,19 @@ fn spawn_mock_serve_sock(
                 thread::sleep(Duration::from_millis(5));
                 continue;
             };
-            handle_mock_serve_conn(&mut stream, &png_bytes, &mut events);
+            handle_mock_serve_conn(&mut stream, png_bytes.as_deref(), health, &mut events);
         }
         events
     });
     (stop, handle)
 }
 
-fn handle_mock_serve_conn(stream: &mut UnixStream, png_bytes: &[u8], events: &mut Vec<InputEvent>) {
+fn handle_mock_serve_conn(
+    stream: &mut UnixStream,
+    png_bytes: Option<&[u8]>,
+    health: &[u8],
+    events: &mut Vec<InputEvent>,
+) {
     let mut buf = [0_u8; 4096];
     let Ok(n) = stream.read(&mut buf) else {
         return;
@@ -350,10 +367,13 @@ fn handle_mock_serve_conn(stream: &mut UnixStream, png_bytes: &[u8], events: &mu
     let header_end = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0) + 4;
     let head = String::from_utf8_lossy(req.get(..header_end).unwrap_or(&[]));
     if head.starts_with("GET /health ") {
-        let body = br#"{"ok":true,"frames_received":1,"input_connected":true}"#;
-        send_http_bytes(stream, "application/json", body);
+        send_http_bytes(stream, "application/json", health);
     } else if head.starts_with("GET /screenshot.png ") {
-        send_http_bytes(stream, "image/png", png_bytes);
+        assert!(
+            png_bytes.is_some(),
+            "unexpected screenshot for a coordinate tap"
+        );
+        send_http_bytes(stream, "image/png", png_bytes.unwrap_or_default());
     } else if head.starts_with("POST /input ") {
         let body = req.get(header_end..).unwrap_or(&[]);
         if let Ok(ev) = InputEvent::decode(body) {
@@ -412,6 +432,31 @@ fn seed_booted_device(ctx: &SimctlContext, udid: &str, socket_dir: &Path) {
         session_dir: layout.session_dir,
     };
     assert!(save_session_record(&ctx.paths, &rec).is_ok());
+}
+
+#[test]
+fn coordinate_tap_uses_rotated_health_without_fetching_pixels()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = fresh_temp_dir("tap-health");
+    let ctx = make_ctx(&root);
+    let udid = "CCCCCCCC-3333-4333-8333-333333333333";
+    seed_booted_device(&ctx, udid, &root);
+    let health = br#"{"ok":true,"input_connected":true,"frames_received":1,
+        "width":200,"height":400,"orientation":"landscape-right"}"#;
+    let (stop, server) = spawn_mock_display(&root.join("serve.sock"), None, health);
+    let tap = run_cmd(&ctx, &["a11y", "tap", udid, "300,100", "--json"]);
+    stop.store(true, Ordering::Relaxed);
+    let events = server.join().map_err(|_| "unexpected screenshot request")?;
+    fs::remove_dir_all(root)?;
+    assert_eq!(tap.exit_code, EXIT_OK, "{}", tap.stderr);
+    assert!(matches!(
+        events.first(),
+        Some(InputEvent::TouchDown {
+            x_norm_bp: 7500,
+            y_norm_bp: 5000
+        })
+    ));
+    Ok(())
 }
 
 #[test]

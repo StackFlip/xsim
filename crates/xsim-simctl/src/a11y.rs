@@ -1120,6 +1120,38 @@ fn decode_live_snapshot(
     Ok(snap)
 }
 
+#[derive(Deserialize)]
+struct DisplayGeometry {
+    ok: bool,
+    frames_received: u64,
+    width: u32,
+    height: u32,
+    orientation: String,
+}
+
+impl DisplayGeometry {
+    fn viewport(&self) -> Option<(u32, u32)> {
+        if !self.ok || self.frames_received == 0 {
+            return None;
+        }
+        crate::a11y_ocr::check_ocr_dimensions(self.width, self.height).ok()?;
+        match self.orientation.as_str() {
+            "portrait" | "portrait-upside-down" => Some((self.width, self.height)),
+            "landscape-left" | "landscape-right" => Some((self.height, self.width)),
+            _ => None,
+        }
+    }
+}
+
+fn live_viewport(rec: &SessionRecord) -> Option<(u32, u32)> {
+    let (200, body) = unix_http_get(&rec.socket_dir.join("serve.sock"), "/health").ok()? else {
+        return None;
+    };
+    serde_json::from_slice::<DisplayGeometry>(&body)
+        .ok()?
+        .viewport()
+}
+
 fn resolve_screen_dimensions(
     rec: &SessionRecord,
     snapshot_path: Option<&Path>,
@@ -1128,6 +1160,12 @@ fn resolve_screen_dimensions(
     if let Some(path) = snapshot_path {
         let snap = load_snapshot_file(path)?;
         return Ok((snap.screen_width_px.max(1), snap.screen_height_px.max(1)));
+    }
+    // Explicit inputs take precedence. Older servers may omit frame geometry.
+    if screenshot_path.is_none()
+        && let Some(size) = live_viewport(rec)
+    {
+        return Ok(size);
     }
     if let Some(bytes) = resolve_png_bytes(screenshot_path, Some(rec))? {
         let img = decode_png_rgba(&bytes)?;
@@ -1803,4 +1841,38 @@ fn render_audit_text(report: &A11yAuditReport) -> String {
         lines.push(format!("[{sev}] {}: {}", issue.rule, issue.message));
     }
     format!("{}\n", lines.join("\n"))
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::DisplayGeometry;
+
+    #[test]
+    fn only_ready_frames_with_known_orientation_supply_tap_bounds() {
+        let mut frame = DisplayGeometry {
+            ok: true,
+            frames_received: 1,
+            width: 400,
+            height: 800,
+            orientation: "portrait".into(),
+        };
+        assert_eq!(frame.viewport(), Some((400, 800)));
+        frame.orientation = "portrait-upside-down".into();
+        assert_eq!(frame.viewport(), Some((400, 800)));
+        for orientation in ["landscape-left", "landscape-right"] {
+            frame.orientation = orientation.into();
+            assert_eq!(frame.viewport(), Some((800, 400)));
+        }
+        frame.orientation = "unknown".into();
+        assert_eq!(frame.viewport(), None);
+        frame.orientation = "portrait".into();
+        frame.frames_received = 0;
+        assert_eq!(frame.viewport(), None);
+        frame.frames_received = 1;
+        frame.width = u32::MAX;
+        assert_eq!(frame.viewport(), None);
+        frame.width = 400;
+        frame.ok = false;
+        assert_eq!(frame.viewport(), None);
+    }
 }

@@ -790,9 +790,7 @@ fn handle_health(resp: &mut HttpResponder<'_>, req: &HttpRequest, ctx: &ServeCtx
         frame_black_edge_max_pct,
     ) = if query_param(&req.query, "frame_stats") == Some("1") {
         ctx.store
-            .latest_for_display(display_id)
-            .as_deref()
-            .and_then(crate::frame_store::sample_frame_black_stats)
+            .frame_black_stats(display_id)
             .map_or((None, None, None, None), |stats| {
                 (
                     Some(stats.top),
