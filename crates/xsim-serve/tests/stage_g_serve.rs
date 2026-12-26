@@ -2086,8 +2086,11 @@ fn video_limit_reserves_control_capacity_and_shutdown_cancels_reads() -> Result<
     let start = Instant::now();
     server.shutdown();
     assert!(start.elapsed() < Duration::from_secs(2));
+    // Linux may report a reset if shutdown closes the socket with unread request bytes.
     let mut rest = Vec::new();
-    live.read_to_end(&mut rest)?;
+    if let Err(err) = live.read_to_end(&mut rest) {
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }
