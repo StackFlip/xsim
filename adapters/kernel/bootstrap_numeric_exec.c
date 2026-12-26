@@ -16,6 +16,9 @@ struct identity {
     uint32_t flags, uid, gid, ruid, rgid, suid, sgid, reserved;
 };
 
+/* The simulator's own user: 1000:1000 when started as root, otherwise the user that started it. */
+static unsigned want_uid = 1000, want_gid = 1000;
+
 static int verify(const char *phase, int require_single_group)
 {
     struct identity value = {0};
@@ -27,28 +30,28 @@ static int verify(const char *phase, int require_single_group)
     int group_count = getgroups(64, groups);
     int groups_errno = group_count < 0 ? *__error() : 0;
     int groups_unknown_at_entry = group_count == -1 && groups_errno == 45;
-    int has_1000 = 0;
+    int has_primary = 0;
     int has_root_gid = 0;
     for (int i = 0; i < group_count && i < 64; ++i) {
-        if (groups[i] == 1000u) has_1000 = 1;
+        if (groups[i] == want_gid) has_primary = 1;
         if (groups[i] == 0u) has_root_gid = 1;
     }
     int groups_okay = require_single_group
-        ? (group_count == 1 && groups[0] == 1000u)
-        : (groups_unknown_at_entry || (group_count >= 1 && group_count <= 64 && has_1000 && !has_root_gid));
+        ? (group_count == 1 && groups[0] == want_gid)
+        : (groups_unknown_at_entry || (group_count >= 1 && group_count <= 64 && has_primary && !has_root_gid));
     int okay = groups_okay && bytes == 64 && value.pid == (unsigned)getpid() &&
-        getuid() == 1000 && geteuid() == 1000 && getgid() == 1000 && getegid() == 1000 &&
-        value.uid == 1000 && value.ruid == 1000 && value.suid == 1000 &&
-        value.gid == 1000 && value.rgid == 1000 && value.sgid == 1000 &&
-        !audit_error && count == 8 && token[1] == 1000 && token[2] == 1000 &&
-        token[3] == 1000 && token[4] == 1000 && token[5] == (unsigned)getpid() && token[7];
+        getuid() == want_uid && geteuid() == want_uid && getgid() == want_gid && getegid() == want_gid &&
+        value.uid == want_uid && value.ruid == want_uid && value.suid == want_uid &&
+        value.gid == want_gid && value.rgid == want_gid && value.sgid == want_gid &&
+        !audit_error && count == 8 && token[1] == want_uid && token[2] == want_gid &&
+        token[3] == want_uid && token[4] == want_gid && token[5] == (unsigned)getpid() && token[7];
     printf("numeric_darwin_exec phase=%s pid=%d uid=%u euid=%u gid=%u egid=%u "
            "proc_bytes=%d proc_ruid=%u proc_euid=%u proc_suid=%u proc_rgid=%u "
            "proc_egid=%u proc_sgid=%u verified=%d linux_credentials_changed=0\n",
            phase, getpid(), getuid(), geteuid(), getgid(), getegid(), bytes,
            value.ruid, value.uid, value.suid, value.rgid, value.gid, value.sgid, okay);
-    printf("numeric_darwin_exec groups_count=%d groups_errno=%d primary=%u has_1000=%d has_root_gid=%d\n",
-           group_count, groups_errno, group_count > 0 ? groups[0] : 0u, has_1000, has_root_gid);
+    printf("numeric_darwin_exec groups_count=%d groups_errno=%d primary=%u has_primary=%d has_root_gid=%d\n",
+           group_count, groups_errno, group_count > 0 ? groups[0] : 0u, has_primary, has_root_gid);
     fflush(0);
     printf("numeric_darwin_audit error=%d count=%u euid=%u egid=%u ruid=%u rgid=%u "
            "pid=%u generation=%u\n", audit_error, count, token[1], token[2], token[3], token[4], token[5], token[7]);
@@ -59,14 +62,17 @@ static int verify(const char *phase, int require_single_group)
 int main(int argc, char **argv)
 {
     if (argc < 2) return 64;
-    if (!strcmp(argv[1], "--inherited")) return verify("after-fork-exec", 0) ? 0 : 77;
     int started_root = !getuid() && !geteuid();
-    int started_nonroot = getuid() == 1000u && geteuid() == 1000u &&
-        getgid() == 1000u && getegid() == 1000u;
+    int started_nonroot = getuid() && geteuid() == getuid() && getgid() && getegid() == getgid();
     if (!started_root && !started_nonroot) return 77;
+    if (started_nonroot) {
+        want_uid = getuid();
+        want_gid = getgid();
+    }
+    if (!strcmp(argv[1], "--inherited")) return started_nonroot && verify("after-fork-exec", 0) ? 0 : 77;
     if (started_root) {
-        const unsigned groups[] = {1000};
-        if (setgroups(1, groups) || setgid(1000) || setuid(1000)) {
+        const unsigned groups[] = {want_gid};
+        if (setgroups(1, groups) || setgid(want_gid) || setuid(want_uid)) {
             printf("numeric_darwin_exec transition_failed errno=%d\n", *__error());
             return 77;
         }

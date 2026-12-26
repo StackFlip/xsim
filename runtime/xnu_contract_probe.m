@@ -148,6 +148,24 @@ static void run_bsd_tier1_tests(void) {
     snprintf(actual, sizeof(actual), "mprotect=%d val=0x%x", mprot_rc, mmap_val);
     record_case("bsd.mmap_mprotect", tier1, mmap_ok, "mprotect=0 val=0xdeadbeef", actual);
 
+    errno = 0;
+    long suspend_rc = syscall(SYS_pid_suspend, 999999);
+    snprintf(actual, sizeof(actual), "rc=%ld errno=%d", suspend_rc, errno);
+    record_case("bsd.pid_suspend_unknown", tier1, suspend_rc == -1 && errno == ESRCH, "rc=-1 errno=ESRCH(3)", actual);
+
+    errno = 0;
+    long plain_rc = syscall(SYS_mremap_encrypted, NULL, 0, 0, 0, 0);
+    long encrypted_rc = syscall(SYS_mremap_encrypted, NULL, 0, 1, 0, 0);
+    char encrypted_actual[96];
+    snprintf(encrypted_actual, sizeof(encrypted_actual), "plain=%ld encrypted=%ld errno=%d", plain_rc, encrypted_rc, errno);
+    record_case(
+        "bsd.mremap_encrypted",
+        tier1,
+        plain_rc == 0 && encrypted_rc == -1 && errno == ENOTSUP,
+        "plain=0 encrypted=-1 errno=ENOTSUP(45)",
+        encrypted_actual
+    );
+
     int pfds[2] = {-1, -1};
     int prc = pipe(pfds);
     int fl = (prc == 0) ? fcntl(pfds[0], F_SETFD, FD_CLOEXEC) : -1;
@@ -534,22 +552,26 @@ static void run_iosurface_and_metal_tests(void) {
     }
 }
 
-static void check_tier3_enosys(const char *name, long rc, int err) {
+static void check_tier3(const char *name, long rc, int err, int wanted, const char *expected) {
     char actual[96];
     snprintf(actual, sizeof(actual), "rc=%ld errno=%d", rc, err);
     record_case(
         name,
         "Tier3IntentionalUnsupported",
-        rc == -1 && err == ENOSYS,
-        "rc=-1 errno=ENOSYS(78)",
+        rc == -1 && err == wanted,
+        expected,
         actual
     );
+}
+
+static void check_tier3_enosys(const char *name, long rc, int err) {
+    check_tier3(name, rc, err, ENOSYS, "rc=-1 errno=ENOSYS(78)");
 }
 
 static void run_tier3_truthful_tests(void) {
     errno = 0;
     long rc440 = syscall(440, 0, 0, 0, NULL, 0);
-    check_tier3_enosys("tier3.bsd_440_memorystatus_control", rc440, errno);
+    check_tier3("tier3.bsd_440_memorystatus_control", rc440, errno, EPERM, "rc=-1 errno=EPERM(1)");
 
     errno = 0;
     long rc494 = syscall(494, 0, 0, NULL, NULL, NULL, NULL);
@@ -557,23 +579,15 @@ static void run_tier3_truthful_tests(void) {
 
     errno = 0;
     long rc242 = syscall(242, "/", 0, NULL, 0);
-    check_tier3_enosys("tier3.bsd_242_fsctl", rc242, errno);
+    check_tier3("tier3.bsd_242_fsctl_unknown_request", rc242, errno, ENOTTY, "rc=-1 errno=ENOTTY(25)");
 
     errno = 0;
     long rc439 = syscall(439, 0, NULL, NULL);
     check_tier3_enosys("tier3.bsd_439_kas_info", rc439, errno);
 
     errno = 0;
-    long rc433 = syscall(433, 999999);
-    check_tier3_enosys("tier3.bsd_433_pid_suspend", rc433, errno);
-
-    errno = 0;
     long rc446 = syscall(446, 0, 0, NULL);
     check_tier3_enosys("tier3.bsd_446_proc_rlimit_control", rc446, errno);
-
-    errno = 0;
-    long rc489 = syscall(489, NULL, 0, 0, 0, 0);
-    check_tier3_enosys("tier3.bsd_489_mremap_encrypted", rc489, errno);
 }
 
 int main(int argc, char **argv) {

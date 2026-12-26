@@ -14,7 +14,8 @@ use xsim_runtime::{ContainerEngine, DiscoveredRuntime};
 use crate::execute::DeferredJobsStatus;
 use crate::session::{SessionState, inspect_session_state};
 use crate::store::{
-    DeviceLayout, StoredDevice, device_layout, load_session_record, now_epoch_secs,
+    DeviceLayout, FileLock, SessionRecord, StoredDevice, device_layout, load_session_record,
+    now_epoch_secs,
 };
 
 const TEMPLATE_SCHEMA_VERSION: u32 = 1;
@@ -376,22 +377,26 @@ enum LockMode {
     Exclusive,
 }
 
-fn lock_template(root: &Path, key: &str, mode: LockMode) -> Result<File, String> {
+fn open_template_lock(root: &Path, key: &str) -> Result<File, String> {
     fs::create_dir_all(root)
         .map_err(|e| format!("create_dir_all `{}` failed: {e}", root.display()))?;
-    let lock = File::options()
+    File::options()
         .create(true)
         .read(true)
         .write(true)
         .truncate(false)
         .open(root.join(format!(".{key}.lock")))
-        .map_err(|e| format!("open template lock failed: {e}"))?;
+        .map_err(|e| format!("open template lock failed: {e}"))
+}
+
+fn lock_template(root: &Path, key: &str, mode: LockMode) -> Result<FileLock, String> {
+    let lock = open_template_lock(root, key)?;
     match mode {
         LockMode::Shared => lock.lock_shared(),
         LockMode::Exclusive => lock.lock(),
     }
     .map_err(|e| format!("flock template `{key}` failed: {e}"))?;
-    Ok(lock)
+    Ok(FileLock::from_locked(lock))
 }
 
 /// Lock before validating metadata so a publisher cannot replace the selected tree.
@@ -399,7 +404,7 @@ pub(crate) fn lock_matching_template(
     paths: &XsimPaths,
     runtime: &DiscoveredRuntime,
     engine: ContainerEngine,
-) -> Result<Option<(PathBuf, File)>, String> {
+) -> Result<Option<(PathBuf, FileLock)>, String> {
     let root = templates_root(paths);
     if !root.is_dir() {
         return Ok(None);
@@ -529,7 +534,7 @@ fn lock_idle_device(
     paths: &XsimPaths,
     dev: &StoredDevice,
     layout: &DeviceLayout,
-) -> Result<Option<File>, String> {
+) -> Result<Option<FileLock>, String> {
     let Some(guard) = try_device_lock(layout)? else {
         return Ok(None);
     };
@@ -541,7 +546,7 @@ fn lock_idle_device(
     Ok(Some(guard))
 }
 
-pub(crate) fn try_device_lock(layout: &DeviceLayout) -> Result<Option<File>, String> {
+pub(crate) fn try_device_lock(layout: &DeviceLayout) -> Result<Option<FileLock>, String> {
     let guard = match File::open(&layout.device_dir) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -552,7 +557,7 @@ pub(crate) fn try_device_lock(layout: &DeviceLayout) -> Result<Option<File>, Str
         Err(fs::TryLockError::WouldBlock) => return Ok(None),
         Err(e) => return Err(format!("lock device dir: {e}")),
     }
-    Ok(Some(guard))
+    Ok(Some(FileLock::from_locked(guard)))
 }
 
 // Only the exclusive holder of this engine's key may reap its abandoned staging trees.
@@ -593,6 +598,19 @@ pub fn maybe_auto_capture_template(
     runtime: Option<&DiscoveredRuntime>,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<Option<TemplateListEntry>, String> {
+    auto_capture(paths, engine, dev, runtime, env_vars, None)
+}
+
+/// The prewarm caller supplies its exact frozen record. Ordinary shutdown
+/// still requires an idle device and never accepts an arbitrary standby.
+pub(crate) fn auto_capture(
+    paths: &XsimPaths,
+    engine: ContainerEngine,
+    dev: &StoredDevice,
+    runtime: Option<&DiscoveredRuntime>,
+    env_vars: &BTreeMap<String, String>,
+    frozen: Option<&SessionRecord>,
+) -> Result<Option<TemplateListEntry>, String> {
     if flag_enabled(env_vars, "XSIM_DISABLE_GOLDEN_TEMPLATE")
         || flag_enabled(env_vars, "XSIM_DISABLE_AUTO_TEMPLATE")
     {
@@ -605,8 +623,14 @@ pub fn maybe_auto_capture_template(
     if !ready_for_auto_capture(&layout) {
         return Ok(None);
     }
-    let _guard = lock_template(&root, &key, LockMode::Exclusive)?;
-    reap_staging_dirs(&root, &key, engine)?;
+    // Auto-capture is opportunistic. Never queue behind another publisher or clone.
+    let guard = open_template_lock(&root, &key)?;
+    match guard.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(e) => return Err(format!("lock template {key}: {e}")),
+    }
+    let _guard = FileLock::from_locked(guard);
     let dir = root.join(&key);
     if load_template_meta(&dir).is_some_and(|meta| {
         meta.runtime_identifier == dev.runtime_identifier
@@ -617,13 +641,97 @@ pub fn maybe_auto_capture_template(
     }) {
         return Ok(None);
     }
-    let Some(_device_guard) = lock_idle_device(paths, dev, &layout)? else {
+    reap_staging_dirs(&root, &key, engine)?;
+    let device_guard = if frozen.is_some() {
+        try_device_lock(&layout)?
+    } else {
+        lock_idle_device(paths, dev, &layout)?
+    };
+    if device_guard.is_none() {
         return Ok(None);
+    }
+    let _frozen_guard = if let Some(record) = frozen {
+        let lock = File::open(&layout.session_dir).map_err(|e| format!("open session dir: {e}"))?;
+        if lock.try_lock().is_err() {
+            return Ok(None);
+        }
+        let lock = FileLock::from_locked(lock);
+        if record.engine != engine.as_str()
+            || load_session_record(paths, &dev.udid)?.as_ref() != Some(record)
+            || !crate::session::confirmed_standby(record)
+        {
+            return Ok(None);
+        }
+        Some(lock)
+    } else {
+        None
     };
     if !ready_for_auto_capture(&layout) {
         return Ok(None);
     }
     capture_locked(&root, key, &layout.data_dir, engine, dev, launchd_sha).map(Some)
+}
+
+pub(crate) const ICON_CACHES: &str =
+    "Containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches";
+
+/// Prepare the copied tree only. The guest verifies its mapped owner and mode
+/// before trusting the marker and repairs ownership if the clone lost it.
+fn prepare_icon_cache(data: &Path, engine: ContainerEngine) {
+    use std::io::Write as _;
+
+    let mut cache = data.to_owned();
+    for part in &Path::new(ICON_CACHES).join("com.apple.IconsCache") {
+        cache.push(part);
+        if !cache.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+    }
+    let stamp = cache.with_file_name(".xsim-icons-owned");
+    if stamp.symlink_metadata().is_ok() {
+        return;
+    }
+    // Legacy templates may lack a stamp. Normalize modes once at capture,
+    // preserving the mapped owner from cp -a and never traversing symlinks.
+    let mut find = match engine {
+        ContainerEngine::Podman => {
+            let mut cmd = Command::new("podman");
+            cmd.args(["unshare", "find"]);
+            cmd
+        }
+        ContainerEngine::Docker => Command::new("find"),
+    };
+    let prepared = find
+        .arg(&cache)
+        .args([
+            "-type", "d", "-exec", "chmod", "0775", "--", "{}", "+", "-o", "-type", "f", "-exec",
+            "chmod", "0664", "--", "{}", "+",
+        ])
+        .output();
+    if !prepared.is_ok_and(|out| out.status.success()) {
+        // Leave unmappable trees unstamped for guest-side repair.
+        return;
+    }
+    let stamp_ok = match engine {
+        ContainerEngine::Podman => Command::new("podman")
+            .args([
+                "unshare",
+                "sh",
+                "-c",
+                "umask 002 && printf '1\\n' > \"$1\"",
+                "_",
+                &stamp.display().to_string(),
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success()),
+        ContainerEngine::Docker => File::create_new(&stamp)
+            .and_then(|mut file| {
+                file.write_all(b"1\n")?;
+                file.set_permissions(fs::Permissions::from_mode(0o664))
+            })
+            .is_ok(),
+    };
+    let _ = stamp_ok;
 }
 
 fn stage_template(
@@ -636,6 +744,7 @@ fn stage_template(
     clone_data_tree(src, &data, engine)?;
     clean_tmp_dir(&data.join("tmp"), engine)?;
     clean_logs(&data, engine)?;
+    prepare_icon_cache(&data, engine);
     let meta_json = serde_json::to_string_pretty(meta)
         .map_err(|e| format!("serialize template metadata failed: {e}"))?;
     fs::write(staging.join("template.json"), format!("{meta_json}\n"))
@@ -831,6 +940,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capture_stamps_only_real_icon_caches_and_preserves_existing_stamps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (root, paths, dev) = migrated_device();
+        let caches = device_layout(&paths, &dev.udid).data_dir.join(ICON_CACHES);
+        fs::create_dir_all(caches.join("com.apple.IconsCache"))?;
+        let marker = ".xsim-icons-owned";
+        let capture = || {
+            capture_template(&paths, ContainerEngine::Docker, &dev, None)
+                .map(|entry| entry.data_dir.join(ICON_CACHES).join(marker))
+        };
+        let saved = capture()?;
+        assert_eq!(fs::read_to_string(&saved)?, "1\n");
+        let icons = saved.with_file_name("com.apple.IconsCache");
+        assert_eq!(fs::metadata(icons)?.permissions().mode() & 0o777, 0o775);
+        assert!(!caches.join(marker).exists());
+        fs::write(caches.join(marker), "ready")?;
+        assert_eq!(fs::read_to_string(capture()?)?, "ready");
+        fs::remove_file(caches.join(marker))?;
+        fs::remove_dir(caches.join("com.apple.IconsCache"))?;
+        symlink(&root, caches.join("com.apple.IconsCache"))?;
+        assert!(!capture()?.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn failed_publication_restores_previous_template() {
         let (root, paths, dev) = migrated_device();
         let engine = ContainerEngine::Docker;
@@ -878,6 +1013,7 @@ mod tests {
                 runtime_root: root.join("RuntimeRoot"),
                 runtime_version: "26.5".to_owned(),
                 runtime_build: "23F77".to_owned(),
+                simulator_arch: xsim_runtime::guest_abi::AbiGuestArch::X86_64,
                 launchd_sim_sha256: launchd_sha.map(ToOwned::to_owned),
                 coresim: xsim_runtime::manifest::CoreSimMeta {
                     coresim_root: root.join("coresim"),
@@ -1060,6 +1196,42 @@ mod tests {
     }
 
     #[test]
+    fn released_locks_are_free_while_a_forked_child_still_holds_a_copy() {
+        let (root, paths, dev) = migrated_device();
+        let layout = device_layout(&paths, &dev.udid);
+        let templates = templates_root(&paths);
+        // A child of another thread shares every open descriptor until it executes its program.
+        let guard = try_device_lock(&layout).unwrap().unwrap();
+        let inherited = guard.try_clone().unwrap();
+        assert!(try_device_lock(&layout).unwrap().is_none());
+        drop(guard);
+        assert!(try_device_lock(&layout).unwrap().is_some());
+        drop(inherited);
+
+        for mode in [LockMode::Shared, LockMode::Exclusive] {
+            let guard = lock_template(&templates, "key", mode).unwrap();
+            let inherited = guard.try_clone().unwrap();
+            let other = open_template_lock(&templates, "key").unwrap();
+            assert!(other.try_lock().is_err());
+            drop(guard);
+            assert!(other.try_lock().is_ok());
+            drop(inherited);
+        }
+
+        let registry = crate::store::lock_device_set(&paths).unwrap();
+        let inherited = registry.try_clone().unwrap();
+        drop(registry);
+        let mut waits = 0;
+        let path = paths.state_dir.join("devices/.device_set.lock");
+        drop(crate::store::lock_file_with_notice(&path, |_| {
+            waits += 1;
+            inherited.unlock().unwrap();
+        }));
+        assert_eq!(waits, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn auto_capture_reaps_only_dead_staging_directories_for_the_locked_key() {
         let (root, paths, dev) = migrated_device();
         let layout = device_layout(&paths, &dev.udid);
@@ -1097,7 +1269,7 @@ mod tests {
         }
         assert!(link.is_symlink());
         assert!(file.is_file());
-        drop(boot);
+        boot.unlock().unwrap();
         fs::write(&layout.session_json, "{").unwrap();
         assert!(capture().is_err());
         fs::remove_file(&layout.session_json).unwrap();

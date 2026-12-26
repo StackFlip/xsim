@@ -16,7 +16,7 @@ pub use crate::a11y_ocr::{
     recognize_region_text, relative_luminance, srgb_channel_linear,
 };
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, resolve_booted_session};
-use crate::session::{unix_http_get, unix_http_post};
+use crate::session::{a11y_snapshot_get, unix_http_get, unix_http_post};
 use crate::store::{SessionRecord, device_layout};
 use crate::{EXIT_INVALID_STATE, EXIT_USAGE, SimctlCommand, SimctlParseError};
 
@@ -88,6 +88,12 @@ pub struct TapArgs {
     scale_milli: u32,
     ocr: bool,
     output: TapOutput,
+}
+
+impl TapArgs {
+    pub(crate) fn device(&self) -> &str {
+        &self.device
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -942,7 +948,7 @@ fn tap_snapshot(rec: &SessionRecord, tap: &TapArgs) -> Result<A11ySnapshot, Stri
         return load_snapshot_file(path);
     }
     if tap.tree_path.is_none() && !tap.ocr {
-        let response = unix_http_get(&rec.socket_dir.join("serve.sock"), "/a11y/snapshot");
+        let response = a11y_snapshot_get(&rec.socket_dir);
         // Legacy screenshot-only servers either close unknown routes or return
         // 404. Never reinterpret a live server's 503 or invalid tree as OCR.
         let missing_route = matches!(response, Err(_) | Ok((404, _)));
@@ -1090,8 +1096,7 @@ fn fetch_ocr_snapshot(rec: &SessionRecord, scale: f64) -> Result<A11ySnapshot, S
 }
 
 fn fetch_live_snapshot(rec: &SessionRecord) -> Result<A11ySnapshot, String> {
-    let response = unix_http_get(&rec.socket_dir.join("serve.sock"), "/a11y/snapshot");
-    decode_live_snapshot(rec, response)
+    decode_live_snapshot(rec, a11y_snapshot_get(&rec.socket_dir))
 }
 
 fn decode_live_snapshot(

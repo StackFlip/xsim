@@ -5,7 +5,8 @@
  * Bridge to server:
  *   HELLO      sent once, after the bridge holds a logind delay inhibitor for
  *              "sleep" and its PrepareForSleep match is installed. status is 0
- *              or a negative errno; value is logind's InhibitDelayMaxUSec.
+ *              or a negative errno; value is logind's InhibitDelayMaxUSec, or 0
+ *              on a computer without logind, where no SLEEP follows.
  *   SLEEP      logind PrepareForSleep(true). The server answers ACK_SLEEP with
  *              the same sequence once every notified client has responded.
  *   WAKE       logind PrepareForSleep(false). value is 1 if the bridge holds a

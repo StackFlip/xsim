@@ -17,10 +17,13 @@ install -Dm755 bin/xsim %{buildroot}/usr/bin/xsim
 install -Dm755 bin/xsim-serve %{buildroot}/usr/bin/xsim-serve
 install -Dm755 bin/xsim-viewer %{buildroot}/usr/bin/xsim-viewer
 install -Dm755 bin/xsim-gpud %{buildroot}/usr/bin/xsim-gpud
+install -Dm755 share/xsim/iokit-power-bridge %{buildroot}/usr/share/xsim/iokit-power-bridge
+cp -R share/xsim/runtime share/xsim/adapters %{buildroot}/usr/share/xsim/
 install -Dm644 share/xsim/packaging/polkit/dev.stackflip.xsim.policy %{buildroot}/usr/share/polkit-1/actions/dev.stackflip.xsim.policy
 install -Dm644 -t %{buildroot}/usr/share/licenses/%{name}/ share/xsim/licenses/*
 
 %files
+/usr/share/xsim
 %license /usr/share/licenses/%{name}/*
 /usr/bin/xsim
 /usr/bin/xsim-serve

@@ -14,6 +14,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -24,6 +25,9 @@ from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+from runtime import preparation_assets, prepare_runtime  # noqa: E402
+
 PINS_DIR = REPO_ROOT / "pins"
 FORKS_TOML_PATH = PINS_DIR / "forks.toml"
 OCI_TOML_PATH = PINS_DIR / "oci.toml"
@@ -218,6 +222,17 @@ def cmd_keygen(args: argparse.Namespace) -> int:
     return 0
 
 
+def _preparation_entries(work: Path) -> list[tuple[str, Path, int]]:
+    """Keep the host helper available when using older images without a worker."""
+    bridge = work / "iokit-power-bridge"
+    prepare_runtime.compile_iokit_power_bridge(bridge)
+    verify_elf_x86_64(bridge)
+    entries = [("share/xsim/iokit-power-bridge", bridge, 0o755)]
+    for source in preparation_assets.sources(REPO_ROOT):
+        entries.append((f"share/xsim/{source.relative_to(REPO_ROOT)}", source, 0o644))
+    return entries
+
+
 def _collect_host_payload_entries(target_dir: Path) -> list[tuple[str, Path, int]]:
     entries: list[tuple[str, Path, int]] = []
     for binary in HOST_BINARIES:
@@ -256,7 +271,9 @@ def cmd_package_host(args: argparse.Namespace) -> int:
     entries = _collect_host_payload_entries(args.target_dir.resolve())
     tar_name = f"xsim-{version}-linux-x86_64.tar.gz"
     tar_path = args.out_dir.resolve() / tar_name
-    _write_deterministic_tar_gz(entries, tar_path)
+    with tempfile.TemporaryDirectory(prefix="xsim-power-") as tmp:
+        entries.extend(_preparation_entries(Path(tmp)))
+        _write_deterministic_tar_gz(entries, tar_path)
     members = inspect_tarball_safety(tar_path)
     info = {
         "filename": tar_name,
@@ -295,6 +312,12 @@ def cmd_package_deb(args: argparse.Namespace) -> int:
             dst = usr_bin / binary
             shutil.copy2(src, dst)
             dst.chmod(0o755)
+
+        for rel, src, mode in _preparation_entries(Path(tmp)):
+            dst = stage / "usr" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
+            dst.chmod(mode)
 
         polkit_dst = polkit_dir / "dev.stackflip.xsim.policy"
         shutil.copy2(PACKAGING_DIR / "polkit/dev.stackflip.xsim.policy", polkit_dst)

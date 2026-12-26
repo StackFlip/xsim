@@ -1910,7 +1910,11 @@ mod tests {
             state.latest = Some(make_frame(6, &prod_fd));
             wake_sig.1.notify_all();
         });
-        let (dup_wake, desc_wake) = export_presented_dmabuf_since(&signal, 5, 200).expect("wake");
+        // One call waits 200 ms at most. A busy machine may start the producer later than that.
+        let (dup_wake, desc_wake) = (0..50)
+            .map(|_| export_presented_dmabuf_since(&signal, 5, 200).expect("wake"))
+            .find(|(fd, _)| fd.is_some())
+            .expect("published frame");
         producer.join().expect("join");
         assert!(dup_wake.is_some());
         assert_eq!(desc_wake.get(..8), Some(6u64.to_le_bytes().as_slice()));

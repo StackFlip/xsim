@@ -162,21 +162,13 @@ Metrics: `2827` Mach-O binaries scanned, `53` Mach traps (`64` referenced), `18`
 | `Syscall` | `155` | `nfssvc` | `78` | Kernel NFS server daemon |
 | `Syscall` | `161` | `getfh` | `78` | Kernel NFS file handle |
 | `Syscall` | `164` | `funmount` | `78` | Kernel filesystem unmount |
-| `Syscall` | `165` | `quotactl` | `78` | Kernel filesystem quota control |
+| `Syscall` | `165` | `quotactl` | `45` | Kernel filesystem quota control |
 | `Syscall` | `167` | `mount` | `78` | Privileged kernel VFS mount |
 | `Syscall` | `177` | `kdebug_typefilter` | `78` | XNU kdebug trace filter |
 | `Syscall` | `178` | `kdebug_trace_string` | `78` | XNU kdebug trace string |
-| `Syscall` | `179` | `kdebug_trace64` | `78` | XNU kdebug 64-bit tracepoint |
-| `Syscall` | `180` | `kdebug_trace` | `78` | XNU kdebug tracepoint |
 | `Syscall` | `185` | `sys_panic_with_data` | `78` | Kernel panic trigger |
-| `Syscall` | `186` | `thread_selfcounts` | `78` | XNU PMU thread cycle/instruction hardware counters |
-| `Syscall` | `242` | `fsctl` | `78` | HFS/APFS volume control (host Linux VFS) |
-| `Syscall` | `245` | `ffsctl` | `78` | HFS/APFS fd volume control (host Linux VFS) |
 | `Syscall` | `293` | `identitysvc` | `78` | macOS DirectoryService identity |
 | `Syscall` | `296` | `vm_pressure_monitor` | `78` | XNU jetsam pressure monitor (no Jetsam kernel daemon) |
-| `Syscall` | `323` | `process_policy` | `78` | XNU Darwin process_policy |
-| `Syscall` | `350` | `audit` | `78` | Darwin BSM kernel audit |
-| `Syscall` | `351` | `auditon` | `78` | Darwin BSM audit control |
 | `Syscall` | `353` | `getauid` | `78` | Darwin BSM audit UID query |
 | `Syscall` | `354` | `setauid` | `78` | Darwin BSM audit UID mutation |
 | `Syscall` | `359` | `auditctl` | `78` | Darwin BSM audit daemon config |
@@ -194,12 +186,10 @@ Metrics: `2827` Mach-O binaries scanned, `53` Mach traps (`64` referenced), `18`
 | `Syscall` | `424` | `__mac_mount` | `78` | TrustedBSD MACF mount |
 | `Syscall` | `425` | `__mac_get_mount` | `78` | TrustedBSD MACF mount label |
 | `Syscall` | `426` | `__mac_getfsstat` | `78` | TrustedBSD MACF fsstat |
-| `Syscall` | `433` | `pid_suspend` | `78` | RunningBoard XNU jetsam pid_suspend |
-| `Syscall` | `434` | `pid_resume` | `78` | RunningBoard XNU jetsam pid_resume |
 | `Syscall` | `435` | `pid_hibernate` | `78` | XNU app nap/hibernation syscall |
 | `Syscall` | `436` | `pid_shutdown_sockets` | `78` | XNU jetsam socket shutdown |
 | `Syscall` | `439` | `kas_info` | `78` | Kernel ASLR slide info |
-| `Syscall` | `440` | `memorystatus_control` | `78` | XNU jetsam memorystatus policy (intentional ENOSYS) |
+| `Syscall` | `440` | `memorystatus_control` | `1` | XNU jetsam memorystatus policy |
 | `Syscall` | `446` | `proc_rlimit_control` | `78` | XNU jetsam memory/CPU footprint limit control |
 | `Syscall` | `451` | `telemetry` | `78` | XNU hardware telemetry PMI |
 | `Syscall` | `453` | `memorystatus_get_level` | `78` | XNU jetsam pressure query |
@@ -209,21 +199,13 @@ Metrics: `2827` Mach-O binaries scanned, `53` Mach traps (`64` referenced), `18`
 | `Syscall` | `457` | `sfi_pidctl` | `78` | XNU per-PID SFI throttling |
 | `Syscall` | `477` | `proc_trace_log` | `78` | XNU trace logging |
 | `Syscall` | `479` | `openbyid_np` | `78` | APFS inode-ID open (host Linux VFS) |
-| `Syscall` | `489` | `mremap_encrypted` | `78` | FairPlay encrypted segment paging unavailable on Simulator |
 | `Syscall` | `491` | `stack_snapshot_with_config` | `78` | XNU kernel microstackshot |
 | `Syscall` | `494` | `persona` | `78` | Darwin multi-persona credential container |
 | `Syscall` | `518` | `fs_snapshot` | `78` | APFS snapshot control (Rule 2 Tier 3) |
-| `Syscall` | `520` | `terminate_with_payload` | `78` | XNU os_reason_t payload termination; runningboardd falls back to POSIX SIGKILL |
 | `Syscall` | `526` | `fmount` | `78` | Privileged fd mount |
-| `Syscall` | `527` | `ntp_adjtime` | `78` | Privileged kernel NTP PLL adjustment |
-| `Syscall` | `528` | `ntp_gettime` | `78` | Privileged kernel NTP status |
-| `Syscall` | `529` | `os_fault_with_payload` | `78` | XNU os_reason_t kernel fault payload reporter |
 | `Syscall` | `531` | `__mach_bridge_remote_time` | `78` | Apple BridgeOS remote time sync |
 | `Syscall` | `533` | `log_data` | `78` | XNU kdebug log_data |
-| `Syscall` | `534` | `memorystatus_available_memory` | `78` | XNU jetsam available budget query |
 | `Syscall` | `537` | `pivot_root` | `78` | Container pivot_root |
-| `Syscall` | `538` | `task_inspect_for_pid` | `78` | Cross-process task inspection port |
-| `Syscall` | `539` | `task_read_for_pid` | `78` | Cross-process task read port |
 | `Syscall` | `547` | `debug_syscall_reject` | `78` | XNU syscall reject test trap |
 | `Syscall` | `548` | `sys_debug_syscall_reject_config` | `78` | XNU syscall reject mask config |
 | `Syscall` | `549` | `graftdmg` | `78` | macOS runtime DMG grafting |

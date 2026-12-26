@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,11 +16,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use xsim_core::env::XsimPaths;
 use xsim_core::oci_pin::OciImagePin;
+use xsim_runtime::guest_abi::{AbiGuestArch, AbiHostArch};
+use xsim_runtime::host_check::{check_current_host, current_host_arch};
 use xsim_runtime::jetsam::read_proc_start_ticks;
 use xsim_runtime::manifest::{
-    CiProfile, ContainerLaunchOptions, ContainerNetworkMode, ContainerSeccompPosture,
-    EMBEDDED_IN_CONTAINER_BOOT_READINESS_PY, GuestDiagnostics, detect_host_cpu_count,
-    detect_host_total_memory_bytes, write_seccomp_profile,
+    CiProfile, ContainerIsolationProfile, ContainerLaunchOptions, ContainerNetworkMode,
+    ContainerSeccompPosture, ContainerUidGid, EMBEDDED_IN_CONTAINER_BOOT_READINESS_PY,
+    GuestDiagnostics, detect_host_cpu_count, detect_host_total_memory_bytes, write_seccomp_profile,
 };
 use xsim_runtime::supervisor::{
     FleetSupervisor, HostAdmissionPolicy, LeaseOwnerKind, LeaseRequest, ResetPolicy,
@@ -27,13 +30,15 @@ use xsim_runtime::supervisor::{
 };
 use xsim_runtime::tz::{is_valid_timezone_name, resolve_host_timezone};
 use xsim_runtime::{
-    CONTAINER_SESSION_MOUNT, ContainerEngine, DiscoveredRuntime, EMBEDDED_IN_CONTAINER_BOOT_PY,
-    PreparedSessionLaunch, SpawnEnv, build_exec_spawn_argv_with_env, ensure_oci_image_present,
+    ContainerEngine, DiscoveredRuntime, EMBEDDED_IN_CONTAINER_BOOT_PY, PreparedSessionLaunch,
+    STALE_CACHE_HINT, SpawnEnv, build_exec_spawn_argv_with_env, ensure_oci_image_present,
 };
 
+use crate::device_types::has_60hz_screen;
+use crate::runtime_cmd::check_pinned_platform;
 use crate::store::{
-    AppBundleInfo, DeviceLayout, SessionRecord, StoredDevice, device_layout,
-    generate_uuid_v4_upper, read_bundle_plist, save_session_record,
+    DeviceLayout, FileLock, SessionRecord, StoredDevice, device_layout, generate_uuid_v4_upper,
+    read_bundle_plist, save_session_record,
 };
 
 // Allow ten seconds beyond the maximum guest launch watchdog.
@@ -42,7 +47,10 @@ const ENGINE_TIMEOUT: Duration = Duration::from_secs(8);
 // Podman can spend ten seconds stopping the container before removal.
 const ENGINE_RM_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
+const GPUD_SHUTDOWN_GRACE: Duration = Duration::from_millis(6500);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+/// The first snapshot after boot waits while the guest starts accessibility.
+pub(crate) const A11Y_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_BOOT_TIMEOUT_SECS: u64 = 180;
 const DEFAULT_SIMCTL_LEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 const MVH_MAGIC: u32 = 0x3156_4d58;
@@ -53,7 +61,6 @@ const MVH_FLAG_INLINE_BYTES: u32 = 2;
 const MVH_REQ_LEN: usize = 48;
 const MVH_RESP_LEN: usize = 32;
 const MVH_MAX_RESP_PAYLOAD: usize = 65_536;
-const PNG_MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_HTTP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
 const DEFAULT_LOCAL_OCI_TAG: &str = "localhost/xsim-runtime:v1-dev";
@@ -94,7 +101,16 @@ pub struct ServeHealth {
 /// # Errors
 /// Returns an error string on socket I/O errors or malformed HTTP responses.
 pub fn unix_http_get(sock_path: &Path, path: &str) -> Result<(u16, Vec<u8>), String> {
-    unix_http_request(sock_path, "GET", path, &[])
+    unix_http_request(sock_path, "GET", path, &[], HTTP_TIMEOUT)
+}
+
+/// Fetch the live accessibility snapshot. The first one after boot starts accessibility.
+///
+/// # Errors
+/// Returns an error string on socket I/O errors or malformed HTTP responses.
+pub(crate) fn a11y_snapshot_get(socket_dir: &Path) -> Result<(u16, Vec<u8>), String> {
+    let socket = socket_dir.join("serve.sock");
+    unix_http_request(&socket, "GET", "/a11y/snapshot", &[], A11Y_SNAPSHOT_TIMEOUT)
 }
 
 /// Send HTTP `POST` over an `AF_UNIX` socket and return `(status_code, body)`.
@@ -102,22 +118,59 @@ pub fn unix_http_get(sock_path: &Path, path: &str) -> Result<(u16, Vec<u8>), Str
 /// # Errors
 /// Returns an error string on socket I/O errors or malformed HTTP responses.
 pub fn unix_http_post(sock_path: &Path, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    unix_http_request(sock_path, "POST", path, body)
+    unix_http_request(sock_path, "POST", path, body, HTTP_TIMEOUT)
 }
 
-fn unix_http_request(
+struct HttpResponse {
+    stream: UnixStream,
+    start: Instant,
+    timeout: Duration,
+}
+
+impl Read for HttpResponse {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.timeout.saturating_sub(self.start.elapsed());
+        if remaining.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buf)
+    }
+}
+
+fn connect_http(path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let stream = UnixStream::from(fd);
+    // Install SO_SNDTIMEO before connect, which can block on a full listen queue.
+    stream.set_write_timeout(Some(timeout))?;
+    connect(&stream, &SocketAddrUnix::new(path)?)?;
+    Ok(stream)
+}
+
+/// Send one HTTP request over an `AF_UNIX` socket and return `(status_code, body)`.
+///
+/// # Errors
+/// Returns an error string on socket I/O errors, malformed HTTP responses, or a timeout.
+pub fn unix_http_request(
     sock_path: &Path,
     method: &str,
     path: &str,
     body: &[u8],
+    timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
-    let mut stream = UnixStream::connect(sock_path)
+    let start = Instant::now();
+    let mut stream = connect_http(sock_path, timeout)
         .map_err(|e| format!("connect `{}` failed: {e}", sock_path.display()))?;
     stream
-        .set_read_timeout(Some(HTTP_TIMEOUT))
-        .map_err(|e| format!("set_read_timeout failed: {e}"))?;
-    stream
-        .set_write_timeout(Some(HTTP_TIMEOUT))
+        .set_write_timeout(Some(timeout.saturating_sub(start.elapsed())))
         .map_err(|e| format!("set_write_timeout failed: {e}"))?;
     let hdr = format!(
         "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -129,7 +182,12 @@ fn unix_http_request(
         .map_err(|e| format!("write HTTP request failed: {e}"))?;
 
     let mut raw = Vec::new();
-    let mut limited = stream.take(u64::try_from(MAX_HTTP_RESPONSE_BYTES).unwrap_or(u64::MAX));
+    let mut limited = HttpResponse {
+        stream,
+        start,
+        timeout,
+    }
+    .take(u64::try_from(MAX_HTTP_RESPONSE_BYTES).unwrap_or(u64::MAX));
     limited
         .read_to_end(&mut raw)
         .map_err(|e| format!("read HTTP response failed: {e}"))?;
@@ -155,17 +213,11 @@ fn unix_http_request(
 
 /// Bound even a blocked Unix socket connect or a slow trickle of response bytes.
 pub(crate) fn timed_get(
-    socket: PathBuf,
-    path: &'static str,
+    socket: impl AsRef<Path>,
+    path: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    thread::spawn(move || {
-        drop(tx.send(unix_http_get(&socket, path)));
-    });
-    let (status, body) = rx
-        .recv_timeout(timeout)
-        .map_err(|e| format!("GET {path}: {e}"))??;
+    let (status, body) = unix_http_request(socket.as_ref(), "GET", path, &[], timeout)?;
     if status != 200 {
         return Err(format!("GET {path}: HTTP {status}"));
     }
@@ -290,6 +342,7 @@ pub(crate) fn thaw_test_device(
     {
         resume_device_fast(paths, &record, path)?;
     } else if record.standby {
+        let _guard = thaw_guard(&record)?;
         let engine = ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
         let out = xsim_runtime::supervisor::monitored_output(
             Command::new(engine.binary_name()).args(["unpause", &record.container_name]),
@@ -316,7 +369,7 @@ pub(crate) fn thaw_test_device(
 /// Probe `serve.sock` `GET /health`.
 #[must_use]
 pub fn probe_serve_health(sock_path: &Path) -> Option<ServeHealth> {
-    let body = timed_get(sock_path.to_owned(), "/health", HTTP_TIMEOUT).ok()?;
+    let body = timed_get(sock_path, "/health", HTTP_TIMEOUT).ok()?;
     serde_json::from_slice::<ServeHealth>(&body).ok()
 }
 
@@ -356,19 +409,27 @@ pub fn inspect_standby_fast(record: &SessionRecord) -> Option<(SessionState, boo
     {
         return Some((SessionState::Standby, true));
     }
-    let Some(health) = probe_serve_health(&record.socket_dir.join("serve.sock")) else {
+    let Some(input_connected) = probe_live_serve(record) else {
         return Some((SessionState::Dead, false));
     };
-    if !health.ok {
-        return Some((SessionState::Dead, false));
+    (proc_alive == Some(true)).then(|| (inspect_live_freeze_state(record), input_connected))
+}
+
+/// Whether the display server of a live session has its input connected, or `None` when it stopped.
+///
+/// A busy host can miss the deadline of one health request. Callers remove the container of a
+/// dead session, so a missing answer counts as a stopped server only when its process is gone.
+fn probe_live_serve(record: &SessionRecord) -> Option<bool> {
+    match probe_serve_health(&record.socket_dir.join("serve.sock")) {
+        Some(health) => health.ok.then_some(health.input_connected),
+        None => (fast_serve_alive(record) == Some(true)).then_some(false),
     }
-    (proc_alive == Some(true)).then(|| (inspect_live_freeze_state(record), health.input_connected))
 }
 
 /// Inspect the persisted container and host `xsim-serve` liveness and freeze state.
 #[must_use]
 pub fn inspect_session_state(record: &SessionRecord) -> SessionState {
-    if !probe_serve_health(&record.socket_dir.join("serve.sock")).is_some_and(|h| h.ok) {
+    if probe_live_serve(record).is_none() {
         return SessionState::Dead;
     }
     match fast_proc_alive(record) {
@@ -783,6 +844,44 @@ impl SpawnedDaemons {
     }
 }
 
+/// Darling rejects writable catalog files even on a read-only bind mount.
+/// Detect that before starting a guest with missing process identities.
+/// The guest still checks both file contents against the pinned digests.
+fn check_boot_catalog(prepared_dir: &Path) -> Result<(), String> {
+    let catalog = prepared_dir.join("catalog");
+    for name in ["server.v2.tsv", "entitlements.bin"] {
+        let path = catalog.join(name);
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            format!(
+                "cannot inspect prepared catalog file `{}`: {e}",
+                path.display()
+            )
+        })?;
+        if !meta.is_file() || meta.mode() & 0o222 != 0 {
+            return Err(format!(
+                "prepared catalog file `{}` must be a read-only regular file. Prepare the runtime again from verified inputs.",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a boot this host cannot do, before anything is pulled or started.
+fn check_boot_host(
+    runtime: &DiscoveredRuntime,
+    image_ref: &str,
+    host: AbiHostArch,
+) -> Result<(), String> {
+    let pin = OciImagePin::parse_toml(PINNED_OCI_TOML)
+        .map_err(|e| format!("invalid embedded pins/oci.toml: {e}"))?;
+    // Any other image is one the user chose, and only the engine knows what it is for.
+    if image_ref == pin.pinned_ref() {
+        check_pinned_platform(&pin, host)?;
+    }
+    check_current_host(runtime.manifest.simulator_arch)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "orchestrates admission lease, host daemons, OCI image pull, and readiness wait with live progress"
@@ -794,34 +893,39 @@ pub(crate) fn boot_device_with_progress(
     engine: ContainerEngine,
     fresh: bool,
     env_vars: &BTreeMap<String, String>,
-    _device_guard: File,
+    _device_guard: FileLock,
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<(SessionRecord, BootWatch), String> {
-    let udid = &device.udid;
+    let (udid, name) = (&device.udid, &device.name);
     let mode = if fresh { "fresh" } else { "boot" };
     on_progress(&format!(
-        "[boot 1/5] Preparing simulator {} ({udid}) ({mode})...",
-        device.name
+        "[boot 1/5] Preparing simulator {name} ({udid}) ({mode})..."
     ));
+    let image_ref = resolve_detached_image(runtime, env_vars);
+    check_boot_host(runtime, &image_ref, current_host_arch())?;
+    check_boot_catalog(&runtime.prepared_dir)?;
     let backend = CiProfile::from_env(env_vars)?.gpu_backend;
     let requested_uuid = requested_gpu_uuid(backend, env_vars)?;
-    let policy = admission_policy_from_env(env_vars, backend, detect_host_total_memory_bytes());
+    let ram = detect_host_total_memory_bytes();
+    let policy = admission_policy_from_env(env_vars, backend, ram);
     let supervisor = FleetSupervisor::new(&paths.state_dir, policy);
     let session_id = format!("simctl-{}", short_udid_slug(udid));
     let mut lease_req =
         build_simctl_lease_request(udid, &session_id, fresh, backend, requested_uuid, env_vars);
-    lease_req.requested_memory_bytes = admission_memory(engine, env_vars)?;
+    let opts = boot_options(runtime, engine, env_vars, ram, on_progress)?;
+    lease_req.requested_memory_bytes = admission_for_options(&opts, env_vars)?;
     let lease_guard = supervisor.acquire_lease(&lease_req)?;
 
     let layout = device_layout(paths, udid);
     crate::template::seed_first_boot(paths, runtime, engine, &layout, env_vars)?;
+    crate::ownership::take_over(&layout, engine, on_progress)?;
     let boot_script = prepare_boot_script(&layout, fresh, engine)?;
     let socket_dir = resolve_socket_dir(paths, env_vars, udid);
     prepare_socket_dir(&socket_dir)?;
 
     let container_name = format!("xsim-{session_id}");
-    let image_ref = resolve_detached_image(runtime, env_vars);
-    let (prog, argv) = build_detached_run_argv(
+    crate::icon_cache::prepare_docker(engine, &layout.data_dir, &image_ref, on_progress);
+    let (prog, argv) = build_detached_run_argv_with_options(
         &layout,
         runtime,
         udid,
@@ -830,6 +934,7 @@ pub(crate) fn boot_device_with_progress(
         &boot_script,
         engine,
         env_vars,
+        opts,
     )?;
 
     on_progress("[boot 2/5] Starting host display, audio, and power daemons...");
@@ -848,7 +953,7 @@ pub(crate) fn boot_device_with_progress(
         &argv,
         on_progress,
     )?;
-    match finalize_boot_session(
+    finalize_boot_session(
         paths,
         &layout,
         device,
@@ -858,15 +963,12 @@ pub(crate) fn boot_device_with_progress(
         &supervisor,
         lease_guard,
         on_progress,
-    ) {
-        Ok(record) => Ok(record),
-        Err(err) => {
-            daemons.teardown_all();
-            drop(fs::remove_file(&layout.session_json));
-            drop(supervisor.release_session_lease(udid, LeaseOwnerKind::Simctl));
-            Err(err)
-        }
-    }
+    )
+    .inspect_err(|_| {
+        daemons.teardown_all();
+        drop(fs::remove_file(&layout.session_json));
+        drop(supervisor.release_session_lease(udid, LeaseOwnerKind::Simctl));
+    })
 }
 
 #[expect(
@@ -910,6 +1012,10 @@ fn finalize_boot_session(
 /// Add owner `rwx` (`0o700`) to directories under `root` without following symlinks so
 /// non-root cleanup can unlink read-only (`0o555`) trees such as `PosterKit` staging dirs.
 pub(crate) fn make_dirs_writable_recursive(root: &Path) {
+    prepare_cleanup_dirs(root, false);
+}
+
+fn prepare_cleanup_dirs(root: &Path, prune_inaccessible: bool) {
     let Ok(meta) = fs::symlink_metadata(root) else {
         return;
     };
@@ -917,6 +1023,12 @@ pub(crate) fn make_dirs_writable_recursive(root: &Path) {
         return;
     }
     let mode = meta.permissions().mode();
+    // OverlayFS can leave an empty root-owned, mode-000 work directory.
+    // rmdir only needs write access to its parent and refuses nonempty trees.
+    let access = mode & 0o777;
+    if prune_inaccessible && access == 0o000 && fs::remove_dir(root).is_ok() {
+        return;
+    }
     if (mode & 0o700) != 0o700 {
         drop(fs::set_permissions(
             root,
@@ -927,7 +1039,7 @@ pub(crate) fn make_dirs_writable_recursive(root: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        make_dirs_writable_recursive(&entry.path());
+        prepare_cleanup_dirs(&entry.path(), prune_inaccessible);
     }
 }
 
@@ -936,7 +1048,7 @@ pub(crate) fn make_dirs_writable_recursive(root: &Path) {
 pub(crate) fn reap_abandoned_dirs(
     parent: &Path,
     prefix: &str,
-    registry: File,
+    registry: FileLock,
     remove: impl Fn(&Path) -> Result<(), String>,
 ) -> String {
     use std::fmt::Write as _;
@@ -988,7 +1100,7 @@ pub(crate) fn reap_abandoned_dirs(
     warnings
 }
 
-fn claim_abandoned_dir(entry: &fs::DirEntry) -> std::io::Result<Option<File>> {
+fn claim_abandoned_dir(entry: &fs::DirEntry) -> std::io::Result<Option<FileLock>> {
     if !entry.file_type()?.is_dir() {
         return Ok(None);
     }
@@ -998,7 +1110,7 @@ fn claim_abandoned_dir(entry: &fs::DirEntry) -> std::io::Result<Option<File>> {
         Err(err) => return Err(err),
     };
     match guard.try_lock() {
-        Ok(()) => Ok(Some(guard)),
+        Ok(()) => Ok(Some(FileLock::from_locked(guard))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(err)) => Err(err),
     }
@@ -1015,9 +1127,11 @@ pub fn remove_dir_tree(path: &Path, engine: ContainerEngine) -> Result<(), Strin
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(err) => {
-            make_dirs_writable_recursive(path);
-            if fs::remove_dir_all(path).is_ok() {
-                return Ok(());
+            prepare_cleanup_dirs(path, true);
+            match fs::remove_dir_all(path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(_) => {}
             }
             if engine == ContainerEngine::Podman {
                 drop(bounded_output(
@@ -1063,62 +1177,69 @@ fn debug_logs_enabled(env_vars: &BTreeMap<String, String>) -> bool {
 
 static SYSTEMD_SCOPE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Spawn a simulator daemon in a detached `systemd-run --user --scope` unit when healthy,
-/// falling back cleanly to `process_group(0)` when the systemd user bus is unavailable.
+/// A scope runs in our child process. Acknowledge entry before exec so a
+/// bus error can fall back without retrying an actual daemon failure.
 fn spawn_isolated_daemon(
     role: &str,
     cmd: &mut Command,
-    stdin: Stdio,
-    stdout: Stdio,
-    stderr: Stdio,
+    logs: Option<(&File, &File)>,
+) -> std::io::Result<Child> {
+    if let Some(bin) = find_systemd_run_for_cmd(cmd)
+        && let Ok(child) = spawn_in_scope(&bin, role, cmd, logs)
+    {
+        return Ok(child);
+    }
+    daemon_output(cmd, logs)?.stdin(Stdio::null()).spawn()
+}
+
+fn daemon_output<'a>(
+    cmd: &'a mut Command,
+    logs: Option<(&File, &File)>,
+) -> std::io::Result<&'a mut Command> {
+    cmd.process_group(0);
+    if let Some((out, err)) = logs {
+        Ok(cmd.stdout(out.try_clone()?).stderr(err.try_clone()?))
+    } else {
+        Ok(cmd.stdout(Stdio::null()).stderr(Stdio::null()))
+    }
+}
+
+fn spawn_in_scope(
+    bin: &Path,
+    role: &str,
+    cmd: &Command,
+    logs: Option<(&File, &File)>,
 ) -> std::io::Result<Child> {
     let seq = SYSTEMD_SCOPE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = process::id();
-    let unit = format!("xsim-simctl-{role}-{pid}-{seq}");
-    let probe_unit = format!("xsim-simctl-probe-{pid}-{seq}");
-    if let Some(systemd_run) = resolve_healthy_systemd_run(cmd, &probe_unit) {
-        let mut wrapped = Command::new(systemd_run);
-        wrapped
-            .arg("--user")
-            .arg("--scope")
-            .arg("--quiet")
-            .arg(format!("--unit={unit}"))
-            .arg("--")
-            .arg(cmd.get_program())
-            .args(cmd.get_args());
-        copy_cmd_env_and_cwd(cmd, &mut wrapped);
-        return wrapped
-            .stdin(stdin)
-            .stdout(stdout)
-            .stderr(stderr)
-            .process_group(0)
-            .spawn();
+    let (mut reader, writer) = UnixStream::pair()?;
+    reader.set_read_timeout(Some(Duration::from_millis(750)))?;
+    let mut wrapped = Command::new(bin);
+    wrapped
+        .args(["--user", "--scope", "--quiet"])
+        .arg(format!("--unit=xsim-simctl-{role}-{pid}-{seq}"))
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            r#"printf 1 >&0 && exec "$@" </dev/null"#,
+            "_",
+        ])
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    copy_cmd_env_and_cwd(cmd, &mut wrapped);
+    let mut child = daemon_output(&mut wrapped, logs)?
+        .stdin(std::os::fd::OwnedFd::from(writer))
+        .spawn()?;
+    // Close our copy so a rejected scope produces EOF immediately.
+    drop(wrapped);
+    let mut ack = [0];
+    if reader.read_exact(&mut ack).is_ok() && ack == *b"1" {
+        return Ok(child);
     }
-    cmd.stdin(stdin)
-        .stdout(stdout)
-        .stderr(stderr)
-        .process_group(0)
-        .spawn()
-}
-
-fn resolve_healthy_systemd_run(cmd: &Command, probe_unit: &str) -> Option<PathBuf> {
-    let bin = find_systemd_run_for_cmd(cmd)?;
-    let mut probe = Command::new(&bin);
-    probe
-        .arg("--user")
-        .arg("--scope")
-        .arg("--quiet")
-        .arg(format!("--unit={probe_unit}"))
-        .arg("--")
-        .arg("true");
-    copy_cmd_env_and_cwd(cmd, &mut probe);
-    probe
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let ok = bounded_output(&mut probe, Duration::from_millis(750))
-        .is_ok_and(|out| out.status.success());
-    ok.then_some(bin)
+    drop(child.kill());
+    drop(child.wait());
+    Err(std::io::Error::other("systemd scope unavailable"))
 }
 
 fn find_systemd_run_for_cmd(cmd: &Command) -> Option<PathBuf> {
@@ -1152,11 +1273,15 @@ fn copy_cmd_env_and_cwd(src: &Command, dst: &mut Command) {
 /// Default display refresh (120 Hz) in hundredths of Hz.
 const DEFAULT_REFRESH_CENTIHZ: u32 = 12000;
 
+/// The refresh of iPhones without a `ProMotion` screen (60 Hz).
+const STANDARD_REFRESH_CENTIHZ: u32 = 6000;
+
 /// Software rendering defaults to 60 Hz to reduce CPU load.
 const LAVAPIPE_REFRESH_CENTIHZ: u32 = 6000;
 
-/// Resolve display refresh rate in hundredths of Hz (`3000..=12000`).
-fn refresh_centihz_from_env(env_vars: &BTreeMap<String, String>) -> u32 {
+/// Resolve display refresh rate in hundredths of Hz (`3000..=12000`): what the user asks for, or else
+/// the rate of the real device's screen. `iOS` calls the display links of apps at this rate.
+fn refresh_centihz(env_vars: &BTreeMap<String, String>, device_type_name: &str) -> u32 {
     env_vars
         .get("XSIM_REFRESH_CENTIHZ")
         .and_then(|v| v.trim().parse::<u32>().ok())
@@ -1166,6 +1291,8 @@ fn refresh_centihz_from_env(env_vars: &BTreeMap<String, String>) -> u32 {
                 .is_ok_and(|p| p.gpu_backend.eq_ignore_ascii_case("lavapipe"))
             {
                 LAVAPIPE_REFRESH_CENTIHZ
+            } else if has_60hz_screen(device_type_name) {
+                STANDARD_REFRESH_CENTIHZ
             } else {
                 DEFAULT_REFRESH_CENTIHZ
             }
@@ -1196,10 +1323,27 @@ fn prepare_boot_script(
     )
 }
 
+fn write_boot_file(path: &Path, source: &str) -> Result<(), String> {
+    let current = fs::symlink_metadata(path).ok();
+    if current.as_ref().is_some_and(|m| !m.is_file()) {
+        return Err(format!("invalid boot file `{}`", path.display()));
+    }
+    if current
+        .as_ref()
+        .is_none_or(|m| m.len() != source.len() as u64)
+        || !fs::read(path).is_ok_and(|bytes| bytes == source.as_bytes())
+    {
+        fs::write(path, source).map_err(|e| format!("write `{}` failed: {e}", path.display()))?;
+    }
+    if current.is_none_or(|m| m.mode() & 0o7777 != 0o644) {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644))
+            .map_err(|e| format!("chmod `{}` failed: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn stage_boot_module(path: PathBuf, source: &str) -> Result<PathBuf, String> {
-    fs::write(&path, source).map_err(|e| format!("write `{}` failed: {e}", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
-        .map_err(|e| format!("chmod `{}` failed: {e}", path.display()))?;
+    write_boot_file(&path, source)?;
     Ok(path)
 }
 
@@ -1273,14 +1417,133 @@ fn is_container_name_conflict_stderr(stderr: &str) -> bool {
     lower.contains("already in use") || lower.contains("already exists")
 }
 
+fn run_with_image_retry(
+    engine: ContainerEngine,
+    image_ref: &str,
+    env_vars: &BTreeMap<String, String>,
+    on_progress: &mut dyn FnMut(&str),
+    run: impl Fn() -> Result<process::Output, String>,
+) -> Result<process::Output, String> {
+    let first = run()?;
+    // ensure checks local availability first. Preserve unrelated launch errors,
+    // including name conflicts, and never retry a failed second attempt.
+    if !first.status.success()
+        && ensure_oci_image_present(engine, image_ref, env_vars, on_progress)?
+    {
+        return run();
+    }
+    Ok(first)
+}
+
+/// Start the container once more when it failed only because the computer has no network.
+fn retry_offline(
+    first: process::Output,
+    prog: &str,
+    argv: &[String],
+    layout: &DeviceLayout,
+    env_vars: &BTreeMap<String, String>,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<process::Output, String> {
+    let Some(network) = offline_network(argv, &first, slirp4netns_available(env_vars)) else {
+        return Ok(first);
+    };
+    on_progress(network.message);
+    launch_detached_container(prog, &network.replace(argv), layout, env_vars)
+}
+
+const PASTA_OPTION: &str = "--network=pasta:";
+
+/// The network of a simulator that starts while the computer has none.
+struct OfflineNetwork {
+    option: &'static str,
+    message: &'static str,
+}
+
+impl OfflineNetwork {
+    fn replace(&self, argv: &[String]) -> Vec<String> {
+        argv.iter()
+            .map(|arg| {
+                if arg.starts_with(PASTA_OPTION) {
+                    self.option.to_owned()
+                } else {
+                    arg.clone()
+                }
+            })
+            .collect()
+    }
+}
+
+/// `pasta` copies the addresses of the computer into the container. Its older versions refuse to
+/// start when there are none. `slirp4netns` has its own addresses, so apps are online again as soon
+/// as the computer is.
+fn offline_network(
+    argv: &[String],
+    out: &process::Output,
+    has_slirp4netns: bool,
+) -> Option<OfflineNetwork> {
+    let option = argv.iter().find(|arg| arg.starts_with(PASTA_OPTION))?;
+    if out.status.success()
+        || !String::from_utf8_lossy(&out.stderr).contains("External interface not usable")
+    {
+        return None;
+    }
+    // `pasta:-T,auto` forwards the ports of the computer's loopback address.
+    let forwards_loopback = option.contains("-T,auto");
+    Some(match (has_slirp4netns, forwards_loopback) {
+        (true, false) => OfflineNetwork {
+            option: "--network=slirp4netns",
+            message: "xsim: this computer has no network. Apps go online when it returns.",
+        },
+        (true, true) => OfflineNetwork {
+            option: "--network=slirp4netns",
+            message: "xsim: this computer has no network. Apps go online when it returns, but cannot reach the ports of this computer until you restart the simulator with a network. Or list the ports in XSIM_ALLOW_HOST_PORTS.",
+        },
+        (false, _) => OfflineNetwork {
+            option: "--network=none",
+            message: "xsim: this computer has no network. Apps stay offline until you restart the simulator with a network.",
+        },
+    })
+}
+
+fn startup_budget_secs(env: &BTreeMap<String, String>) -> Option<u64> {
+    env.get("XSIM_BOOT_TIMEOUT_SECS")
+        .or_else(|| env.get("XSIM_BOOTSTATUS_TIMEOUT_SECS"))
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|&seconds| seconds > 0)
+}
+
+// Rootless Podman may need to remap every image layer on the first keep-id run.
+fn container_run_timeout(prog: &str, env: &BTreeMap<String, String>) -> Duration {
+    const DOCKER_SECS: u64 = 60;
+    const PODMAN_MIN_SECS: u64 = 180;
+    if prog != "podman" {
+        return Duration::from_secs(DOCKER_SECS);
+    }
+    Duration::from_secs(
+        startup_budget_secs(env)
+            .unwrap_or_default()
+            .max(PODMAN_MIN_SECS),
+    )
+}
+
+fn gpud_start_timeout(env: &BTreeMap<String, String>) -> Duration {
+    const MIN_SECS: u64 = 45;
+    const MAX_SECS: u64 = 300;
+    Duration::from_secs(
+        startup_budget_secs(env)
+            .unwrap_or_default()
+            .clamp(MIN_SECS, MAX_SECS),
+    )
+}
+
 // Use the engine-written ID for failed runs. A name conflict alone never
 // proves ownership of the other container.
 fn launch_detached_container(
     prog: &str,
     argv: &[String],
     layout: &DeviceLayout,
+    env: &BTreeMap<String, String>,
 ) -> Result<process::Output, String> {
-    const RUN_TIMEOUT: Duration = Duration::from_secs(60);
     let cidfile = layout
         .host_logs_dir
         .join(format!(".cid-{}", generate_uuid_v4_upper()?));
@@ -1292,10 +1555,11 @@ fn launch_detached_container(
     let mut command = Command::new(prog);
     command
         .args(before)
+        .arg("--pull=never")
         .arg("--cidfile")
         .arg(&cidfile)
         .args(after);
-    let out = bounded_output(&mut command, RUN_TIMEOUT);
+    let out = bounded_output(&mut command, container_run_timeout(prog, env));
     if !out.as_ref().is_ok_and(|o| o.status.success())
         && let Ok(cid) = fs::read_to_string(&cidfile)
         && cid.trim().len() == 64
@@ -1340,27 +1604,19 @@ fn start_daemons_and_launch_container(
                 paths, layout, udid, engine, socket_dir, env_vars, dyld_cache,
             )
         });
-        // A cached image lookup is independent of power and display readiness.
-        let image = xsim_runtime::check_oci_image_present(engine, image_ref, env_vars);
+        on_progress(&format!(
+            "[boot 3/5] Launching container `{container_name}`..."
+        ));
+        let run_res = run_with_image_retry(engine, image_ref, env_vars, on_progress, || {
+            launch_detached_container(prog, argv, layout, env_vars)
+        })
+        .and_then(|out| retry_offline(out, prog, argv, layout, env_vars, on_progress));
         let p_res = p
             .join()
             .unwrap_or_else(|_| Err("power daemon spawn panicked".to_owned()));
         let s_res = sv
             .join()
             .unwrap_or_else(|_| Err("serve daemon spawn panicked".to_owned()));
-        let run_res = if p_res.is_ok() && s_res.is_ok() {
-            image.and_then(|cached| {
-                if !cached {
-                    ensure_oci_image_present(engine, image_ref, env_vars, on_progress)?;
-                }
-                on_progress(&format!(
-                    "[boot 3/5] Launching container `{container_name}`..."
-                ));
-                launch_detached_container(prog, argv, layout)
-            })
-        } else {
-            Err("skipped container launch after host daemon failure".to_owned())
-        };
         let g_res = g
             .join()
             .unwrap_or_else(|_| Err("gpud daemon spawn panicked".to_owned()));
@@ -1419,14 +1675,8 @@ fn start_power_daemon(
         "--owner",
         &owner,
     ]);
-    let mut child = spawn_isolated_daemon(
-        "power",
-        &mut cmd,
-        Stdio::null(),
-        Stdio::null(),
-        Stdio::null(),
-    )
-    .map_err(|e| format!("spawn `{}` failed: {e}", power_bin.display()))?;
+    let mut child = spawn_isolated_daemon("power", &mut cmd, None)
+        .map_err(|e| format!("spawn `{}` failed: {e}", power_bin.display()))?;
     let pid = child.id();
     if let Err(err) = wait_for_daemon_file(
         &mut child,
@@ -1474,11 +1724,10 @@ fn host_tz_from_env(env_vars: &BTreeMap<String, String>) -> String {
 /// Estimated host RSS outside the container cgroup for each dedicated Lavapipe daemon.
 const LAVAPIPE_GPUD_RSS_BYTES: u64 = 768 * 1024 * 1024;
 
-fn admission_memory(
-    engine: ContainerEngine,
+fn admission_for_options(
+    options: &ContainerLaunchOptions,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<u64, String> {
-    let options = container_options(engine, env_vars)?;
     let backend = CiProfile::from_env(env_vars)?.gpu_backend;
     if backend.eq_ignore_ascii_case("lavapipe") {
         // Charge the full container ceiling so simultaneous boots cannot spend the same RAM.
@@ -1497,12 +1746,34 @@ fn admission_memory(
         .unwrap_or(options.resources.memory_bytes))
 }
 
-fn container_options(
+fn boot_options(
+    runtime: &DiscoveredRuntime,
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
+    ram: Option<u64>,
+    on_progress: &mut dyn FnMut(&str),
 ) -> Result<ContainerLaunchOptions, String> {
-    let mut opts = ContainerLaunchOptions::for_engine(engine).with_ci_profile(env_vars)?;
+    let manifest = &runtime.manifest;
+    let stale = manifest.has_stale_dyld_cache();
+    if stale {
+        on_progress(STALE_CACHE_HINT);
+    }
+    let cache_free = stale || manifest.dyld_cache.is_none();
+    runtime_options(engine, env_vars, ram, cache_free, manifest.simulator_arch)
+}
+
+fn runtime_options(
+    engine: ContainerEngine,
+    env_vars: &BTreeMap<String, String>,
+    ram: Option<u64>,
+    cache_free: bool,
+    guest: AbiGuestArch,
+) -> Result<ContainerLaunchOptions, String> {
+    let mut opts = ContainerLaunchOptions::for_runtime(engine, ram, cache_free)
+        .with_guest(current_host_arch(), guest, ram)
+        .with_ci_profile(env_vars)?;
     opts.isolation.network = container_network_mode(engine, env_vars)?;
+    let _ = parse_allow_host_ports_env(env_vars)?;
     if let Some(memory) = container_memory_override(env_vars)? {
         opts.resources = opts.resources.with_memory_limit(memory);
     }
@@ -1513,14 +1784,20 @@ fn container_options(
 }
 
 fn pasta_available(env_vars: &BTreeMap<String, String>) -> bool {
-    if Path::new("/usr/bin/pasta").is_file()
-        || Path::new("/usr/libexec/podman/pasta").is_file()
-        || Path::new("/usr/local/bin/pasta").is_file()
-    {
-        return true;
-    }
+    network_helper_available("pasta", env_vars)
+}
+
+fn slirp4netns_available(env_vars: &BTreeMap<String, String>) -> bool {
+    network_helper_available("slirp4netns", env_vars)
+}
+
+fn network_helper_available(name: &str, env_vars: &BTreeMap<String, String>) -> bool {
     let path_var = env_vars.get("PATH").map_or("", String::as_str);
-    std::env::split_paths(path_var).any(|dir| dir.join("pasta").is_file())
+    ["/usr/bin", "/usr/libexec/podman", "/usr/local/bin"]
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(std::env::split_paths(path_var))
+        .any(|dir| dir.join(name).is_file())
 }
 
 fn resolve_container_network_mode(
@@ -1534,7 +1811,15 @@ fn resolve_container_network_mode(
     let normalized = raw.trim().to_ascii_lowercase();
     match engine {
         ContainerEngine::Podman => match normalized.as_str() {
-            "" | "host" | "pasta" => {
+            "" | "isolated" | "default" => Ok((
+                if has_pasta {
+                    ContainerNetworkMode::PastaIsolated
+                } else {
+                    ContainerNetworkMode::EngineDefault
+                },
+                None,
+            )),
+            "host" | "pasta" => {
                 if has_pasta {
                     Ok((ContainerNetworkMode::PastaLoopback, None))
                 } else {
@@ -1544,24 +1829,59 @@ fn resolve_container_network_mode(
                     ))
                 }
             }
-            "isolated" | "default" => Ok((ContainerNetworkMode::EngineDefault, None)),
             "host-raw" => Ok((ContainerNetworkMode::Host, None)),
             _ => Err(format!(
-                "invalid XSIM_CONTAINER_NETWORK `{raw}`: expected `host`, `pasta`, `isolated`, or `host-raw`"
+                "invalid XSIM_CONTAINER_NETWORK `{raw}`: expected `isolated`, `host`, `pasta`, or `host-raw`"
             )),
         },
         ContainerEngine::Docker => match normalized.as_str() {
-            "" | "host" | "host-raw" => Ok((ContainerNetworkMode::Host, None)),
-            "isolated" | "default" => Ok((ContainerNetworkMode::EngineDefault, None)),
+            "" | "isolated" | "default" => Ok((ContainerNetworkMode::EngineDefault, None)),
+            "host" | "host-raw" => Ok((ContainerNetworkMode::Host, None)),
             "pasta" => Err(
                 "invalid XSIM_CONTAINER_NETWORK `pasta`: pasta loopback is only supported with Podman"
                     .to_owned(),
             ),
             _ => Err(format!(
-                "invalid XSIM_CONTAINER_NETWORK `{raw}`: expected `host` or `isolated`"
+                "invalid XSIM_CONTAINER_NETWORK `{raw}`: expected `isolated` or `host`"
             )),
         },
     }
+}
+
+const MAX_ALLOWED_HOST_PORTS: usize = 64;
+
+fn parse_allow_host_ports_env(env_vars: &BTreeMap<String, String>) -> Result<Vec<u16>, String> {
+    let Some(raw) = env_vars.get("XSIM_ALLOW_HOST_PORTS") else {
+        return Ok(Vec::new());
+    };
+    let mut ports = std::collections::BTreeSet::new();
+    for token in raw.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        if token.is_empty() {
+            continue;
+        }
+        let port = token.parse::<u16>().map_err(|_| {
+            format!("invalid XSIM_ALLOW_HOST_PORTS entry `{token}`: expected integer 1..=65535")
+        })?;
+        if port == 0 {
+            return Err(
+                "invalid XSIM_ALLOW_HOST_PORTS entry `0`: expected integer 1..=65535".to_owned(),
+            );
+        }
+        ports.insert(port);
+        if ports.len() > MAX_ALLOWED_HOST_PORTS {
+            return Err(format!(
+                "too many XSIM_ALLOW_HOST_PORTS entries (maximum {MAX_ALLOWED_HOST_PORTS})"
+            ));
+        }
+    }
+    Ok(ports.into_iter().collect())
+}
+
+fn host_ports_need_socket_bridge(network: ContainerNetworkMode) -> bool {
+    matches!(
+        network,
+        ContainerNetworkMode::PastaIsolated | ContainerNetworkMode::EngineDefault
+    )
 }
 
 fn container_network_mode(
@@ -1599,19 +1919,73 @@ fn write_etc_overlay_file(
             }
         },
     );
-    let dst = etc_dir.join(name);
-    fs::write(&dst, contents).map_err(|e| format!("write `{}` failed: {e}", dst.display()))?;
-    fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))
-        .map_err(|e| format!("chmod `{}` failed: {e}", dst.display()))
+    write_boot_file(&etc_dir.join(name), &contents)
+}
+
+fn is_loopback_nameserver_line(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    if parts.next() != Some("nameserver") {
+        return false;
+    }
+    let Some(addr) = parts.next() else {
+        return false;
+    };
+    addr.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn filter_non_loopback_resolv_conf(raw: &str) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut has_nameserver = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if is_loopback_nameserver_line(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("nameserver ") || trimmed.starts_with("nameserver\t") {
+            has_nameserver = true;
+        }
+        kept.push(line);
+    }
+    if has_nameserver {
+        let mut out = kept.join("\n");
+        out.push('\n');
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn resolve_docker_resolv_conf(isolated_netns: bool) -> String {
+    if !isolated_netns {
+        return fs::read_to_string("/etc/resolv.conf")
+            .ok()
+            .filter(|raw| !raw.trim().is_empty())
+            .unwrap_or_else(|| "nameserver 1.1.1.1\n".to_owned());
+    }
+    for candidate in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
+        if let Ok(raw) = fs::read_to_string(candidate)
+            && let Some(filtered) = filter_non_loopback_resolv_conf(&raw)
+        {
+            return filtered;
+        }
+    }
+    "nameserver 1.1.1.1\n".to_owned()
 }
 
 /// Stage read-only `/etc/{hostname,hosts,resolv.conf}` off `session_dir`'s filesystem
 /// so Docker's single-file bind mounts do not share ext4 `st_dev` with guest app bundles.
+/// For a user the image does not know, also `passwd` and `group`, wherever they have to go.
 fn prepare_docker_etc_overlay(
     socket_dir: &Path,
     session_dir: &Path,
     udid: &str,
+    isolation: &ContainerIsolationProfile,
 ) -> Result<Option<PathBuf>, String> {
+    let ContainerUidGid { uid, gid } = isolation.identity;
     let session_dev = fs::metadata(session_dir)
         .ok()
         .or_else(|| session_dir.parent().and_then(|p| fs::metadata(p).ok()))
@@ -1625,6 +1999,8 @@ fn prepare_docker_etc_overlay(
         socket_dir.join("etc")
     } else if fs::metadata(shm).ok().map(|m| m.dev()) != session_dev && shm.is_dir() {
         docker_etc_fallback_dir(udid)
+    } else if isolation.identity.needs_account() {
+        session_dir.join("etc")
     } else {
         return Ok(None);
     };
@@ -1639,13 +2015,22 @@ fn prepare_docker_etc_overlay(
             Path::new("/etc/hosts"),
             "127.0.0.1 localhost\n::1 localhost\n",
         ),
-        (
-            "resolv.conf",
-            Path::new("/etc/resolv.conf"),
-            "nameserver 1.1.1.1\n",
-        ),
     ] {
         write_etc_overlay_file(&etc_dir, name, src, default)?;
+    }
+    write_boot_file(
+        &etc_dir.join("resolv.conf"),
+        &resolve_docker_resolv_conf(isolation.network != ContainerNetworkMode::Host),
+    )?;
+    if isolation.identity.needs_account() {
+        write_boot_file(
+            &etc_dir.join("passwd"),
+            &format!("root:x:0:0:root:/root:/bin/sh\nxsim:x:{uid}:{gid}:xsim:/home/xsim:/bin/sh\n"),
+        )?;
+        write_boot_file(
+            &etc_dir.join("group"),
+            &format!("root:x:0:\nxsim:x:{gid}:\n"),
+        )?;
     }
     Ok(Some(etc_dir))
 }
@@ -1716,6 +2101,10 @@ struct SharedGpudRegistryEntry {
     #[serde(default)]
     vulkan_device_uuid: Option<String>,
     backend: String,
+    #[serde(default)]
+    idle_timeout_secs: u64,
+    #[serde(default)]
+    launch_fingerprint: String,
     next_scope_id: u64,
     active_scopes: BTreeMap<String, u64>,
 }
@@ -1972,10 +2361,36 @@ fn with_gpud_registry_lock<T>(
     res
 }
 
+fn gpud_launch_fingerprint(
+    gpud_bin: &Path,
+    cache_dir: &Path,
+    max_clients: u32,
+    env_vars: &BTreeMap<String, String>,
+) -> String {
+    let meta = fs::metadata(gpud_bin).ok();
+    let len = meta.as_ref().map_or(0, fs::Metadata::len);
+    let mtime = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+    let bin = fs::canonicalize(gpud_bin).unwrap_or_else(|_| gpud_bin.to_path_buf());
+    let debug = u8::from(debug_logs_enabled(env_vars));
+    let clients = max_clients.max(8);
+    let secs = mtime.0;
+    let nanos = mtime.1;
+    format!(
+        "{}|{len}|{secs}.{nanos}|{}|{clients}|{debug}",
+        bin.display(),
+        cache_dir.display(),
+    )
+}
+
 fn find_live_shared_gpud(
     gpud_dir: &Path,
     backend: &str,
     requested_uuid: Option<&str>,
+    idle_secs: u64,
+    expected_fingerprint: &str,
 ) -> Result<Option<SharedGpudRegistryEntry>, String> {
     let entries = fs::read_dir(gpud_dir).map_err(|e| format!("read gpud registry: {e}"))?;
     for ent in entries.flatten() {
@@ -1994,17 +2409,38 @@ fn find_live_shared_gpud(
             drop(fs::remove_file(&path));
             continue;
         }
-        if uuid_match {
-            // A busy daemon may briefly miss a ping during concurrent boots. Never
-            // unlink a live daemon's socket or orphan its other active scopes.
-            gpud_rpc_call(&entry.control_sock, MVH_OP_PING, 0, 0, &[])
-                .or_else(|_| {
-                    thread::sleep(Duration::from_millis(50));
-                    gpud_rpc_call(&entry.control_sock, MVH_OP_PING, 0, 0, &[])
-                })
-                .map_err(|e| format!("shared gpud pid {} unavailable: {e}", entry.pid))?;
-            return Ok(Some(entry));
+        if !uuid_match {
+            continue;
         }
+        // Retire an idle daemon when its timeout, binary, or launch config changed.
+        if entry.active_scopes.is_empty()
+            && (idle_secs != entry.idle_timeout_secs
+                || entry.launch_fingerprint != expected_fingerprint)
+        {
+            terminate_pid_if_owned(entry.pid);
+            if read_proc_start_ticks(entry.pid) == Some(entry.start_ticks) {
+                return Err(format!("shared gpud pid {} still running", entry.pid));
+            }
+            drop(fs::remove_file(&path));
+            continue;
+        }
+        // A busy daemon may briefly miss a ping. Never unlink a live daemon's
+        // socket or orphan its other active scopes.
+        let ping = || gpud_rpc_call(&entry.control_sock, MVH_OP_PING, 0, 0, &[]);
+        if let Err(err) = ping().or_else(|_| {
+            thread::sleep(Duration::from_millis(50));
+            ping()
+        }) {
+            // A timeout can close the listener before the cache flush completes.
+            if entry.active_scopes.is_empty()
+                && wait_for_pid_exit(entry.pid, entry.start_ticks, GPUD_SHUTDOWN_GRACE)
+            {
+                drop(fs::remove_file(&path));
+                continue;
+            }
+            return Err(format!("shared gpud pid {} unavailable: {err}", entry.pid));
+        }
+        return Ok(Some(entry));
     }
     Ok(None)
 }
@@ -2045,6 +2481,14 @@ fn spawn_shared_gpud_process(
         "--max-clients".to_owned(),
         max_clients.max(8).to_string(),
     ];
+    let idle_timeout_secs = gpud_idle_secs(env_vars);
+    let launch_fingerprint = gpud_launch_fingerprint(gpud_bin, &cache_dir, max_clients, env_vars);
+    if idle_timeout_secs > 0 {
+        args.extend([
+            "--idle-timeout-secs".to_owned(),
+            idle_timeout_secs.to_string(),
+        ]);
+    }
     if let Some(uuid) = requested_uuid {
         args.push("--device-uuid".to_owned());
         args.push(uuid.to_owned());
@@ -2055,16 +2499,23 @@ fn spawn_shared_gpud_process(
     let child = spawn_gpud_child(
         gpud_bin,
         &args,
-        log_file,
+        &log_file,
         backend,
         GpudMode::Shared,
         env_vars,
     )?;
-    let pid = ready_gpud_pid(child, &control_sock, &log_path)?;
+    let pid = ready_gpud_pid(
+        child,
+        &control_sock,
+        &log_path,
+        gpud_start_timeout(env_vars),
+    )?;
     let start_ticks = read_proc_start_ticks(pid).unwrap_or(0);
     let vulkan_device_uuid = requested_uuid
         .map(str::to_owned)
         .or_else(|| parse_gpud_ready_uuid(&log_path));
+    let ready = fs::read_to_string(&log_path).unwrap_or_default();
+    let idle_timeout_secs = shared_idle_after_ready(backend, env_vars, &ready);
     Ok(SharedGpudRegistryEntry {
         key: key.to_owned(),
         pid,
@@ -2072,6 +2523,8 @@ fn spawn_shared_gpud_process(
         control_sock,
         vulkan_device_uuid,
         backend: backend.to_owned(),
+        idle_timeout_secs,
+        launch_fingerprint,
         next_scope_id: 1,
         active_scopes: BTreeMap::new(),
     })
@@ -2147,10 +2600,14 @@ fn configure_gpud_env(
     }
 }
 
-fn ready_gpud_pid(mut child: Child, socket: &Path, log: &Path) -> Result<u32, String> {
-    const START_TIMEOUT: Duration = Duration::from_secs(15);
+fn ready_gpud_pid(
+    mut child: Child,
+    socket: &Path,
+    log: &Path,
+    timeout: Duration,
+) -> Result<u32, String> {
     let pid = child.id();
-    if let Err(err) = wait_for_gpud_ready(&mut child, socket, log, START_TIMEOUT) {
+    if let Err(err) = wait_for_gpud_ready(&mut child, socket, log, timeout) {
         drop(child.kill());
         drop(child.wait());
         return Err(err);
@@ -2161,14 +2618,11 @@ fn ready_gpud_pid(mut child: Child, socket: &Path, log: &Path) -> Result<u32, St
 fn spawn_gpud_child(
     gpud_bin: &Path,
     args: &[String],
-    stdout_file: File,
+    stdout_file: &File,
     backend: &str,
     mode: GpudMode,
     env_vars: &BTreeMap<String, String>,
 ) -> Result<Child, String> {
-    let stderr_file = stdout_file
-        .try_clone()
-        .map_err(|e| format!("clone gpud log fd failed: {e}"))?;
     let mut cmd = Command::new(gpud_bin);
     cmd.args(args);
     configure_gpud_env(
@@ -2178,14 +2632,8 @@ fn spawn_gpud_child(
         detect_host_cpu_count().unwrap_or(1),
         env_vars,
     );
-    spawn_isolated_daemon(
-        "gpud",
-        &mut cmd,
-        Stdio::null(),
-        Stdio::from(stdout_file),
-        Stdio::from(stderr_file),
-    )
-    .map_err(|e| format!("spawn `{}` failed: {e}", gpud_bin.display()))
+    spawn_isolated_daemon("gpud", &mut cmd, Some((stdout_file, stdout_file)))
+        .map_err(|e| format!("spawn `{}` failed: {e}", gpud_bin.display()))
 }
 
 #[expect(
@@ -2205,25 +2653,33 @@ fn acquire_shared_gpud(
 ) -> Result<GpudLaunchOutcome, String> {
     with_gpud_registry_lock(&paths.state_dir, |gpud_dir| {
         let mut newly_spawned_pid = None;
-        let mut entry =
-            if let Some(live) = find_live_shared_gpud(gpud_dir, backend, requested_uuid)? {
-                live
-            } else {
-                let key = requested_uuid
-                    .map_or_else(|| format!("default-{backend}"), |u| format!("uuid-{u}"));
-                let spawned = spawn_shared_gpud_process(
-                    paths,
-                    gpud_dir,
-                    gpud_bin,
-                    &key,
-                    backend,
-                    requested_uuid,
-                    max_clients,
-                    env_vars,
-                )?;
-                newly_spawned_pid = Some(spawned.pid);
-                spawned
-            };
+        let key =
+            requested_uuid.map_or_else(|| format!("default-{backend}"), |u| format!("uuid-{u}"));
+        let default_cache = paths.state_dir.join("fleet/gpud-cache").join(&key);
+        let cache_dir = gpud_cache_dir(paths, backend, env_vars, default_cache)?;
+        let expected_fp = gpud_launch_fingerprint(gpud_bin, &cache_dir, max_clients, env_vars);
+        let mut entry = if let Some(live) = find_live_shared_gpud(
+            gpud_dir,
+            backend,
+            requested_uuid,
+            gpud_idle_secs(env_vars),
+            &expected_fp,
+        )? {
+            live
+        } else {
+            let spawned = spawn_shared_gpud_process(
+                paths,
+                gpud_dir,
+                gpud_bin,
+                &key,
+                backend,
+                requested_uuid,
+                max_clients,
+                env_vars,
+            )?;
+            newly_spawned_pid = Some(spawned.pid);
+            spawned
+        };
 
         let scope_id = entry.active_scopes.get(udid).copied().unwrap_or_else(|| {
             let id = entry.next_scope_id.max(1);
@@ -2371,6 +2827,36 @@ fn bind_device_endpoint(
     persisted
 }
 
+// Auto selection happens inside the daemon. Retire a software fallback on
+// last unbind unless the operator explicitly requested reuse or an idle timer.
+fn shared_idle_after_ready(backend: &str, env: &BTreeMap<String, String>, log: &str) -> u64 {
+    let software = log
+        .lines()
+        .find(|line| line.starts_with("xsim-gpud ready "))
+        .is_some_and(|line| {
+            line.split_whitespace()
+                .any(|field| field == "backend=lavapipe_memfd")
+        });
+    if backend.eq_ignore_ascii_case("auto")
+        && software
+        && !env_flag_is_truthy(env, "XSIM_GPUD_SHARED")
+        && !env.contains_key("XSIM_GPUD_IDLE_SECS")
+    {
+        return 0;
+    }
+    gpud_idle_secs(env)
+}
+
+fn gpud_idle_secs(env: &BTreeMap<String, String>) -> u64 {
+    const DEFAULT_IDLE_SECS: u64 = 300;
+    if env_flag_is_truthy(env, "XSIM_TEST_ISOLATION") {
+        return 0;
+    }
+    env.get("XSIM_GPUD_IDLE_SECS")
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(DEFAULT_IDLE_SECS)
+}
+
 fn release_shared_gpud_for_session(state_dir: &Path, session_dir: &Path, udid: &str) {
     let binding_path = session_dir.join("fleet-gpud.json");
     let Ok(binding) = read_json_file::<SessionGpudBinding>(&binding_path) else {
@@ -2386,16 +2872,17 @@ fn release_shared_gpud_for_session(state_dir: &Path, session_dir: &Path, udid: &
             && entry.pid == binding.gpud_pid
             && entry.active_scopes.get(udid) == Some(&binding.scope_id)
         {
-            drop(gpud_rpc_call(
+            let unbound = gpud_rpc_call(
                 &binding.control_sock,
                 MVH_OP_UNBIND_DEVICE_ENDPOINT,
                 binding.scope_id,
                 0,
                 &[],
-            ));
+            )
+            .is_ok();
 
             entry.active_scopes.remove(udid);
-            if entry.active_scopes.is_empty() {
+            if entry.active_scopes.is_empty() && (!unbound || entry.idle_timeout_secs == 0) {
                 if read_proc_start_ticks(entry.pid) == Some(entry.start_ticks) {
                     terminate_pid_if_owned(entry.pid);
                 }
@@ -2427,6 +2914,23 @@ fn gpud_cache_dir(
     Ok(dir)
 }
 
+fn dedicated_gpud_cache(
+    paths: &XsimPaths,
+    layout: &DeviceLayout,
+    backend: &str,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<PathBuf, String> {
+    let default = if env_flag_is_truthy(env_vars, "XSIM_TEST_ISOLATION") {
+        layout.gpud_cache_dir.clone()
+    } else {
+        paths
+            .state_dir
+            .join("fleet/gpud-cache")
+            .join(format!("default-{backend}"))
+    };
+    gpud_cache_dir(paths, backend, env_vars, default)
+}
+
 fn start_gpud_daemon(
     paths: &XsimPaths,
     layout: &DeviceLayout,
@@ -2452,7 +2956,7 @@ fn start_gpud_daemon(
         );
     }
 
-    let cache_dir = gpud_cache_dir(paths, backend, env_vars, layout.gpud_cache_dir.clone())?;
+    let cache_dir = dedicated_gpud_cache(paths, layout, backend, env_vars)?;
     let gpud_log_path = layout.host_logs_dir.join("gpud.log");
     drop(fs::remove_file(&gpud_log_path));
     let gpud_log =
@@ -2479,8 +2983,13 @@ fn start_gpud_daemon(
     }
     let supervisor = FleetSupervisor::new(&paths.state_dir, *policy);
     let mode = dedicated_gpud_mode(&supervisor, backend, env_vars)?;
-    let child = spawn_gpud_child(&gpud_bin, &args, gpud_log, backend, mode, env_vars)?;
-    let pid = ready_gpud_pid(child, &gpud_sock, &gpud_log_path)?;
+    let child = spawn_gpud_child(&gpud_bin, &args, &gpud_log, backend, mode, env_vars)?;
+    let pid = ready_gpud_pid(
+        child,
+        &gpud_sock,
+        &gpud_log_path,
+        gpud_start_timeout(env_vars),
+    )?;
     let vulkan_uuid = requested_uuid.or_else(|| parse_gpud_ready_uuid(&gpud_log_path));
     Ok(GpudLaunchOutcome {
         dedicated_pid: Some(pid),
@@ -2581,19 +3090,17 @@ fn start_serve_daemon(
         engine.as_str().to_owned(),
     ];
     append_serve_options(&mut args, dyld_cache, env_vars);
+    let network = container_network_mode(engine, env_vars)?;
+    if host_ports_need_socket_bridge(network) {
+        for port in parse_allow_host_ports_env(env_vars)? {
+            args.push("--allow-host-port".to_owned());
+            args.push(port.to_string());
+        }
+    }
     let mut cmd = Command::new(&serve_bin);
-    cmd.args(&args).envs(serve_allocator_env(env_vars)).env(
-        "XSIM_REFRESH_CENTIHZ",
-        refresh_centihz_from_env(env_vars).to_string(),
-    );
-    let mut child = spawn_isolated_daemon(
-        "serve",
-        &mut cmd,
-        Stdio::null(),
-        Stdio::from(serve_log),
-        Stdio::from(serve_err),
-    )
-    .map_err(|e| format!("spawn `{}` failed: {e}", serve_bin.display()))?;
+    cmd.args(&args).envs(serve_allocator_env(env_vars));
+    let mut child = spawn_isolated_daemon("serve", &mut cmd, Some((&serve_log, &serve_err)))
+        .map_err(|e| format!("spawn `{}` failed: {e}", serve_bin.display()))?;
     let pid = child.id();
     if let Err(err) = wait_for_serve_ready(
         &mut child,
@@ -2621,23 +3128,29 @@ fn insert_run_env_arg(argv: &mut Vec<String>, key: &str, value: &str) -> Result<
     Ok(())
 }
 
-fn resolve_detached_image(
+/// The image that `XSIM_OCI_IMAGE` names, or `default`: the pinned image, or the one of a runtime.
+#[must_use]
+pub fn active_image(env_vars: &BTreeMap<String, String>, default: &str) -> String {
+    env_vars
+        .get("XSIM_OCI_IMAGE")
+        .map(|image| image.trim())
+        .filter(|image| !image.is_empty())
+        .unwrap_or(default)
+        .to_owned()
+}
+
+pub(crate) fn resolve_detached_image(
     runtime: &DiscoveredRuntime,
     env_vars: &BTreeMap<String, String>,
 ) -> String {
-    if let Some(image_override) = env_vars.get("XSIM_OCI_IMAGE")
-        && !image_override.trim().is_empty()
-    {
-        return image_override.trim().to_owned();
-    }
-    runtime.manifest.image.clone()
+    active_image(env_vars, &runtime.manifest.image)
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "detached OCI boot command construction"
 )]
-fn build_detached_run_argv(
+fn build_detached_run_argv_with_options(
     layout: &DeviceLayout,
     runtime: &DiscoveredRuntime,
     udid: &str,
@@ -2646,6 +3159,7 @@ fn build_detached_run_argv(
     boot_script: &Path,
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
+    mut opts: ContainerLaunchOptions,
 ) -> Result<(&'static str, Vec<String>), String> {
     let boot_profile = if env_vars
         .get("XSIM_BOOT_PROFILE")
@@ -2668,7 +3182,7 @@ fn build_detached_run_argv(
         boot_script_host_path: boot_script.to_path_buf(),
         metal_enabled: true,
         debug_logs: debug_logs_enabled(env_vars),
-        refresh_centihz: refresh_centihz_from_env(env_vars),
+        refresh_centihz: refresh_centihz(env_vars, &runtime.device_type_name),
         boot_profile,
         frame_trace: frame_trace_enabled(env_vars),
         host_tz: Some(host_tz_from_env(env_vars)),
@@ -2677,15 +3191,31 @@ fn build_detached_run_argv(
             capture_ui_daemon_logs: env_flag_is_one(env_vars, "XSIM_CAPTURE_UI_DAEMON_LOGS"),
         },
     };
-    let mut opts = container_options(engine, env_vars)?;
     let seccomp_path = write_seccomp_profile(&layout.session_dir)?;
     opts.isolation.seccomp = ContainerSeccompPosture::CustomProfile(seccomp_path);
     if engine == ContainerEngine::Docker {
-        opts.etc_overlay_dir = prepare_docker_etc_overlay(socket_dir, &layout.session_dir, udid)?;
+        opts.etc_overlay_dir =
+            prepare_docker_etc_overlay(socket_dir, &layout.session_dir, udid, &opts.isolation)?;
     }
     let (binary, mut argv) = launch
         .to_detached_run_argv_with_options(&opts)
         .map_err(|e| format!("container spec error: {e}"))?;
+    insert_run_env_arg(&mut argv, "XSIM_HOST_MDNS", "1")?;
+    if host_ports_need_socket_bridge(opts.isolation.network) {
+        let ports = parse_allow_host_ports_env(env_vars)?;
+        if !ports.is_empty() {
+            let joined = ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            insert_run_env_arg(&mut argv, "XSIM_ALLOW_HOST_PORTS", &joined)?;
+            // pasta copies the host's LAN address into the container.
+            if opts.isolation.network == ContainerNetworkMode::PastaIsolated {
+                insert_run_env_arg(&mut argv, "XSIM_HAS_HOST_ADDRESS", "1")?;
+            }
+        }
+    }
     if runtime.device_type_name != runtime.manifest.coresim.device_type_name {
         insert_run_env_arg(
             &mut argv,
@@ -2717,10 +3247,7 @@ fn wait_launched_container_and_record(
         .filter(|&n| n > 0)
         .unwrap_or(DEFAULT_BOOT_TIMEOUT_SECS);
     let serve_starttime = read_proc_starttime(daemons.serve_pid);
-    let container_pid = inspect_container_init_pid(engine.binary_name(), &daemons.container_name);
-    let container_starttime = container_pid.and_then(read_proc_starttime);
-    let cgroup_freeze_path = container_pid.and_then(discover_cgroup_freeze_path);
-    let temp_rec = SessionRecord {
+    let mut temp_rec = SessionRecord {
         udid: device.udid.clone(),
         engine: engine.as_str().to_owned(),
         container_name: daemons.container_name.clone(),
@@ -2728,22 +3255,47 @@ fn wait_launched_container_and_record(
         serve_pid: Some(daemons.serve_pid),
         serve_starttime,
         power_pid: Some(daemons.power_pid),
-        container_pid,
-        container_starttime,
-        cgroup_freeze_path,
+        container_pid: None,
+        container_starttime: None,
+        cgroup_freeze_path: None,
         standby: false,
         socket_dir: daemons.socket_dir.clone(),
         session_dir: layout.session_dir.clone(),
     };
     save_session_record(paths, &temp_rec)?;
-    let watch = BootWatch::start(paths, &temp_rec)?;
     on_progress("[boot 4/5] Waiting for guest launchd_sim and first SpringBoard frame...");
-    wait_for_boot_ready_since_with_progress(
-        &temp_rec,
-        Instant::now(),
-        Duration::from_secs(timeout_secs),
-        on_progress,
-    )?;
+    let identity = OnceLock::new();
+    let ((pid, ticks, freeze), watch) = thread::scope(|scope| {
+        let watch = scope.spawn(|| BootWatch::start(paths, &temp_rec));
+        let inspect = scope.spawn(|| {
+            let pid = inspect_container_init_pid(engine.binary_name(), &daemons.container_name);
+            let ticks = pid.and_then(read_proc_starttime);
+            identity.get_or_init(|| (pid, ticks));
+            (pid, ticks, pid.and_then(discover_cgroup_freeze_path))
+        });
+        let watch = watch
+            .join()
+            .map_err(|_| "boot watch startup failed".to_owned())??;
+        let ready = wait_for_boot_ready_since_with_progress(
+            &temp_rec,
+            Instant::now(),
+            Duration::from_secs(timeout_secs),
+            on_progress,
+            || {
+                identity
+                    .get()
+                    .and_then(|&(pid, ticks)| proc_pid_alive(pid, ticks))
+            },
+        );
+        let result = inspect
+            .join()
+            .map_err(|_| "container inspection failed".to_owned())?;
+        ready.map(|()| (result, watch))
+    })?;
+    temp_rec.container_pid = pid;
+    temp_rec.container_starttime = ticks;
+    temp_rec.cgroup_freeze_path = freeze;
+    save_session_record(paths, &temp_rec)?;
     Ok((temp_rec, watch))
 }
 
@@ -2761,7 +3313,9 @@ pub(crate) fn wait_for_boot_ready_since(
     start: Instant,
     timeout: Duration,
 ) -> Result<(), String> {
-    wait_for_boot_ready_since_with_progress(record, start, timeout, &mut |_| {})
+    wait_for_boot_ready_since_with_progress(record, start, timeout, &mut |_| {}, || {
+        fast_proc_alive(record)
+    })
 }
 
 fn wait_for_boot_ready_since_with_progress(
@@ -2769,6 +3323,7 @@ fn wait_for_boot_ready_since_with_progress(
     start: Instant,
     timeout: Duration,
     on_progress: &mut dyn FnMut(&str),
+    proc_alive: impl Fn() -> Option<bool>,
 ) -> Result<(), String> {
     let serve_sock = record.socket_dir.join("serve.sock");
     let phases_path = record.session_dir.join("boot-phases.json");
@@ -2782,7 +3337,7 @@ fn wait_for_boot_ready_since_with_progress(
             HTTP_TIMEOUT.min(timeout.saturating_sub(start.elapsed()))
         };
         if !budget.is_zero()
-            && let Ok(body) = timed_get(serve_sock.clone(), "/health", budget)
+            && let Ok(body) = timed_get(&serve_sock, "/health", budget)
             && let Ok(health) = serde_json::from_slice::<ServeHealth>(&body)
             && health.ok
             && health.frames_received >= 1
@@ -2802,7 +3357,7 @@ fn wait_for_boot_ready_since_with_progress(
             if fast_serve_alive(record) == Some(false) {
                 return Err("xsim-serve exited before simulator readiness".to_owned());
             }
-            let alive = fast_proc_alive(record)
+            let alive = proc_alive()
                 .unwrap_or_else(|| container_is_running(&record.engine, &record.container_name));
             if !alive {
                 let tail = read_container_logs_tail(&record.engine, &record.container_name);
@@ -2812,7 +3367,7 @@ fn wait_for_boot_ready_since_with_progress(
                 ));
             }
         }
-        thread::sleep(Duration::from_millis(50).min(timeout.saturating_sub(start.elapsed())));
+        thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(start.elapsed())));
     }
     Err(format!(
         "timed out after {}s waiting for simulator readiness",
@@ -2916,6 +3471,34 @@ pub fn standby_device(paths: &XsimPaths, record: &SessionRecord) -> Result<Sessi
     Ok(updated)
 }
 
+/// A freeze request alone is insufficient for copying databases. Require
+/// the kernel's completion event, or an engine-confirmed pause.
+pub(crate) fn confirmed_standby(record: &SessionRecord) -> bool {
+    if !record.standby || fast_proc_alive(record) == Some(false) {
+        return false;
+    }
+    if let Some(path) = record.cgroup_freeze_path.as_deref()
+        && is_cgroup_frozen(path) == Some(true)
+    {
+        return fs::read_to_string(path.with_file_name("cgroup.events"))
+            .is_ok_and(|text| text.lines().any(|line| line.trim() == "frozen 1"));
+    }
+    inspect_container_running_paused(&record.engine, &record.container_name) == Some((true, true))
+}
+
+/// Keep thaw and shutdown out of the prewarm copy window. Missing directories
+/// are normal during cleanup of a partially prepared or abandoned session.
+fn thaw_guard(record: &SessionRecord) -> Result<Option<FileLock>, String> {
+    let lock = match File::open(&record.session_dir) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("open session dir: {err}")),
+    };
+    lock.lock_shared()
+        .map_err(|err| format!("lock session: {err}"))?;
+    Ok(Some(FileLock::from_locked(lock)))
+}
+
 /// Resume a standby simulator via direct cgroup v2 thaw without redundant health polling.
 ///
 /// # Errors
@@ -2925,6 +3508,7 @@ pub fn resume_device_fast(
     record: &SessionRecord,
     freeze_path: &Path,
 ) -> Result<SessionRecord, String> {
+    let _guard = thaw_guard(record)?;
     request_cgroup_freeze(freeze_path, false)?;
     let updated = SessionRecord {
         standby: false,
@@ -2943,6 +3527,7 @@ pub fn resume_device_fast(
 /// # Errors
 /// Returns an error string if thawing fails, `xsim-serve` health check fails, or persisting state fails.
 pub fn resume_device(paths: &XsimPaths, record: &SessionRecord) -> Result<SessionRecord, String> {
+    let _guard = thaw_guard(record)?;
     let direct_frozen = record
         .cgroup_freeze_path
         .as_deref()
@@ -3029,8 +3614,9 @@ fn read_container_logs_tail(engine: &str, container_name: &str) -> String {
 /// Shut down an active simulator session container and host daemons cleanly.
 ///
 /// # Errors
-/// Returns an error string when state file cleanup fails.
+/// Returns an error if the original container is still alive or state cleanup fails.
 pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), String> {
+    let _guard = thaw_guard(record)?;
     thaw_before_shutdown(record);
     // Stop and remove the container before closing xsim-serve / frame.sock so
     // backboardd does not observe an abrupt SimFramebuffer server disconnect.
@@ -3041,6 +3627,18 @@ pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), 
         &record.container_name,
     ]));
     remove_container_best_effort(&record.engine, &record.container_name);
+    // Podman can report Running=false while init is still waiting on writeback.
+    // Confirm the engine still associates that PID with this container before
+    // retaining the session. A missing container still permits stale cleanup.
+    if fast_proc_alive(record) == Some(true)
+        && inspect_container_init_pid(&record.engine, &record.container_name)
+            == record.container_pid
+    {
+        return Err(format!(
+            "Container {} is still stopping. Retry shutdown after it exits.",
+            record.container_name
+        ));
+    }
 
     let serve_sock = record.socket_dir.join("serve.sock");
     if serve_sock.exists() {
@@ -3078,416 +3676,6 @@ fn clean_session_files(socket_dir: &Path, session_dir: &Path, udid: &str) {
     drop(fs::remove_file(session_dir.join("spawn-env.json")));
 }
 
-/// Capture live PNG framebuffer from `serve.sock` (`"-"` returns raw PNG bytes for stdout).
-///
-/// # Errors
-/// Returns an error string when `GET /screenshot.png` fails, returns non-PNG bytes, or write fails.
-pub fn screenshot_device(sock_path: &Path, output_path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let (code, body) = unix_http_get(sock_path, "/screenshot.png")?;
-    if code != 200 {
-        let msg = String::from_utf8_lossy(&body);
-        return Err(format!("screenshot HTTP {code}: {msg}"));
-    }
-    if body.get(..PNG_MAGIC.len()) != Some(&PNG_MAGIC) {
-        return Err("invalid PNG header returned from /screenshot.png".to_owned());
-    }
-    if output_path == Path::new("-") {
-        return Ok(Some(body));
-    }
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create_dir_all `{}` failed: {e}", parent.display()))?;
-    }
-    let tmp = output_path.with_extension(format!("png.tmp.{}", process::id()));
-    fs::write(&tmp, &body).map_err(|e| format!("write `{}` failed: {e}", tmp.display()))?;
-    fs::rename(&tmp, output_path)
-        .map_err(|e| format!("rename `{}` failed: {e}", output_path.display()))?;
-    Ok(None)
-}
-
-/// Video capture summary returned by [`record_video_device`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecordVideoStats {
-    pub frames_written: u64,
-    pub bytes_written: u64,
-}
-
-const XSF0_MAGIC: [u8; 4] = *b"XSF0";
-const XSF0_HEADER_LEN: usize = 25;
-const XSF0_CODEC_AVCC_H264: u8 = 1;
-const MAX_RECORD_FRAME_BYTES: usize = 16 * 1024 * 1024;
-const RECORD_READ_TICK: Duration = Duration::from_millis(250);
-const DEFAULT_UNBOUNDED_RECORD_SECS: u64 = 3600;
-
-/// Convert `4`-byte big-endian length-prefixed `AVCC` `H.264` NAL units into Annex B (`00 00 00 01`) bytes.
-///
-/// # Errors
-/// Returns an error string when `avcc` is empty, truncated, has zero-length NALUs, or contains no units.
-pub fn avcc_to_annexb(avcc: &[u8]) -> Result<Vec<u8>, String> {
-    if avcc.is_empty() {
-        return Err("AVCC payload is empty".to_owned());
-    }
-    let mut out = Vec::with_capacity(avcc.len().saturating_add(16));
-    let mut offset = 0_usize;
-    while offset < avcc.len() {
-        let Some(len_slice) = avcc.get(offset..offset.saturating_add(4)) else {
-            return Err("truncated AVCC NALU length prefix".to_owned());
-        };
-        let len_arr: [u8; 4] = len_slice
-            .try_into()
-            .map_err(|_| "AVCC length slice mismatch".to_owned())?;
-        let nal_len = usize::try_from(u32::from_be_bytes(len_arr))
-            .map_err(|_| "AVCC NALU length exceeds usize".to_owned())?;
-        if nal_len == 0 {
-            return Err("AVCC NALU length must be non-zero".to_owned());
-        }
-        let nal_start = offset.saturating_add(4);
-        let nal_end = nal_start
-            .checked_add(nal_len)
-            .ok_or_else(|| "AVCC NALU length overflow".to_owned())?;
-        let Some(nal) = avcc.get(nal_start..nal_end) else {
-            return Err(format!(
-                "truncated AVCC NALU payload (need {nal_len} bytes at offset {nal_start})"
-            ));
-        };
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(nal);
-        offset = nal_end;
-    }
-    if out.is_empty() {
-        return Err("AVCC payload contained zero NAL units".to_owned());
-    }
-    Ok(out)
-}
-
-/// Record live `AVCC H.264` frames from `serve.sock` (`/stream.xsf0?codec=h264`) into an MP4 file via `ffmpeg`.
-///
-/// # Errors
-/// Returns an error string when `output_path` exists without `force`, socket streaming fails, or `ffmpeg` fails.
-pub fn record_video_device(
-    sock_path: &Path,
-    output_path: &Path,
-    force: bool,
-    duration: Option<Duration>,
-) -> Result<RecordVideoStats, String> {
-    prepare_video_output_path(output_path, force)?;
-    let stream = connect_video_stream(sock_path)?;
-    let mut reader = BufReader::new(stream);
-    let head_deadline = Instant::now() + Duration::from_secs(5);
-    read_http_stream_head(&mut reader, head_deadline)?;
-
-    let (mux_target, movflags, rename_after) = if duration.is_some() {
-        (
-            output_path.with_extension(format!("mp4.tmp.{}", process::id())),
-            "+faststart",
-            true,
-        )
-    } else {
-        (
-            output_path.to_path_buf(),
-            "+frag_keyframe+empty_moov+default_base_moof",
-            false,
-        )
-    };
-    let res = run_ffmpeg_mux(&mut reader, &mux_target, movflags, duration);
-    match res {
-        Ok(frames_written) => {
-            finalize_video_file(output_path, &mux_target, rename_after, frames_written)
-        }
-        Err(err) => {
-            if rename_after {
-                drop(fs::remove_file(&mux_target));
-            }
-            Err(err)
-        }
-    }
-}
-
-fn prepare_video_output_path(output_path: &Path, force: bool) -> Result<(), String> {
-    if output_path == Path::new("-") {
-        return Err("recordVideo requires a file path (stdout '-' is unsupported)".to_owned());
-    }
-    if output_path.exists() && !force {
-        return Err(format!(
-            "output path `{}` already exists (pass --force to overwrite)",
-            output_path.display()
-        ));
-    }
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create_dir_all `{}` failed: {e}", parent.display()))?;
-    }
-    Ok(())
-}
-
-fn connect_video_stream(sock_path: &Path) -> Result<UnixStream, String> {
-    let mut stream = UnixStream::connect(sock_path)
-        .map_err(|e| format!("connect `{}` failed: {e}", sock_path.display()))?;
-    stream
-        .set_read_timeout(Some(RECORD_READ_TICK))
-        .map_err(|e| format!("set_read_timeout failed: {e}"))?;
-    stream
-        .set_write_timeout(Some(HTTP_TIMEOUT))
-        .map_err(|e| format!("set_write_timeout failed: {e}"))?;
-    let req =
-        "GET /stream.xsf0?codec=h264 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("write /stream.xsf0 request failed: {e}"))?;
-    Ok(stream)
-}
-
-fn read_http_stream_head(
-    reader: &mut BufReader<UnixStream>,
-    deadline: Instant,
-) -> Result<(), String> {
-    let mut head = Vec::with_capacity(256);
-    let mut byte = [0_u8; 1];
-    while head.len() < 8192 {
-        if !read_exact_with_deadline(reader, &mut byte, deadline)? {
-            return Err("timed out or EOF before /stream.xsf0 HTTP response header".to_owned());
-        }
-        head.push(byte[0]);
-        if head.ends_with(b"\r\n\r\n") {
-            let text = std::str::from_utf8(&head)
-                .map_err(|_| "non-UTF8 /stream.xsf0 response header".to_owned())?;
-            let status_line = text
-                .lines()
-                .next()
-                .ok_or_else(|| "empty /stream.xsf0 HTTP response".to_owned())?;
-            let code_tok = status_line
-                .split_whitespace()
-                .nth(1)
-                .ok_or_else(|| format!("malformed HTTP status line: `{status_line}`"))?;
-            if code_tok != "200" {
-                return Err(format!("/stream.xsf0 returned HTTP {code_tok}"));
-            }
-            return Ok(());
-        }
-    }
-    Err("/stream.xsf0 HTTP header exceeded 8192 bytes".to_owned())
-}
-
-fn run_ffmpeg_mux(
-    reader: &mut BufReader<UnixStream>,
-    mux_target: &Path,
-    movflags: &str,
-    duration: Option<Duration>,
-) -> Result<u64, String> {
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "h264",
-            "-r",
-            "30",
-            "-i",
-            "pipe:0",
-            "-c:v",
-            "copy",
-            "-f",
-            "mp4",
-            "-movflags",
-            movflags,
-        ])
-        .arg(mux_target)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn ffmpeg for recordVideo: {e}"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "ffmpeg recordVideo stdin missing".to_owned())?;
-    let stream_res = stream_xsf0_packets_to_stdin(reader, &mut stdin, duration);
-    drop(stdin);
-    let stderr_text = read_child_stderr(child.stderr.take());
-    let status = child
-        .wait()
-        .map_err(|e| format!("wait for ffmpeg recordVideo failed: {e}"))?;
-    let frames_written = stream_res?;
-    if !status.success() {
-        return Err(format!(
-            "ffmpeg recordVideo mux failed ({status}): {}",
-            stderr_text.trim()
-        ));
-    }
-    Ok(frames_written)
-}
-
-fn stream_xsf0_packets_to_stdin(
-    reader: &mut BufReader<UnixStream>,
-    stdin: &mut impl Write,
-    duration: Option<Duration>,
-) -> Result<u64, String> {
-    let dur = duration.unwrap_or_else(|| Duration::from_secs(DEFAULT_UNBOUNDED_RECORD_SECS));
-    let capture_deadline = Instant::now() + dur;
-    let first_frame_deadline = Instant::now() + dur.max(Duration::from_secs(10));
-    let mut frames_written = 0_u64;
-    let mut hdr = [0_u8; XSF0_HEADER_LEN];
-    loop {
-        let step_deadline = if frames_written == 0 {
-            first_frame_deadline
-        } else {
-            capture_deadline
-        };
-        if !read_exact_with_deadline(reader, &mut hdr, step_deadline)? {
-            break;
-        }
-        let payload_len = parse_xsf0_h264_header(&hdr)?;
-        let mut payload = vec![0_u8; payload_len];
-        let payload_deadline = Instant::now() + Duration::from_secs(5);
-        if !read_exact_with_deadline(reader, &mut payload, payload_deadline)? {
-            return Err("stream ended mid-packet while reading H.264 payload".to_owned());
-        }
-        let annexb = avcc_to_annexb(&payload)?;
-        stdin
-            .write_all(&annexb)
-            .map_err(|e| format!("write H.264 bytes to ffmpeg failed: {e}"))?;
-        frames_written = frames_written.saturating_add(1);
-    }
-    if frames_written == 0 {
-        return Err("no H.264 frames received from /stream.xsf0 before timeout".to_owned());
-    }
-    stdin
-        .flush()
-        .map_err(|e| format!("flush ffmpeg stdin failed: {e}"))?;
-    Ok(frames_written)
-}
-
-fn parse_xsf0_h264_header(hdr: &[u8; XSF0_HEADER_LEN]) -> Result<usize, String> {
-    if hdr.get(..4) != Some(&XSF0_MAGIC) {
-        return Err("invalid XSF0 frame magic from /stream.xsf0".to_owned());
-    }
-    let codec = hdr.get(4).copied().unwrap_or(0);
-    if codec != XSF0_CODEC_AVCC_H264 {
-        return Err(format!("unexpected XSF0 codec id {codec} (expected 1)"));
-    }
-    let width = read_be_u32(hdr, 5)?;
-    let height = read_be_u32(hdr, 9)?;
-    if width == 0 || height == 0 {
-        return Err("XSF0 frame reported zero dimensions".to_owned());
-    }
-    let payload_len_u32 = read_be_u32(hdr, 21)?;
-    let payload_len = usize::try_from(payload_len_u32)
-        .map_err(|_| "XSF0 frame payload length overflow".to_owned())?;
-    if payload_len == 0 || payload_len > MAX_RECORD_FRAME_BYTES {
-        return Err(format!(
-            "XSF0 frame payload length {payload_len} out of range"
-        ));
-    }
-    Ok(payload_len)
-}
-
-fn read_be_u32(bytes: &[u8], offset: usize) -> Result<u32, String> {
-    let Some(slice) = bytes.get(offset..offset.saturating_add(4)) else {
-        return Err("truncated XSF0 header field".to_owned());
-    };
-    let arr: [u8; 4] = slice
-        .try_into()
-        .map_err(|_| "XSF0 header field length mismatch".to_owned())?;
-    Ok(u32::from_be_bytes(arr))
-}
-
-fn read_exact_with_deadline(
-    reader: &mut BufReader<UnixStream>,
-    buf: &mut [u8],
-    deadline: Instant,
-) -> Result<bool, String> {
-    let mut offset = 0_usize;
-    let mut grace_deadline: Option<Instant> = None;
-    while offset < buf.len() {
-        let active_deadline = if offset == 0 {
-            deadline
-        } else {
-            *grace_deadline
-                .get_or_insert_with(|| deadline.max(Instant::now() + Duration::from_secs(2)))
-        };
-        if Instant::now() >= active_deadline {
-            return if offset == 0 {
-                Ok(false)
-            } else {
-                Err("timed out mid-packet while reading /stream.xsf0".to_owned())
-            };
-        }
-        let Some(tail) = buf.get_mut(offset..) else {
-            break;
-        };
-        match reader.read(tail) {
-            Ok(0) => {
-                return if offset == 0 {
-                    Ok(false)
-                } else {
-                    Err("unexpected EOF mid-packet on /stream.xsf0".to_owned())
-                };
-            }
-            Ok(n) => offset = offset.saturating_add(n),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) => {}
-            Err(err) => return Err(format!("read /stream.xsf0 failed: {err}")),
-        }
-    }
-    Ok(true)
-}
-
-fn read_child_stderr(stderr: Option<process::ChildStderr>) -> String {
-    let Some(mut pipe) = stderr else {
-        return String::new();
-    };
-    let mut text = String::new();
-    if pipe.read_to_string(&mut text).is_err() {
-        return String::new();
-    }
-    text
-}
-
-fn finalize_video_file(
-    output_path: &Path,
-    mux_target: &Path,
-    rename_after: bool,
-    frames_written: u64,
-) -> Result<RecordVideoStats, String> {
-    if rename_after {
-        fs::rename(mux_target, output_path).map_err(|e| {
-            drop(fs::remove_file(mux_target));
-            format!(
-                "rename `{}` -> `{}` failed: {e}",
-                mux_target.display(),
-                output_path.display()
-            )
-        })?;
-    }
-    let meta = fs::metadata(output_path).map_err(|e| {
-        format!(
-            "stat recorded video `{}` failed: {e}",
-            output_path.display()
-        )
-    })?;
-    let bytes_written = meta.len();
-    if bytes_written == 0 {
-        return Err(format!(
-            "recorded video `{}` is empty",
-            output_path.display()
-        ));
-    }
-    Ok(RecordVideoStats {
-        frames_written,
-        bytes_written,
-    })
-}
-
 /// Extract child environment overrides prefixed with `SIMCTL_CHILD_`.
 #[must_use]
 pub fn extract_simctl_child_env(env_vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -3505,7 +3693,7 @@ pub fn extract_simctl_child_env(env_vars: &BTreeMap<String, String>) -> BTreeMap
 /// Exit code of `bootstrap-runtime-launch` when its `SIGALRM` watchdog fires.
 pub const BOOTSTRAP_LAUNCH_TIMEOUT_EXIT: i32 = 124;
 
-/// Env key read by `bootstrap-runtime-launch` for its watchdog (`10..=900` seconds).
+/// Env key read by `bootstrap-runtime-launch` for its watchdog (`10..=900` seconds, `0` for no limit).
 pub const BOOTSTRAP_LAUNCH_TIMEOUT_ENV: &str = "XSIM_BOOTSTRAP_LAUNCH_TIMEOUT_SECS";
 
 /// Env key read by `xsim-appctl install` for each `MIInstallerClient` wait (`10..=900` seconds).
@@ -3559,12 +3747,6 @@ pub fn spawn_in_device_with_env(
     let out_darwin = format!("{}/{out_name}", spawn_env.logs_darwin);
     let err_darwin = format!("{}/{err_name}", spawn_env.logs_darwin);
 
-    let mut effective_env = child_env.clone();
-    if let Some(audio_dylib) = &spawn_env.audio_dylib_darwin
-        && !binary.ends_with("xsim-appctl")
-    {
-        append_dyld_insert(&mut effective_env, audio_dylib);
-    }
     let (prog, cmd_tokens) = build_exec_spawn_argv_with_env(
         engine,
         &record.container_name,
@@ -3573,12 +3755,12 @@ pub fn spawn_in_device_with_env(
         &err_darwin,
         binary,
         args,
-        &effective_env,
+        child_env,
     );
     let res = bounded_output(Command::new(prog).args(&cmd_tokens), EXEC_TIMEOUT)
         .map_err(|e| format!("`{prog} exec` failed: {e}"));
-    let child_stdout = fs::read_to_string(&out_host).unwrap_or_default();
-    let child_stderr = fs::read_to_string(&err_host).unwrap_or_default();
+    let child_stdout = read_lossy(&out_host);
+    let child_stderr = read_lossy(&err_host);
     drop(fs::remove_file(&out_host));
     drop(fs::remove_file(&err_host));
 
@@ -3596,6 +3778,13 @@ pub fn spawn_in_device_with_env(
         &child_stderr,
     );
     Ok((exit_code, child_stdout, child_stderr))
+}
+
+fn read_lossy(path: &Path) -> String {
+    fs::read(path).map_or_else(
+        |_| String::new(),
+        |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 fn is_signal_fault(exit_code: i32, diag: &str, exec_stderr: &str, child_stderr: &str) -> bool {
@@ -3616,7 +3805,7 @@ fn is_signal_fault(exit_code: i32, diag: &str, exec_stderr: &str, child_stderr: 
     })
 }
 
-fn record_spawn_fault_if_any(
+pub(crate) fn record_spawn_fault_if_any(
     logs_host: &Path,
     binary: &str,
     exit_code: i32,
@@ -3667,135 +3856,6 @@ pub fn merge_launcher_diag(exit_code: i32, launcher_stdout: &str, child_stderr: 
     child_stderr.to_owned()
 }
 
-/// Launch an installed/system iOS app bundle inside the running simulator and return its guest PID.
-///
-/// # Errors
-/// Returns an error string if the app executable cannot be resolved, container launch fails, or PID times out.
-pub fn launch_app_in_device(
-    record: &SessionRecord,
-    bundle: &AppBundleInfo,
-    runtime_root: &Path,
-    args: &[String],
-) -> Result<u32, String> {
-    let spawn_env_path = record.session_dir.join("spawn-env.json");
-    let spawn_text = fs::read_to_string(&spawn_env_path)
-        .map_err(|e| format!("read `{}` failed: {e}", spawn_env_path.display()))?;
-    let spawn_env: SpawnEnv = serde_json::from_str(&spawn_text)
-        .map_err(|e| format!("parse `{}` failed: {e}", spawn_env_path.display()))?;
-    let engine = ContainerEngine::parse_name(&record.engine)
-        .map_err(|e| format!("invalid engine in session.json: {e}"))?;
-
-    let guest_exec = map_app_exec_to_darwin(record, bundle, runtime_root, &spawn_env)?;
-    let nonce = format!("{}-{}", process::id(), now_nanos());
-    let out_darwin = format!("{}/launch-{nonce}.stdout.log", spawn_env.logs_darwin);
-    let err_darwin = format!("{}/launch-{nonce}.stderr.log", spawn_env.logs_darwin);
-    let meta_host = record.session_dir.join(format!("launch-{nonce}.meta.log"));
-    let meta_container = format!("{CONTAINER_SESSION_MOUNT}/launch-{nonce}.meta.log");
-
-    let mut launch_env = BTreeMap::new();
-    if let Some(audio_dylib) = &spawn_env.audio_dylib_darwin {
-        launch_env.insert("DYLD_INSERT_LIBRARIES".to_owned(), audio_dylib.clone());
-    }
-    let (prog, base_exec) = build_exec_spawn_argv_with_env(
-        engine,
-        &record.container_name,
-        &spawn_env,
-        &out_darwin,
-        &err_darwin,
-        &guest_exec,
-        args,
-        &launch_env,
-    );
-    let Some(after_exec) = base_exec.get(2..) else {
-        return Err("internal exec argv build error".to_owned());
-    };
-    let mut detached_argv = vec![
-        "exec".to_owned(),
-        "-d".to_owned(),
-        record.container_name.clone(),
-        "sh".to_owned(),
-        "-c".to_owned(),
-        "meta=\"$1\"; shift; exec \"$@\" >\"$meta\" 2>&1".to_owned(),
-        "_".to_owned(),
-        meta_container,
-    ];
-    detached_argv.extend_from_slice(after_exec);
-
-    let out = bounded_output(Command::new(prog).args(&detached_argv), ENGINE_TIMEOUT)
-        .map_err(|e| format!("`{prog} exec -d` failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "`{prog} exec -d` failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-
-    let res = poll_launch_pid(&meta_host, &bundle.bundle_id);
-    drop(fs::remove_file(&meta_host));
-    res
-}
-
-fn append_dyld_insert(env: &mut BTreeMap<String, String>, dylib: &str) {
-    match env.get_mut("DYLD_INSERT_LIBRARIES") {
-        Some(existing) if !existing.is_empty() => {
-            existing.push(':');
-            existing.push_str(dylib);
-        }
-        _ => {
-            env.insert("DYLD_INSERT_LIBRARIES".to_owned(), dylib.to_owned());
-        }
-    }
-}
-
-fn poll_launch_pid(meta_path: &Path, bundle_id: &str) -> Result<u32, String> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if meta_path.is_file() {
-            let content = fs::read_to_string(meta_path).unwrap_or_default();
-            if let Some(pid) = extract_actual_child_pid(&content) {
-                return Ok(pid);
-            }
-            if content.contains("result=") && content.contains("actual_child_pid=-1") {
-                return Err(format!(
-                    "failed to launch `{bundle_id}`: {}",
-                    content.trim()
-                ));
-            }
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    Err(format!("timed out waiting for `{bundle_id}` launch PID"))
-}
-
-fn extract_actual_child_pid(text: &str) -> Option<u32> {
-    let marker = "actual_child_pid=";
-    let pos = text.find(marker)?;
-    let after = text.get(pos + marker.len()..)?;
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse::<u32>().ok().filter(|&n| n > 0)
-}
-
-fn map_app_exec_to_darwin(
-    record: &SessionRecord,
-    bundle: &AppBundleInfo,
-    runtime_root: &Path,
-    spawn_env: &SpawnEnv,
-) -> Result<String, String> {
-    if bundle.is_system {
-        let rel = bundle
-            .executable_path
-            .strip_prefix(runtime_root)
-            .map_err(|_| "system bundle path is outside runtime_root".to_owned())?;
-        return Ok(format!("{}/{}", spawn_env.overlay_darwin, rel.display()));
-    }
-    let data_dir = record.session_dir.join("device").join("data");
-    let rel = bundle
-        .executable_path
-        .strip_prefix(&data_dir)
-        .map_err(|_| "installed bundle path is outside device data dir".to_owned())?;
-    Ok(format!("{}/{}", spawn_env.data_darwin, rel.display()))
-}
-
 /// Relative path inside device data staging offline `simctl install` bundles for boot registration.
 pub const PENDING_OFFLINE_INSTALLS_REL: &str = "Library/Caches/xsim-pending-installs";
 
@@ -3819,7 +3879,8 @@ pub fn install_app(
         .join("Containers")
         .join("Bundle")
         .join("Application");
-    remove_user_bundle(&bundle_root, &bundle_id, engine)?;
+    crate::safe_path::reject_symlink_ancestors(device_data_dir, &bundle_root)?;
+    remove_user_bundle(device_data_dir, &bundle_root, &bundle_id, engine)?;
 
     let app_name = app_path
         .file_name()
@@ -3827,7 +3888,7 @@ pub fn install_app(
     let container_uuid = generate_uuid_v4_upper()?;
     let uuid_dir = bundle_root.join(container_uuid);
     let dest = uuid_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(&bundle_root, app_path, &dest) {
+    if let Err(err) = install_bundle_on_host(device_data_dir, &bundle_root, app_path, &dest) {
         if engine == ContainerEngine::Podman {
             podman_install_bundle(device_data_dir, app_path, &uuid_dir)?;
         } else {
@@ -3848,11 +3909,13 @@ fn stage_pending_offline_install(
     let pending_dir = device_data_dir
         .join(PENDING_OFFLINE_INSTALLS_REL)
         .join(bundle_id);
-    if pending_dir.exists() {
+    crate::safe_path::reject_symlink_ancestors(device_data_dir, &pending_dir)?;
+    if pending_dir.symlink_metadata().is_ok() {
         remove_dir_tree(&pending_dir, engine)?;
     }
     let pending_dest = pending_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(&pending_dir, app_path, &pending_dest) {
+    if let Err(err) = install_bundle_on_host(device_data_dir, &pending_dir, app_path, &pending_dest)
+    {
         if engine == ContainerEngine::Podman {
             podman_install_bundle(device_data_dir, app_path, &pending_dir)?;
         } else {
@@ -3862,16 +3925,22 @@ fn stage_pending_offline_install(
     Ok(())
 }
 
-fn install_bundle_on_host(bundle_root: &Path, app_path: &Path, dest: &Path) -> Result<(), String> {
-    fs::create_dir_all(bundle_root)
-        .map_err(|e| format!("create_dir_all `{}` failed: {e}", bundle_root.display()))?;
-    if let Some(parent) = dest.parent()
-        && fs::create_dir_all(parent).is_ok()
-        && reflink_copy_bundle(app_path, parent)
-    {
-        return Ok(());
+fn install_bundle_on_host(
+    confined_root: &Path,
+    bundle_root: &Path,
+    app_path: &Path,
+    dest: &Path,
+) -> Result<(), String> {
+    crate::safe_path::create_dir_all_confined(confined_root, bundle_root)?;
+    if let Some(parent) = dest.parent() {
+        crate::safe_path::create_dir_all_confined(confined_root, parent)?;
+        crate::safe_path::reject_symlink_ancestors(confined_root, dest)?;
+        if reflink_copy_bundle(app_path, parent) {
+            return Ok(());
+        }
     }
     // Partial reflink output must not leak into the plain-copy fallback.
+    crate::safe_path::reject_symlink_ancestors(confined_root, dest)?;
     drop(fs::remove_dir_all(dest));
     crate::template::copy_dir_recursive(app_path, dest)
 }
@@ -3895,14 +3964,16 @@ fn podman_install_bundle(
     app_path: &Path,
     uuid_dir: &Path,
 ) -> Result<(), String> {
+    crate::safe_path::reject_symlink_ancestors(device_data_dir, uuid_dir)?;
     let containers_dir = device_data_dir.join("Containers");
+    crate::safe_path::reject_symlink_ancestors(device_data_dir, &containers_dir)?;
     let out = bounded_output(
         Command::new("podman")
             .args([
                 "unshare",
                 "sh",
                 "-c",
-                "mkdir -p \"$2\" && cp -a \"$1\" \"$2/\" && chown -R 1000:1000 \"$3\"",
+                "mkdir -p \"$2\" && cp -a \"$1\" \"$2/\" && chown -Rh 0:0 \"$3\"",
                 "_",
             ])
             .arg(app_path)
@@ -3935,7 +4006,7 @@ pub fn ensure_device_dir(dir: &Path, engine: ContainerEngine) -> Result<(), Stri
                         "unshare",
                         "sh",
                         "-c",
-                        "mkdir -p \"$1\" && chown 1000:1000 \"$1\"",
+                        "mkdir -p \"$1\" && chown 0:0 \"$1\"",
                         "_",
                     ])
                     .arg(dir),
@@ -3979,18 +4050,17 @@ pub fn stage_bundle_for_appctl(
         .ok_or_else(|| "app_path missing directory name".to_owned())?;
     let nonce = format!("xsim-install-{}", now_nanos());
     let stage_dir = device_data_dir.join("tmp").join(&nonce);
+    crate::safe_path::reject_symlink_ancestors(device_data_dir, &stage_dir)?;
     let staged_host = stage_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(&stage_dir, app_path, &staged_host) {
+    if let Err(err) = install_bundle_on_host(device_data_dir, &stage_dir, app_path, &staged_host) {
         if engine == ContainerEngine::Podman {
+            crate::safe_path::reject_symlink_ancestors(device_data_dir, &stage_dir)?;
             podman_stage_tmp_bundle(app_path, &stage_dir)?;
         } else {
             return Err(err);
         }
     } else {
         normalize_stage_permissions(&stage_dir);
-        if engine == ContainerEngine::Podman {
-            podman_chown_staged_for_container_root(&stage_dir);
-        }
     }
     let darwin_path = format!(
         "/Volumes/SystemRoot/var/lib/xsim/session/device/data/tmp/{nonce}/{}",
@@ -4035,26 +4105,13 @@ fn normalize_stage_permissions(stage_dir: &Path) {
     }
 }
 
-/// Best-effort transfer of a disposable Podman staged bundle to container uid `0:0`
-/// (subuid `1:1` in `podman unshare` under `--userns=keep-id`) so guest
-/// `MobileInstallationHelperService` (`uid 0`, without `CAP_LEASE`) passes
-/// `ffsctl(FSIOC_FD_ONLY_OPEN_ONCE)` via `F_SETLEASE` without copying the bundle.
-fn podman_chown_staged_for_container_root(stage_dir: &Path) {
-    drop(bounded_output(
-        Command::new("podman")
-            .args(["unshare", "chown", "-Rh", "1:1"])
-            .arg(stage_dir),
-        STAGE_TIMEOUT,
-    ));
-}
-
 fn podman_stage_tmp_bundle(app_path: &Path, stage_dir: &Path) -> Result<(), String> {
     let out = bounded_output(Command::new("podman")
         .args([
             "unshare",
             "sh",
             "-c",
-            "mkdir -p \"$2\" && cp -a --reflink=auto \"$1\" \"$2/\" && chmod -R a+rX \"$2\" && chown -Rh 1:1 \"$2\"",
+            "mkdir -p \"$2\" && cp -a --reflink=auto \"$1\" \"$2/\" && chmod -R a+rX \"$2\" && chown -Rh 0:0 \"$2\"",
             "_",
         ])
         .arg(app_path)
@@ -4084,19 +4141,19 @@ pub fn uninstall_app(
         .join("Containers")
         .join("Bundle")
         .join("Application");
-    if remove_user_bundle(&bundle_root, bundle_id, engine)? {
+    if remove_user_bundle(device_data_dir, &bundle_root, bundle_id, engine)? {
         let app_data = device_data_dir
             .join("Containers")
             .join("Data")
             .join("Application")
             .join(bundle_id);
-        if app_data.exists() {
+        if crate::safe_path::ensure_confined_dir_exists(device_data_dir, &app_data)? {
             drop(remove_dir_tree(&app_data, engine));
         }
         let pending_dir = device_data_dir
             .join(PENDING_OFFLINE_INSTALLS_REL)
             .join(bundle_id);
-        if pending_dir.exists() {
+        if crate::safe_path::ensure_confined_dir_exists(device_data_dir, &pending_dir)? {
             drop(remove_dir_tree(&pending_dir, engine));
         }
         return Ok(());
@@ -4115,11 +4172,12 @@ pub fn uninstall_app(
 }
 
 fn remove_user_bundle(
+    device_data_dir: &Path,
     bundle_root: &Path,
     target_bundle_id: &str,
     engine: ContainerEngine,
 ) -> Result<bool, String> {
-    if !bundle_root.is_dir() {
+    if !crate::safe_path::ensure_confined_dir_exists(device_data_dir, bundle_root)? {
         return Ok(false);
     }
     let mut removed = false;
@@ -4127,7 +4185,7 @@ fn remove_user_bundle(
         .map_err(|e| format!("read_dir `{}` failed: {e}", bundle_root.display()))?;
     for entry in entries.flatten() {
         let uuid_dir = entry.path();
-        if !uuid_dir.is_dir() {
+        if !uuid_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             continue;
         }
         if dir_contains_bundle(&uuid_dir, target_bundle_id) {
@@ -4215,7 +4273,14 @@ fn wait_for_serve_ready(
             let tail = read_log_tail(log_path, 1000);
             return Err(format!("`xsim-serve` exited early ({status}): {tail}"));
         }
-        if sock_path.exists() && probe_serve_health(sock_path).is_some_and(|h| h.ok) {
+        if sock_path.exists()
+            && let Ok(body) = timed_get(
+                sock_path,
+                "/health",
+                HTTP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())),
+            )
+            && serde_json::from_slice::<ServeHealth>(&body).is_ok_and(|health| health.ok)
+        {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(5));
@@ -4259,15 +4324,27 @@ fn terminate_pid_if_owned(pid: u32) {
         return;
     }
     run_status_best_effort(Command::new("kill").args(["-TERM", &pid.to_string()]));
-    for _ in 0..50 {
-        if read_proc_starttime(pid) != Some(start) {
-            return;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    if read_proc_starttime(pid) == Some(start) {
+    // Let gpud quiesce Vulkan for up to five seconds and flush pipeline caches.
+    let grace = if exe_name.starts_with("xsim-gpud") {
+        GPUD_SHUTDOWN_GRACE
+    } else {
+        Duration::from_secs(1)
+    };
+    if !wait_for_pid_exit(pid, start, grace) {
         run_status_best_effort(Command::new("kill").args(["-KILL", &pid.to_string()]));
     }
+}
+
+fn wait_for_pid_exit(pid: u32, start: u64, grace: Duration) -> bool {
+    const POLL: Duration = Duration::from_millis(20);
+    let started = Instant::now();
+    while started.elapsed() < grace {
+        if read_proc_starttime(pid) != Some(start) {
+            return true;
+        }
+        thread::sleep(POLL);
+    }
+    read_proc_starttime(pid) != Some(start)
 }
 
 fn shutdown_http_best_effort(serve_sock: &Path) {
@@ -4300,7 +4377,7 @@ fn run_status_best_effort(cmd: &mut Command) {
     drop(bounded_output(cmd, ENGINE_TIMEOUT));
 }
 
-fn now_nanos() -> u128 {
+pub(crate) fn now_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos())
@@ -4309,6 +4386,267 @@ fn now_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::make_executable;
+
+    #[test]
+    fn snapshot_clients_outwait_the_server_accessibility_start() {
+        assert!(A11Y_SNAPSHOT_TIMEOUT >= xsim_serve::a11y::SNAPSHOT_TIMEOUT);
+        assert!(A11Y_SNAPSHOT_TIMEOUT > HTTP_TIMEOUT);
+    }
+
+    #[test]
+    fn only_tree_removal_prunes_empty_inaccessible_directories() -> std::io::Result<()> {
+        let root = PathBuf::from(format!("/tmp/xsim-cleanup-{}", now_nanos()));
+        let work = root.join("session/prefix.workdir/work");
+        let keep = root.join("data");
+        let link = root.join("link");
+        fs::create_dir_all(&work)?;
+        fs::create_dir(&keep)?;
+        fs::write(keep.join("file"), "preserve")?;
+        std::os::unix::fs::symlink(&keep, &link)?;
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o000))?;
+        make_dirs_writable_recursive(&root);
+        assert!(work.is_dir());
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o000))?;
+        fs::set_permissions(&keep, fs::Permissions::from_mode(0o000))?;
+        prepare_cleanup_dirs(&root, true);
+        let pruned = !work.exists();
+        assert!(link.is_symlink());
+        assert_eq!(fs::read_to_string(keep.join("file"))?, "preserve");
+        fs::remove_dir_all(&root)?;
+        assert!(pruned);
+        Ok(())
+    }
+
+    #[test]
+    fn timed_get_rejects_a_trickling_reply_beyond_the_deadline() -> std::io::Result<()> {
+        use std::os::unix::net::UnixListener;
+        let socket = PathBuf::from(format!("/tmp/xsim-slow-{}", now_nanos()));
+        let listener = UnixListener::bind(&socket)?;
+        let trickle = || -> std::io::Result<()> {
+            let (mut peer, _) = listener.accept()?;
+            let mut request = [0; 1024];
+            if peer.read(&mut request)? > 0 {
+                for byte in b"HTTP/1.1 200 OK\r\n\r\nhello" {
+                    peer.write_all(&[*byte])?;
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok(())
+        };
+        let response = thread::scope(|scope| {
+            scope.spawn(trickle);
+            timed_get(&socket, "/health", Duration::from_millis(60))
+        });
+        assert!(response.is_err());
+        fs::remove_file(socket)
+    }
+
+    #[test]
+    fn shared_idle_policy_respects_test_isolation_and_explicit_zero() {
+        let mut env = BTreeMap::new();
+        assert_eq!(gpud_idle_secs(&env), 300);
+        for (value, expected) in [("0", 0), (" 11 ", 11), ("bad", 300)] {
+            env.insert("XSIM_GPUD_IDLE_SECS".into(), value.into());
+            assert_eq!(gpud_idle_secs(&env), expected);
+        }
+        env.insert("XSIM_TEST_ISOLATION".into(), "1".into());
+        assert_eq!(gpud_idle_secs(&env), 0);
+    }
+
+    #[test]
+    fn systemd_failure_falls_back_once_without_probing() -> std::io::Result<()> {
+        let root = PathBuf::from(format!("/tmp/xsim-no-bus-{}", now_nanos()));
+        fs::create_dir(&root)?;
+        let script = root.join("systemd-run");
+        fs::write(&script, "#!/bin/sh\necho \"$@\" >> log\nexit 1\n")?;
+        make_executable(&script)?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env("PATH", &root)
+            .current_dir(&root)
+            .args(["-c", "echo ran >> log"]);
+        assert!(
+            spawn_isolated_daemon("test", &mut cmd, None)?
+                .wait()?
+                .success()
+        );
+        let log = fs::read_to_string(root.join("log"))?;
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.contains("--scope") && !log.contains("probe") && log.ends_with("ran\n"));
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn cold_start_budgets_respect_boot_precedence_and_bounds() {
+        for (boot, status, podman, gpud) in [
+            (None, None, 180, 45),
+            (None, Some("240"), 240, 240),
+            (Some(" 600 "), Some("240"), 600, 300),
+            (Some("90"), Some("240"), 180, 90),
+            (Some("0"), Some("240"), 180, 45),
+            (Some("bad"), Some("240"), 180, 45),
+            (None, Some("0"), 180, 45),
+            (None, Some("bad"), 180, 45),
+            (Some("1"), None, 180, 45),
+        ] {
+            let mut env = BTreeMap::new();
+            if let Some(value) = boot {
+                env.insert("XSIM_BOOT_TIMEOUT_SECS".into(), value.into());
+            }
+            if let Some(value) = status {
+                env.insert("XSIM_BOOTSTATUS_TIMEOUT_SECS".into(), value.into());
+            }
+            assert_eq!(
+                container_run_timeout("podman", &env),
+                Duration::from_secs(podman)
+            );
+            assert_eq!(
+                container_run_timeout("docker", &env),
+                Duration::from_secs(60)
+            );
+            assert_eq!(gpud_start_timeout(&env), Duration::from_secs(gpud));
+        }
+    }
+
+    #[test]
+    fn launch_checks_image_only_after_failure_and_retries_only_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/xsim-run-{}", now_nanos()));
+        let (paths, _, _) = make_synthetic_boot_inputs(&root, "DEV");
+        let layout = device_layout(&paths, "DEV");
+        fs::create_dir_all(&layout.host_logs_dir)?;
+        let env = BTreeMap::from([("PATH".into(), root.display().to_string())]);
+        for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
+            let prog = root.join(engine.as_str());
+            let log = root.join("ops");
+            let cached = root.join("cached");
+            fs::write(
+                &prog,
+                format!(
+                    r#"#!/bin/sh
+echo "$1" >> '{log}'
+case "$1" in
+run) [ "$2" = --pull=never ] && [ -e '{cached}' ] && [ "$6" != fail ];;
+image) [ -e '{cached}' ];;
+pull) echo layer >&2; : > '{cached}';;
+esac
+"#,
+                    log = log.display(),
+                    cached = cached.display()
+                ),
+            )?;
+            make_executable(&prog)?;
+            for (image, success, calls) in [
+                ("missing", true, "run\nimage\npull\nrun\n"),
+                ("cached", true, "run\n"),
+                ("fail", false, "run\nimage\n"),
+                ("fail", false, "run\nimage\npull\nrun\n"),
+            ] {
+                if calls.contains("pull") && cached.exists() {
+                    fs::remove_file(&cached)?;
+                }
+                fs::write(&log, "")?;
+                let argv = ["run", "-d", image].map(String::from);
+                let mut progress = Vec::new();
+                let output = run_with_image_retry(
+                    engine,
+                    image,
+                    &env,
+                    &mut |s| progress.push(s.to_owned()),
+                    || launch_detached_container(&prog.to_string_lossy(), &argv, &layout, &env),
+                )?;
+                assert_eq!(output.status.success(), success);
+                assert_eq!(fs::read_to_string(&log)?, calls);
+                if calls.contains("pull") {
+                    assert_eq!(
+                        progress,
+                        [
+                            format!(
+                                "Pulling xsim runtime image {image} via {}...",
+                                engine.as_str()
+                            ),
+                            "layer".into()
+                        ]
+                    );
+                } else {
+                    assert_eq!(progress, Vec::<String>::new());
+                }
+            }
+            fs::remove_file(cached)?;
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn starts_with_another_network_when_the_computer_has_none()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = PathBuf::from(format!("/tmp/xsim-offline-{}", now_nanos()));
+        let (paths, _, _) = make_synthetic_boot_inputs(&root, "DEV");
+        let layout = device_layout(&paths, "DEV");
+        fs::create_dir_all(&layout.host_logs_dir)?;
+        let env = BTreeMap::new();
+        let (prog, log) = (root.join("podman"), root.join("networks"));
+        fs::write(
+            &prog,
+            format!(
+                r#"#!/bin/sh
+for a; do case "$a" in --network=*) echo "$a" >> '{log}';; esac; done
+case "$*" in
+*pasta*broken*) echo 'Error: pasta failed with exit code 1: Invalid port' >&2; exit 125;;
+*pasta*) printf 'Error: pasta failed with exit code 1:\nExternal interface not usable\n' >&2; exit 125;;
+esac
+"#,
+                log = log.display()
+            ),
+        )?;
+        make_executable(&prog)?;
+        let prog = prog.to_string_lossy();
+        let start = |network: &str, image: &str| -> Result<_, Box<dyn std::error::Error>> {
+            fs::write(&log, "")?;
+            let argv = ["run", network, image].map(String::from);
+            let first = launch_detached_container(&prog, &argv, &layout, &env)?;
+            let mut progress = Vec::new();
+            let mut on_progress = |text: &str| progress.push(text.to_owned());
+            let out = retry_offline(first, &prog, &argv, &layout, &env, &mut on_progress)?;
+            let networks = fs::read_to_string(&log)?.lines().count();
+            Ok((out.status.success(), networks, progress.len()))
+        };
+        assert_eq!(start("--network=pasta:-T,none", "image")?, (true, 2, 1));
+        assert_eq!(start("--network=pasta:-T,none", "broken")?, (false, 1, 0));
+        assert_eq!(start("--network=host", "image")?, (true, 1, 0));
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn offline_network_depends_on_the_helper_and_the_forwarded_ports()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::process::ExitStatusExt as _;
+        let failed = |stderr: &str| process::Output {
+            status: process::ExitStatus::from_raw(0x7d00),
+            stdout: Vec::new(),
+            stderr: stderr.into(),
+        };
+        let argv = |ports: &str| ["run", ports, "--user", "image"].map(String::from).to_vec();
+        let isolated = argv("--network=pasta:-T,none,-U,none");
+        let forwarded = argv("--network=pasta:-T,auto,-t,none");
+        let offline = failed("External interface not usable");
+        for (argv, helper, option, hint) in [
+            (&isolated, true, "--network=slirp4netns", false),
+            (&forwarded, true, "--network=slirp4netns", true),
+            (&isolated, false, "--network=none", false),
+        ] {
+            let network = offline_network(argv, &offline, helper).ok_or("no other network")?;
+            assert_eq!(network.replace(argv), ["run", option, "--user", "image"]);
+            assert_eq!(network.message.contains("XSIM_ALLOW_HOST_PORTS"), hint);
+        }
+        assert!(offline_network(&isolated, &failed("name in use"), true).is_none());
+        let mut started = failed("External interface not usable");
+        started.status = process::ExitStatus::from_raw(0);
+        assert!(offline_network(&isolated, &started, true).is_none());
+        Ok(())
+    }
 
     #[test]
     fn serve_options_forward_only_nonempty_codec_overrides() {
@@ -4468,6 +4806,7 @@ mod tests {
         fs::create_dir(root.join(".deleted-two"))?;
         let registry = File::open(&root)?;
         registry.lock()?;
+        let registry = FileLock::from_locked(registry);
         let warnings = reap_abandoned_dirs(&root, ".deleted-", registry, |_| Err("blocked".into()));
         assert_eq!(warnings.matches("warning:").count(), 2);
         assert!(warnings.contains(".deleted-one failed: blocked"));
@@ -4508,83 +4847,6 @@ mod tests {
     }
 
     #[test]
-    fn avcc_to_annexb_converts_valid_and_rejects_malformed_packets() {
-        let avcc = [0, 0, 0, 2, 0x67, 0x42, 0, 0, 0, 2, 0x65, 0x88];
-        assert_eq!(
-            avcc_to_annexb(&avcc).unwrap(),
-            vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88]
-        );
-        assert!(avcc_to_annexb(&[]).is_err());
-        assert!(avcc_to_annexb(&[0, 0, 0]).is_err());
-        assert!(avcc_to_annexb(&[0, 0, 0, 0]).is_err());
-        assert!(avcc_to_annexb(&[0, 0, 0, 5, 0x65, 0x88]).is_err());
-    }
-
-    #[test]
-    fn record_video_device_muxes_loopback_h264_xsf0_and_enforces_force() {
-        use std::os::unix::net::UnixListener;
-        use std::sync::Arc;
-        use xsim_serve::encode::H264StreamEncoder;
-        use xsim_serve::frame_store::{FrameTransport, RawFrame};
-        use xsim_serve::ingest::XSIM_FRAME_BGRA;
-        use xsim_serve::{FrameHeader, VideoCodec};
-
-        let root = PathBuf::from(format!("/tmp/xsim-simctl-recvid-{}", now_nanos()));
-        fs::create_dir_all(&root).unwrap();
-        let sock_path = root.join("serve.sock");
-        let out_mp4 = root.join("clip.mp4");
-
-        let mut enc = H264StreamEncoder::new(PathBuf::from("ffmpeg"));
-        let frame = RawFrame {
-            seq: 1,
-            width: 64,
-            height: 64,
-            bytes_per_row: 64 * 4,
-            pixel_format: XSIM_FRAME_BGRA,
-            transport: FrameTransport::Inline,
-            received_at: Instant::now(),
-            pixels: Arc::from(vec![0x80_u8; 64 * 64 * 4]),
-        };
-        let avcc = enc.encode_frame(&frame).unwrap();
-        let hdr = FrameHeader {
-            codec: VideoCodec::AvccH264,
-            width: 64,
-            height: 64,
-            seq: 1,
-            payload_len: u32::try_from(avcc.len()).unwrap(),
-        }
-        .encode()
-        .unwrap();
-
-        let listener = UnixListener::bind(&sock_path).unwrap();
-        let srv = thread::spawn(move || {
-            let (mut conn, _) = listener.accept().unwrap();
-            let mut req_buf = [0_u8; 512];
-            assert!(conn.read(&mut req_buf).is_ok());
-            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n")
-                .unwrap();
-            conn.write_all(&hdr).unwrap();
-            conn.write_all(&avcc).unwrap();
-            conn.flush().unwrap();
-        });
-
-        let stats =
-            record_video_device(&sock_path, &out_mp4, false, Some(Duration::from_secs(1))).unwrap();
-        srv.join().unwrap();
-        assert_eq!(stats.frames_written, 1);
-        assert!(stats.bytes_written > 0);
-        let mp4_bytes = fs::read(&out_mp4).unwrap();
-        assert!(mp4_bytes.windows(4).any(|w| w == b"ftyp"));
-        assert!(mp4_bytes.windows(4).any(|w| w == b"moov"));
-
-        let no_force =
-            record_video_device(&sock_path, &out_mp4, false, Some(Duration::from_secs(1)));
-        assert!(no_force.is_err());
-
-        assert!(fs::remove_dir_all(&root).is_ok());
-    }
-
-    #[test]
     fn parses_proc_stat_starttime_and_cgroup_v2_rel_path() {
         let stat = "4210 (my (proc) 1) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654321 0";
         assert_eq!(parse_proc_stat_starttime(stat), Some(987_654_321));
@@ -4615,17 +4877,34 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_without_promotion_refreshes_at_60_hz() {
+        let mut env = BTreeMap::new();
+        for (name, expected) in [
+            ("iPhone 17e", 6000),
+            ("iPhone 16", 6000),
+            ("iPhone SE (3rd generation)", 6000),
+            ("iPhone 17", 12000),
+            ("iPhone 16 Pro Max", 12000),
+            ("iPad Pro 13-inch", 12000),
+        ] {
+            assert_eq!(refresh_centihz(&env, name), expected, "{name}");
+        }
+        env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "12000".to_owned());
+        assert_eq!(refresh_centihz(&env, "iPhone 17e"), 12000);
+    }
+
+    #[test]
     fn resolves_refresh_centihz_with_bounds_and_fallback() {
         let mut env = BTreeMap::new();
-        assert_eq!(refresh_centihz_from_env(&env), 12000);
+        assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 12000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "6000".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 6000);
+        assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 6000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "900".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 12000);
+        assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 12000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "12001".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 12000);
+        assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 12000);
         env.insert("XSIM_REFRESH_CENTIHZ".to_owned(), "invalid".to_owned());
-        assert_eq!(refresh_centihz_from_env(&env), 12000);
+        assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 12000);
     }
 
     fn proc_pgrp(pid: u32) -> u32 {
@@ -4642,14 +4921,8 @@ mod tests {
             .spawn()
             .unwrap();
         let group = leader.id();
-        let mut daemon = spawn_isolated_daemon(
-            "test",
-            Command::new("sleep").arg("30"),
-            Stdio::inherit(),
-            Stdio::inherit(),
-            Stdio::inherit(),
-        )
-        .unwrap();
+        let mut daemon =
+            spawn_isolated_daemon("test", Command::new("sleep").arg("30"), None).unwrap();
         let daemon_pid = daemon.id();
         assert_eq!(proc_pgrp(daemon_pid), daemon_pid);
         assert_ne!(proc_pgrp(daemon_pid), proc_pgrp(process::id()));
@@ -4686,21 +4959,14 @@ mod tests {
         );
         let sd_bin = bin.join("systemd-run");
         fs::write(&sd_bin, script).unwrap();
-        fs::set_permissions(&sd_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&sd_bin).unwrap();
         let true_bin = bin.join("true");
         fs::write(&true_bin, "#!/bin/sh\nexit 0\n").unwrap();
-        fs::set_permissions(&true_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&true_bin).unwrap();
 
         let mut ok_cmd = Command::new("/bin/sh");
         ok_cmd.args(["-c", "echo wrapped-ok"]).env("PATH", &bin);
-        let child = spawn_isolated_daemon(
-            "daemon",
-            &mut ok_cmd,
-            Stdio::inherit(),
-            Stdio::inherit(),
-            Stdio::inherit(),
-        )
-        .unwrap();
+        let child = spawn_isolated_daemon("daemon", &mut ok_cmd, None).unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());
         let logged = fs::read_to_string(&log_file).unwrap();
@@ -4712,14 +4978,7 @@ mod tests {
         // Without systemd-run on PATH (or healthy user bus), falls back cleanly to process_group(0).
         let mut fallback_cmd = Command::new("/bin/sh");
         fallback_cmd.args(["-c", "exit 0"]).env("PATH", "");
-        let mut fallback = spawn_isolated_daemon(
-            "daemon",
-            &mut fallback_cmd,
-            Stdio::inherit(),
-            Stdio::inherit(),
-            Stdio::inherit(),
-        )
-        .unwrap();
+        let mut fallback = spawn_isolated_daemon("daemon", &mut fallback_cmd, None).unwrap();
         assert_eq!(proc_pgrp(fallback.id()), fallback.id());
         assert!(fallback.wait().unwrap().success());
         assert!(fs::remove_dir_all(&root).is_ok());
@@ -4834,9 +5093,9 @@ mod tests {
             ("XSIM_CI_PROFILE", "lavapipe-2x"),
         ] {
             let mut env = BTreeMap::from([("XSIM_GPU_BACKEND".into(), "hardware".into())]);
-            assert_eq!(refresh_centihz_from_env(&env), 12000);
+            assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 12000);
             env.insert(key.into(), value.into());
-            assert_eq!(refresh_centihz_from_env(&env), 6000);
+            assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), 6000);
             for (raw, expected) in [
                 ("3000", 3000),
                 (" 7500 ", 7500),
@@ -4846,7 +5105,7 @@ mod tests {
                 ("bad", 6000),
             ] {
                 env.insert("XSIM_REFRESH_CENTIHZ".into(), raw.into());
-                assert_eq!(refresh_centihz_from_env(&env), expected);
+                assert_eq!(refresh_centihz(&env, "iPhone 17 Pro"), expected);
             }
         }
     }
@@ -4906,34 +5165,50 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_and_shared_lavapipe_reuse_fleet_cache_unless_isolated() {
+    fn dedicated_and_shared_daemons_reuse_fleet_cache_unless_isolated()
+    -> Result<(), Box<dyn std::error::Error>> {
         let root = PathBuf::from(format!("/tmp/xsim-gpud-cache-{}", now_nanos()));
         let (paths, _, _) = make_synthetic_boot_inputs(&root, "D1");
         let env = BTreeMap::from([("XSIM_GPUD_SHARED".into(), "1".into())]);
         let fleet = paths.state_dir.join("fleet/gpud-cache");
-        let shared =
-            gpud_cache_dir(&paths, "lavapipe", &env, fleet.join("default-lavapipe")).unwrap();
+        let shared = gpud_cache_dir(&paths, "lavapipe", &env, fleet.join("default-lavapipe"))?;
         assert_eq!(shared, fleet.join("lavapipe"));
         assert!(!fleet.join("default-lavapipe").exists());
         assert_eq!(
-            gpud_cache_dir(&paths, "hardware", &env, fleet.join("uuid-abc")).unwrap(),
+            gpud_cache_dir(&paths, "hardware", &env, fleet.join("uuid-abc"))?,
             fleet.join("uuid-abc")
         );
         let env = BTreeMap::new();
         let isolated = BTreeMap::from([("XSIM_TEST_ISOLATION".into(), "on".into())]);
         for udid in ["D1", "D2"] {
             let layout = device_layout(&paths, udid);
-            let cache = |backend, env| {
-                gpud_cache_dir(&paths, backend, env, layout.gpud_cache_dir.clone()).unwrap()
-            };
-            assert_eq!(cache("lavapipe", &env), shared);
+            let cache = |backend, env| dedicated_gpud_cache(&paths, &layout, backend, env);
+            assert_eq!(cache("lavapipe", &env)?, shared);
             assert!(shared.is_dir());
             assert!(!layout.gpud_cache_dir.exists());
-            assert_eq!(cache("hardware", &env), layout.gpud_cache_dir);
+            assert_eq!(cache("hardware", &env)?, fleet.join("default-hardware"));
+            assert_eq!(cache("hardware", &isolated)?, layout.gpud_cache_dir);
             assert!(layout.gpud_cache_dir.is_dir());
-            assert_eq!(cache("lavapipe", &isolated), layout.gpud_cache_dir);
+            assert_eq!(cache("lavapipe", &isolated)?, layout.gpud_cache_dir);
         }
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn auto_lavapipe_releases_last_scope_unless_sharing_is_explicit() {
+        let mut env = BTreeMap::new();
+        let software = "xsim-gpud ready device=cpu backend=lavapipe_memfd uuid=123";
+        let hardware = "xsim-gpud ready device=gpu backend=hardware uuid=abc";
+        assert_eq!(shared_idle_after_ready("auto", &env, software), 0);
+        assert_eq!(shared_idle_after_ready("auto", &env, hardware), 300);
+        assert_eq!(shared_idle_after_ready("hardware", &env, software), 300);
+        assert_eq!(shared_idle_after_ready("auto", &env, ""), 300);
+        env.insert("XSIM_GPUD_SHARED".into(), "1".into());
+        assert_eq!(shared_idle_after_ready("auto", &env, software), 300);
+        env.clear();
+        env.insert("XSIM_GPUD_IDLE_SECS".into(), "45".into());
+        assert_eq!(shared_idle_after_ready("auto", &env, software), 45);
     }
 
     #[test]
@@ -4997,6 +5272,77 @@ mod tests {
         assert!(!sw_req.requires_gpu);
     }
 
+    fn container_options(
+        engine: ContainerEngine,
+        env: &BTreeMap<String, String>,
+    ) -> Result<ContainerLaunchOptions, String> {
+        runtime_options(
+            engine,
+            env,
+            detect_host_total_memory_bytes(),
+            false,
+            AbiGuestArch::X86_64,
+        )
+    }
+
+    fn admission_memory(
+        engine: ContainerEngine,
+        env: &BTreeMap<String, String>,
+    ) -> Result<u64, String> {
+        admission_for_options(&container_options(engine, env)?, env)
+    }
+
+    #[test]
+    fn cache_free_desktop_admission_and_overrides() -> Result<(), String> {
+        const GIB: u64 = 1 << 30;
+        let ram = Some(116 * GIB / 10);
+        for engine in [ContainerEngine::Podman, ContainerEngine::Docker] {
+            let mut env = BTreeMap::new();
+            let opts = runtime_options(engine, &env, ram, true, AbiGuestArch::X86_64)?;
+            assert_eq!(opts.resources.memory_bytes, 8 * GIB);
+            let charge = admission_for_options(&opts, &env)?;
+            assert_eq!(charge, 6 * GIB);
+            let policy = admission_policy_from_env(&env, "auto", ram);
+            assert!(charge + policy.min_free_host_memory_bytes <= 9 * GIB);
+            env.insert("XSIM_CI_PROFILE".into(), "lavapipe-1x".into());
+            let ci = runtime_options(engine, &env, ram, true, AbiGuestArch::X86_64)?;
+            assert_eq!(ci.resources.memory_bytes, 6 * GIB);
+            assert_eq!(ci.resources.memory_swap_bytes, Some(6 * GIB));
+            assert_eq!(
+                admission_for_options(&ci, &env)?,
+                6 * GIB + LAVAPIPE_GPUD_RSS_BYTES
+            );
+            env.clear();
+            env.insert("XSIM_CONTAINER_MEMORY_MB".into(), "5120".into());
+            let custom = runtime_options(engine, &env, ram, true, AbiGuestArch::X86_64)?;
+            assert_eq!(custom.resources.memory_bytes, 5 * GIB);
+            assert_eq!(custom.resources.memory_swap_bytes, Some(5 * GIB));
+            assert_eq!(admission_for_options(&custom, &env)?, 5 * GIB);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_memory_limits_win_over_the_translated_guest_ceiling() -> Result<(), String> {
+        const GIB: u64 = 1 << 30;
+        let engine = ContainerEngine::Podman;
+        let options = |env: &BTreeMap<String, String>| {
+            runtime_options(engine, env, Some(32 * GIB), false, AbiGuestArch::Arm64)
+        };
+        let mut env = BTreeMap::new();
+        let default = options(&env)?;
+        let translated = current_host_arch() == AbiHostArch::X86_64;
+        let (limit, charge) = if translated { (12, 8) } else { (8, 6) };
+        assert_eq!(default.resources.memory_bytes, limit * GIB);
+        assert_eq!(admission_for_options(&default, &env)?, charge * GIB);
+        env.insert("XSIM_CONTAINER_MEMORY_MB".into(), "5120".into());
+        assert_eq!(options(&env)?.resources.memory_bytes, 5 * GIB);
+        env.clear();
+        env.insert("XSIM_CI_PROFILE".into(), "lavapipe-1x".into());
+        assert_eq!(options(&env)?.resources.memory_bytes, 6 * GIB);
+        Ok(())
+    }
+
     #[test]
     fn dense_ci_profiles_are_explicit_and_paths_use_the_whole_udid() {
         let mut env = BTreeMap::from([
@@ -5047,7 +5393,7 @@ mod tests {
         let engine = ContainerEngine::Docker;
         let mut env = BTreeMap::from([("XSIM_CI_PROFILE".into(), "lavapipe-2x".into())]);
         let base = ContainerLaunchOptions::for_engine(engine).resources;
-        let limit = base.memory_bytes.min(4 * GIB);
+        let limit = base.memory_bytes.min(6 * GIB);
         let opts = container_options(engine, &env).unwrap();
         assert_eq!(opts.resources.memory_bytes, limit);
         assert_eq!(
@@ -5093,7 +5439,7 @@ mod tests {
         let limit = ContainerLaunchOptions::for_engine(engine)
             .resources
             .memory_bytes
-            .min(4 << 30);
+            .min(6 << 30);
         assert_eq!(admission_memory(engine, &env), Ok(limit + (768 << 20)));
         env.insert("XSIM_GPUD_SHARED".into(), "1".into());
         assert_eq!(admission_memory(engine, &env), Ok(limit));
@@ -5109,7 +5455,7 @@ mod tests {
                 "XSIM_MAX_HOST_MEMORY_BYTES".into(),
                 (32_u64 << 30).to_string(),
             ),
-            // Pin the 1x ceiling even when the test runner has less RAM than this synthetic host.
+            // Pin a ceiling, so that the result does not depend on the RAM of the test runner.
             ("XSIM_CONTAINER_MEMORY_MB".into(), "4096".into()),
             ("XSIM_GPUD_SHARED".into(), "1".into()),
         ]);
@@ -5150,6 +5496,19 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    // These fixtures stop before launching a container. Keep real admission
+    // checks without reserving a full simulator on a busy developer host.
+    fn synthetic_boot_env() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("XSIM_GPU_BACKEND".into(), "lavapipe".into()),
+            ("XSIM_CONTAINER_MEMORY_MB".into(), "256".into()),
+            (
+                "XSIM_MIN_FREE_HOST_MEMORY_BYTES".into(),
+                (256_u64 << 20).to_string(),
+            ),
+        ])
+    }
+
     fn make_synthetic_boot_inputs(
         root: &Path,
         udid: &str,
@@ -5165,6 +5524,13 @@ mod tests {
         let coresim = root.join("cs");
         for dir in [&rt_root, &prep, &overlay, &coresim] {
             fs::create_dir_all(dir).unwrap();
+        }
+        let catalog = prep.join("catalog");
+        fs::create_dir_all(&catalog).unwrap();
+        for name in ["server.v2.tsv", "entitlements.bin"] {
+            let path = catalog.join(name);
+            fs::write(&path, b"fixture").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
         }
         let runtime = DiscoveredRuntime {
             runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
@@ -5182,6 +5548,7 @@ mod tests {
                 runtime_root: rt_root,
                 runtime_version: "26.5".to_owned(),
                 runtime_build: "23F1".to_owned(),
+                simulator_arch: AbiGuestArch::X86_64,
                 launchd_sim_sha256: None,
                 ro_hash_index_sha256: None,
                 coresim: xsim_runtime::CoreSimMeta {
@@ -5218,6 +5585,64 @@ mod tests {
     }
 
     #[test]
+    fn boot_refuses_only_the_pinned_image_of_another_architecture() -> Result<(), String> {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-arch-{}", now_nanos()));
+        let udid = "22222222-3333-4444-8555-666666666668";
+        let (_, runtime, _) = make_synthetic_boot_inputs(&root, udid);
+        let pin = OciImagePin::parse_toml(PINNED_OCI_TOML).map_err(|e| e.to_string())?;
+        let pinned = pin.pinned_ref();
+        for host in [AbiHostArch::X86_64, AbiHostArch::Aarch64] {
+            let own = check_pinned_platform(&pin, host).is_ok();
+            let res = check_boot_host(&runtime, &pinned, host);
+            // The machine that runs this test is also checked, and it may be one that cannot translate x86_64.
+            if current_host_arch() == AbiHostArch::X86_64 {
+                assert_eq!(res.is_ok(), own, "{res:?}");
+            }
+            if let Err(err) = check_boot_host(&runtime, "localhost/own-image:dev", host) {
+                assert!(!err.contains("runtime image"), "{err}");
+            }
+        }
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn invalid_prepared_catalog_stops_boot_before_staging() -> Result<(), String> {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-catalog-{}", now_nanos()));
+        let udid = "22222222-3333-4444-8555-666666666667";
+        let (paths, runtime, device) = make_synthetic_boot_inputs(&root, udid);
+        let ctx = crate::execute::SimctlContext {
+            paths: paths.clone(),
+            engine: ContainerEngine::Docker,
+            env_vars: BTreeMap::new(),
+            stdin_bytes: None,
+        };
+        let catalog = runtime.prepared_dir.join("catalog");
+        for name in ["server.v2.tsv", "entitlements.bin"] {
+            let path = catalog.join(name);
+            for mode in [0o644, 0o464, 0o446] {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                let err = crate::preset::boot(&ctx, &runtime, &device, false).unwrap_err();
+                assert!(err.contains(name) && err.contains("read-only"), "{err}");
+                assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, mode);
+            }
+            fs::remove_file(&path).unwrap();
+            let err = crate::preset::boot(&ctx, &runtime, &device, false).unwrap_err();
+            assert!(err.contains(name), "{err}");
+            let target = catalog.join("target");
+            fs::write(&target, b"fixture").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(check_boot_catalog(&runtime.prepared_dir).is_err());
+            fs::remove_file(&path).unwrap();
+            fs::remove_file(target).unwrap();
+            fs::write(&path, b"fixture").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        assert!(!device_layout(&paths, udid).session_dir.exists());
+        fs::remove_dir_all(root).map_err(|e| e.to_string())
+    }
+
+    #[test]
     fn boot_device_enforces_supervisor_leases_and_rolls_back_on_error() {
         let root = PathBuf::from(format!("/tmp/xsim-simctl-sup-{}", now_nanos()));
         let udid = "22222222-3333-4444-8555-666666666666";
@@ -5230,7 +5655,7 @@ mod tests {
                 LeaseOwnerKind::Xctest,
             ))
             .unwrap();
-        let env = BTreeMap::from([("XSIM_GPU_BACKEND".to_owned(), "lavapipe".to_owned())]);
+        let env = synthetic_boot_env();
         let ctx = crate::execute::SimctlContext {
             paths: paths.clone(),
             engine: ContainerEngine::Podman,
@@ -5250,8 +5675,16 @@ mod tests {
         assert_eq!(sup.list_leases().unwrap().len(), 0);
         assert!(!resolve_socket_dir(&paths, &ctx.env_vars, udid).exists());
 
-        // Detached handoff + shutdown_device cleanly acquires and clears Simctl lease.
-        let g2 = sup
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn shutdown_retains_lease_until_recorded_init_exits() {
+        let root = PathBuf::from(format!("/tmp/xsim-simctl-shutdown-{}", now_nanos()));
+        let udid = "22222222-3333-4444-8555-666666666668";
+        let (paths, _, _) = make_synthetic_boot_inputs(&root, udid);
+        let sup = FleetSupervisor::new(&paths.state_dir, HostAdmissionPolicy::default());
+        let lease = sup
             .acquire_lease(&LeaseRequest::new(
                 udid,
                 "simctl-test",
@@ -5260,26 +5693,44 @@ mod tests {
             .unwrap();
         let pid = process::id();
         let ticks = read_proc_start_ticks(pid).unwrap();
-        sup.handoff_lease_to_process(g2, pid, ticks, None).unwrap();
+        sup.handoff_lease_to_process(lease, pid, ticks, None)
+            .unwrap();
         assert_eq!(sup.list_leases().unwrap().len(), 1);
         let layout = device_layout(&paths, udid);
         fs::create_dir_all(&layout.session_dir).unwrap();
-        let rec = SessionRecord {
+        // The engine still reports this process as init after stop and rm fail.
+        let engine = root.join("engine");
+        let script = format!("#!/bin/sh\n[ \"$1\" = inspect ] || exit 1\necho {pid}\n");
+        fs::write(&engine, script).unwrap();
+        make_executable(&engine).unwrap();
+        let mut rec = SessionRecord {
             udid: udid.to_owned(),
-            engine: "podman".to_owned(),
+            engine: engine.display().to_string(),
             container_name: "xsim-nonexistent-test".to_owned(),
             gpud_pid: None,
             serve_pid: None,
             serve_starttime: None,
             power_pid: None,
-            container_pid: None,
-            container_starttime: None,
+            container_pid: Some(pid),
+            container_starttime: Some(ticks),
             cgroup_freeze_path: None,
             standby: false,
             socket_dir: root.join("sock"),
             session_dir: layout.session_dir,
         };
+        // A failed engine stop can leave init waiting on disk writeback.
+        save_session_record(&paths, &rec).unwrap();
+        let spawn = rec.session_dir.join("spawn-env.json");
+        fs::write(&spawn, b"{}").unwrap();
+        let err = shutdown_device(&paths, &rec).unwrap_err();
+        assert!(err.contains("still stopping"), "{err}");
+        assert!(layout.session_json.exists() && spawn.exists());
+        assert_eq!(sup.list_leases().unwrap().len(), 1);
+
+        // A reused PID is not the original container.
+        rec.container_starttime = Some(ticks.saturating_add(1));
         assert!(shutdown_device(&paths, &rec).is_ok());
+        assert!(!layout.session_json.exists() && !spawn.exists());
         assert_eq!(sup.list_leases().unwrap().len(), 0);
         assert!(fs::remove_dir_all(&root).is_ok());
     }
@@ -5396,6 +5847,29 @@ mod tests {
         }
     }
 
+    fn verify_warm_reuse(
+        paths: &XsimPaths,
+        uuid: &str,
+        registry: &Path,
+        pid: u32,
+    ) -> Result<(), String> {
+        let idle: SharedGpudRegistryEntry = read_json_file(registry)?;
+        assert_eq!(idle.pid, pid);
+        assert_eq!(idle.active_scopes, BTreeMap::new());
+        let device_id = "DEV-5";
+        let socket = resolve_socket_dir(paths, &BTreeMap::new(), device_id);
+        let (layout, _) = acquire_test_shared_gpud(paths, device_id, &socket, uuid);
+        let mut reused: SharedGpudRegistryEntry = read_json_file(registry)?;
+        assert_eq!(reused.pid, pid);
+        assert_eq!(reused.active_scopes.get(device_id), Some(&5));
+        // A daemon launched without an idle timeout must be retired immediately.
+        reused.idle_timeout_secs = 0;
+        write_json_atomic(registry, &reused)?;
+        release_shared_gpud_for_session(&paths.state_dir, &layout.session_dir, device_id);
+        assert!(!registry.exists());
+        Ok(())
+    }
+
     #[test]
     fn shared_gpud_registry_multiplexes_four_devices_and_retires_per_scope_cleanly() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -5423,6 +5897,7 @@ mod tests {
         let uuid = "aaaa1111bbbb2222cccc3333dddd4444";
         let key = format!("uuid-{uuid}");
         let pid = dummy_daemon.id();
+        let default_cache = paths.state_dir.join("fleet/gpud-cache").join(&key);
         let reg_entry = SharedGpudRegistryEntry {
             key: key.clone(),
             pid,
@@ -5430,13 +5905,23 @@ mod tests {
             control_sock: ctrl_sock,
             vulkan_device_uuid: Some(uuid.to_owned()),
             backend: "hardware".to_owned(),
+            idle_timeout_secs: 300,
+            launch_fingerprint: gpud_launch_fingerprint(
+                Path::new("xsim-gpud"),
+                &default_cache,
+                8,
+                &BTreeMap::new(),
+            ),
             next_scope_id: 1,
             active_scopes: BTreeMap::new(),
         };
         write_json_atomic(&gpud_dir.join(format!("{key}.json")), &reg_entry).unwrap();
 
         exercise_concurrent_scopes(&paths, uuid, &gpud_dir, &key, &events);
-        assert!(!gpud_dir.join(format!("{key}.json")).exists());
+        assert_eq!(
+            verify_warm_reuse(&paths, uuid, &gpud_dir.join(format!("{key}.json")), pid),
+            Ok(())
+        );
         drop(dummy_daemon.kill());
         drop(dummy_daemon.wait());
         stop.store(true, Ordering::Release);
@@ -5468,7 +5953,7 @@ mod tests {
         fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
         let env = BTreeMap::new();
 
-        let (prog, argv) = build_detached_run_argv(
+        let (prog, argv) = build_detached_run_argv_with_options(
             &layout,
             &runtime,
             udid,
@@ -5477,6 +5962,7 @@ mod tests {
             &boot_script,
             ContainerEngine::Podman,
             &env,
+            container_options(ContainerEngine::Podman, &env).unwrap(),
         )
         .unwrap();
         assert_eq!(prog, "podman");
@@ -5487,7 +5973,7 @@ mod tests {
             argv.windows(2)
                 .any(|w| w == ["--security-opt", expected_opt.as_str()])
         );
-        assert!(argv.contains(&"--userns=keep-id".to_owned()));
+        assert!(argv.contains(&"--userns=keep-id:uid=1000,gid=1000".to_owned()));
         assert!(argv.windows(2).any(|w| w == ["--cap-drop", "ALL"]));
         assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_CHROOT"]));
         assert!(!argv.iter().any(|a| a.contains("unconfined")));
@@ -5507,7 +5993,7 @@ mod tests {
         fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
         let env = BTreeMap::new();
 
-        let (prog, argv) = build_detached_run_argv(
+        let (prog, argv) = build_detached_run_argv_with_options(
             &layout,
             &runtime,
             udid,
@@ -5516,6 +6002,7 @@ mod tests {
             &boot_script,
             ContainerEngine::Docker,
             &env,
+            container_options(ContainerEngine::Docker, &env).unwrap(),
         )
         .unwrap();
         assert_eq!(prog, "docker");
@@ -5534,7 +6021,7 @@ mod tests {
         assert!(argv.windows(2).any(|w| w == ["--cap-add", "SYS_ADMIN"]));
         assert!(!argv.windows(2).any(|w| w == ["--user", "0:0"]));
         assert!(!argv.iter().any(|a| a == "seccomp=unconfined"));
-        assert!(argv.contains(&"--network=host".to_owned()));
+        assert!(!argv.contains(&"--network=host".to_owned()));
         if fs::metadata("/dev/shm").ok().map(|m| m.dev())
             != fs::metadata(&layout.session_dir).ok().map(|m| m.dev())
         {
@@ -5552,12 +6039,38 @@ mod tests {
     }
 
     #[test]
+    fn boot_files_keep_unchanged_content_and_repair_changes() -> Result<(), String> {
+        let root = PathBuf::from(format!("/tmp/xsim-skip-writes-{}", now_nanos()));
+        let profile = write_seccomp_profile(&root)?;
+        let etc = root.join("hostname");
+        let write = || write_etc_overlay_file(&root, "hostname", &root.join("missing"), "default");
+        write()?;
+        let inode = fs::metadata(&profile).unwrap().ino();
+        let time = fs::metadata(&etc).unwrap().modified().unwrap();
+        write_seccomp_profile(&root)?;
+        write()?;
+        assert_eq!(fs::metadata(&profile).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(&etc).unwrap().modified().unwrap(), time);
+        fs::write(&profile, "stale").unwrap();
+        fs::write(&etc, "stale").unwrap();
+        write_seccomp_profile(&root)?;
+        write()?;
+        assert_ne!(fs::metadata(&profile).unwrap().ino(), inode);
+        assert_eq!(fs::read_to_string(etc).unwrap(), "default");
+        fs::remove_dir_all(root).unwrap();
+        Ok(())
+    }
+
+    #[test]
     fn boot_preparation_stages_both_embedded_python_files() {
         let root = PathBuf::from(format!("/tmp/xsim-boot-scripts-{}", now_nanos()));
         let (paths, _, _) = make_synthetic_boot_inputs(&root, "D");
         let layout = device_layout(&paths, "D");
         let script = prepare_boot_script(&layout, false, ContainerEngine::Docker).unwrap();
         assert_eq!(script, layout.session_dir.join("in_container_boot.py"));
+        let before = fs::metadata(&script).unwrap().modified().unwrap();
+        prepare_boot_script(&layout, false, ContainerEngine::Docker).unwrap();
+        assert_eq!(before, fs::metadata(&script).unwrap().modified().unwrap());
         for (path, contents) in [
             (script, EMBEDDED_IN_CONTAINER_BOOT_PY),
             (
@@ -5612,7 +6125,7 @@ mod tests {
         env.insert("XSIM_IOSURFACE_DIAG".to_owned(), "1".to_owned());
         env.insert("XSIM_CAPTURE_UI_DAEMON_LOGS".to_owned(), "1".to_owned());
         let build = |env: &BTreeMap<String, String>| {
-            build_detached_run_argv(
+            build_detached_run_argv_with_options(
                 &layout,
                 &runtime,
                 udid,
@@ -5621,11 +6134,13 @@ mod tests {
                 &boot_script,
                 ContainerEngine::Docker,
                 env,
+                container_options(ContainerEngine::Docker, env)?,
             )
         };
         let (_, argv) = build(&env).unwrap();
         for kv in [
             "XSIM_HOST_TZ=Asia/Tokyo",
+            "XSIM_HOST_MDNS=1",
             "XSIM_DEFERRED_TIMEOUT_SECS=45.5",
             "XSIM_DISPLAY_SCALE=2",
             "XSIM_IOSURFACE_DIAG=1",
@@ -5668,7 +6183,7 @@ mod tests {
             if let Some(value) = raw {
                 env.insert("XSIM_GUEST_KSM".into(), value.into());
             }
-            let (_, argv) = build_detached_run_argv(
+            let (_, argv) = build_detached_run_argv_with_options(
                 &layout,
                 &runtime,
                 udid,
@@ -5677,6 +6192,7 @@ mod tests {
                 &layout.session_dir.join("in_container_boot.py"),
                 ContainerEngine::Podman,
                 &env,
+                container_options(ContainerEngine::Podman, &env).unwrap(),
             )
             .unwrap();
             if raw == Some("1") {
@@ -5700,7 +6216,7 @@ mod tests {
                 ("XSIM_CONTAINER_CPUS".to_owned(), raw.to_owned()),
                 ("XSIM_HOST_TZ".to_owned(), "UTC".to_owned()),
             ]);
-            build_detached_run_argv(
+            build_detached_run_argv_with_options(
                 &layout,
                 &runtime,
                 udid,
@@ -5709,6 +6225,7 @@ mod tests {
                 &layout.session_dir.join("in_container_boot.py"),
                 ContainerEngine::Docker,
                 &env,
+                container_options(ContainerEngine::Docker, &env)?,
             )
         };
         for (raw, expected) in [
@@ -5731,20 +6248,27 @@ mod tests {
     fn container_network_mode_parses_default_isolated_and_rejects_bad_values() {
         assert_eq!(
             resolve_container_network_mode(ContainerEngine::Podman, &BTreeMap::new(), true),
-            Ok((ContainerNetworkMode::PastaLoopback, None))
+            Ok((ContainerNetworkMode::PastaIsolated, None))
         );
-        let fallback =
-            resolve_container_network_mode(ContainerEngine::Podman, &BTreeMap::new(), false)
-                .unwrap();
-        assert_eq!(fallback.0, ContainerNetworkMode::EngineDefault);
-        assert!(fallback.1.is_some());
+        assert_eq!(
+            resolve_container_network_mode(ContainerEngine::Podman, &BTreeMap::new(), false),
+            Ok((ContainerNetworkMode::EngineDefault, None))
+        );
+        let host_fallback = resolve_container_network_mode(
+            ContainerEngine::Podman,
+            &BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), "host".to_owned())]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(host_fallback.0, ContainerNetworkMode::EngineDefault);
+        assert!(host_fallback.1.is_some());
         for (raw, expected) in [
-            ("", ContainerNetworkMode::PastaLoopback),
+            ("", ContainerNetworkMode::PastaIsolated),
+            ("isolated", ContainerNetworkMode::PastaIsolated),
+            ("default", ContainerNetworkMode::PastaIsolated),
             ("host", ContainerNetworkMode::PastaLoopback),
             (" HOST ", ContainerNetworkMode::PastaLoopback),
             ("pasta", ContainerNetworkMode::PastaLoopback),
-            ("isolated", ContainerNetworkMode::EngineDefault),
-            ("default", ContainerNetworkMode::EngineDefault),
             ("host-raw", ContainerNetworkMode::Host),
         ] {
             let env = BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), raw.to_owned())]);
@@ -5764,15 +6288,15 @@ mod tests {
 
         assert_eq!(
             resolve_container_network_mode(ContainerEngine::Docker, &BTreeMap::new(), true),
-            Ok((ContainerNetworkMode::Host, None))
+            Ok((ContainerNetworkMode::EngineDefault, None))
         );
         for (raw, expected) in [
-            ("", ContainerNetworkMode::Host),
+            ("", ContainerNetworkMode::EngineDefault),
+            ("isolated", ContainerNetworkMode::EngineDefault),
+            ("default", ContainerNetworkMode::EngineDefault),
             ("host", ContainerNetworkMode::Host),
             (" HOST ", ContainerNetworkMode::Host),
             ("host-raw", ContainerNetworkMode::Host),
-            ("isolated", ContainerNetworkMode::EngineDefault),
-            ("default", ContainerNetworkMode::EngineDefault),
         ] {
             let env = BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), raw.to_owned())]);
             assert_eq!(
@@ -5793,6 +6317,20 @@ mod tests {
     }
 
     #[test]
+    fn filter_non_loopback_resolv_conf_skips_host_loopback_stubs() {
+        assert_eq!(
+            filter_non_loopback_resolv_conf("nameserver 127.0.0.53\nsearch example.test\n"),
+            None
+        );
+        assert_eq!(
+            filter_non_loopback_resolv_conf(
+                "nameserver 127.0.0.53\nnameserver 192.168.10.1\nsearch example.test\n"
+            ),
+            Some("nameserver 192.168.10.1\nsearch example.test\n".to_owned())
+        );
+    }
+
+    #[test]
     fn prepare_docker_etc_overlay_writes_ro_bind_files_and_leaves_podman_alone() {
         let root = PathBuf::from(format!("/tmp/xsim-simctl-etc-{}", now_nanos()));
         let udid = "55555555-6666-4777-8888-999999999999";
@@ -5806,7 +6344,7 @@ mod tests {
 
         let isolated_env =
             BTreeMap::from([("XSIM_CONTAINER_NETWORK".to_owned(), "isolated".to_owned())]);
-        let (_, podman_argv) = build_detached_run_argv(
+        let (_, podman_argv) = build_detached_run_argv_with_options(
             &layout,
             &runtime,
             udid,
@@ -5815,23 +6353,35 @@ mod tests {
             &boot_script,
             ContainerEngine::Podman,
             &isolated_env,
+            container_options(ContainerEngine::Podman, &isolated_env).unwrap(),
         )
         .unwrap();
         assert!(!podman_argv.iter().any(|arg| arg == "--network=host"));
-        assert!(
-            !podman_argv
-                .iter()
-                .any(|arg| arg.starts_with("--network=pasta:"))
-        );
+        assert!(!podman_argv.iter().any(|arg| arg.contains("-T,auto")));
         assert!(
             !podman_argv
                 .iter()
                 .any(|arg| arg.contains(":/etc/hostname:ro"))
         );
 
-        if let Some(etc_dir) =
-            prepare_docker_etc_overlay(&sock_dir, &layout.session_dir, udid).unwrap()
-        {
+        for uid in [1000, 1001] {
+            let isolation = ContainerIsolationProfile::for_engine_with_uid(
+                ContainerEngine::Docker,
+                ContainerUidGid { uid, gid: 1000 },
+            );
+            let etc_dir =
+                prepare_docker_etc_overlay(&sock_dir, &layout.session_dir, udid, &isolation)
+                    .unwrap();
+            let Some(etc_dir) = etc_dir else {
+                assert_eq!(uid, 1000, "a user the image does not know needs an account");
+                continue;
+            };
+            let passwd = fs::read_to_string(etc_dir.join("passwd")).unwrap_or_default();
+            assert_eq!(
+                passwd.contains("\nxsim:x:1001:1000:"),
+                uid == 1001,
+                "{passwd}"
+            );
             for name in ["hostname", "hosts", "resolv.conf"] {
                 let path = etc_dir.join(name);
                 assert!(path.is_file(), "{}", path.display());
@@ -5998,7 +6548,7 @@ mod tests {
         let mut ctx = crate::execute::SimctlContext {
             paths: paths.clone(),
             engine: ContainerEngine::Podman,
-            env_vars: BTreeMap::from([("XSIM_GPU_BACKEND".to_owned(), "lavapipe".to_owned())]),
+            env_vars: synthetic_boot_env(),
             stdin_bytes: None,
         };
         let layout = device_layout(&paths, udid);
@@ -6070,6 +6620,132 @@ mod tests {
             full,
             "  [boot] Phases: first frame in 9.8s (prepare=0.8s, services=1.1s, first_frame=9.4s)"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn install_stage_and_uninstall_refuse_symlinked_device_directories() {
+        let root = PathBuf::from(format!("/tmp/xsim-symlink-guard-{}", now_nanos()));
+        let data_dir = root.join("data");
+        let outside = root.join("outside");
+        let app_dir = root.join("Demo.app");
+        fs::create_dir_all(data_dir.join("Containers/Bundle")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.stackflip.demo</string>
+<key>CFBundleExecutable</key><string>Demo</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        std::os::unix::fs::symlink(&outside, data_dir.join("Containers/Bundle/Application"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, data_dir.join("tmp")).unwrap();
+
+        let install_err = install_app(&data_dir, &app_dir, ContainerEngine::Docker).unwrap_err();
+        assert!(install_err.contains("symlink"), "{install_err}");
+        let stage_err =
+            stage_bundle_for_appctl(&data_dir, &app_dir, ContainerEngine::Docker).unwrap_err();
+        assert!(stage_err.contains("symlink"), "{stage_err}");
+        let uninstall_err = uninstall_app(
+            None,
+            &data_dir,
+            "dev.stackflip.demo",
+            ContainerEngine::Docker,
+        )
+        .unwrap_err();
+        assert!(uninstall_err.contains("symlink"), "{uninstall_err}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn allow_host_ports_env_validates_and_bridges_only_isolated_networks() {
+        assert_eq!(
+            parse_allow_host_ports_env(&BTreeMap::from([(
+                "XSIM_ALLOW_HOST_PORTS".to_owned(),
+                "8081, 3000 8081".to_owned()
+            )])),
+            Ok(vec![3000, 8081])
+        );
+        for bad in ["0", "70000", "metro"] {
+            let env = BTreeMap::from([("XSIM_ALLOW_HOST_PORTS".to_owned(), bad.to_owned())]);
+            assert!(parse_allow_host_ports_env(&env).is_err(), "{bad}");
+        }
+        assert!(host_ports_need_socket_bridge(
+            ContainerNetworkMode::PastaIsolated
+        ));
+        assert!(host_ports_need_socket_bridge(
+            ContainerNetworkMode::EngineDefault
+        ));
+        assert!(!host_ports_need_socket_bridge(
+            ContainerNetworkMode::PastaLoopback
+        ));
+        assert!(!host_ports_need_socket_bridge(ContainerNetworkMode::Host));
+    }
+
+    #[test]
+    fn container_gets_allowed_ports_only_on_isolated_networks() {
+        let root = PathBuf::from(format!("/tmp/xsim-allow-ports-{}", now_nanos()));
+        let udid = "66666666-7777-4888-9999-aaaaaaaaaaaa";
+        let (paths, runtime, _device) = make_synthetic_boot_inputs(&root, udid);
+        let layout = device_layout(&paths, udid);
+        let boot_script = layout.session_dir.join("in_container_boot.py");
+        let sock_dir = root.join("sock");
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::write(&boot_script, "#!/usr/bin/env python3\n").unwrap();
+
+        let build = |env: &BTreeMap<String, String>, network: Option<ContainerNetworkMode>| {
+            let mut options = container_options(ContainerEngine::Docker, env).unwrap();
+            if let Some(network) = network {
+                options.isolation.network = network;
+            }
+            build_detached_run_argv_with_options(
+                &layout,
+                &runtime,
+                udid,
+                "sim-ports",
+                &sock_dir,
+                &boot_script,
+                ContainerEngine::Docker,
+                env,
+                options,
+            )
+            .unwrap()
+            .1
+        };
+        let ports = BTreeMap::from([("XSIM_ALLOW_HOST_PORTS".to_owned(), "8081,3000".to_owned())]);
+        let pasta_argv = build(&ports, Some(ContainerNetworkMode::PastaIsolated));
+        assert!(pasta_argv.contains(&"XSIM_HAS_HOST_ADDRESS=1".to_owned()));
+        let iso_argv = build(&ports, None);
+        assert!(
+            iso_argv
+                .windows(2)
+                .any(|w| w == ["-e", "XSIM_ALLOW_HOST_PORTS=3000,8081"])
+        );
+        assert!(!iso_argv.contains(&"--network=host".to_owned()));
+        assert!(!iso_argv.contains(&"XSIM_HAS_HOST_ADDRESS=1".to_owned()));
+
+        let host_argv = build(
+            &BTreeMap::from([
+                ("XSIM_CONTAINER_NETWORK".to_owned(), "host".to_owned()),
+                ("XSIM_ALLOW_HOST_PORTS".to_owned(), "8081".to_owned()),
+            ]),
+            None,
+        );
+        assert!(host_argv.contains(&"--network=host".to_owned()));
+        assert!(
+            !host_argv
+                .iter()
+                .any(|a| a.starts_with("XSIM_ALLOW_HOST_PORTS="))
+        );
+        drop(fs::remove_dir_all(docker_etc_fallback_dir(udid)));
         fs::remove_dir_all(root).unwrap();
     }
 }
