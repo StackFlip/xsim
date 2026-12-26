@@ -355,7 +355,7 @@ fn active_device<'a>(
 ) -> Option<&'a StoredDevice> {
     let devices = state.set.devices.iter().zip(state.session_states.iter());
     devices
-        .filter(|(_, session)| matches!(session, SessionState::Booted | SessionState::Standby))
+        .filter(|(_, session)| **session != SessionState::Dead)
         .map(|(dev, _)| dev)
         .find(|dev| dev.runtime_identifier == runtime.runtime_identifier)
 }
