@@ -40,6 +40,46 @@ engine and Vulkan driver.
 - The four filesystem runs used `localhost/xsim-runtime:wave6.27e` with image ID `48b4b90b2b6642ea0f4fe5d5195bdc1c2ace95c168096d276d22bc89ad6487a6`.
 - **Runner:** [`runtime/run_multifs_matrix.py`](../runtime/run_multifs_matrix.py) (`schema = xsim-multifs-portability-v1`, GPU backend `hardware`, sample app `kingfisher` / `dev.stackflip.corpus.kingfisher`)
 
+### Waiting for a VM check
+
+When a command produces the result directly, wait for its exit status. If a
+viewer check needs input before the command can finish, wait for the first
+of two events in the guest. The viewer can become ready, or the trial can
+end first. Run the wait once over the existing guest connection so each
+poll is a local filesystem check.
+
+For a harness that publishes files atomically, set `ready` and `result` to
+paths in a fresh directory for this trial. Set `remaining` to the positive
+number of seconds left in the trial budget. Run this in the guest.
+
+```sh
+python3 - "${remaining:?}" "${ready:?}" "${result:?}" <<'PY'
+import math
+from pathlib import Path
+import sys
+import time
+
+budget = float(sys.argv[1])
+if not math.isfinite(budget) or budget <= 0:
+    sys.exit(124)
+deadline = time.monotonic() + budget
+ready, result = map(Path, sys.argv[2:])
+while time.monotonic() < deadline:
+    if result.is_file():
+        sys.exit(2)
+    if ready.is_file():
+        sys.exit(0)
+    time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+sys.exit(124)
+PY
+```
+
+Exit 0 means input can proceed. On exit 2, inspect the final result before
+sending any input. Exit 124 means the budget expired. Treat any other
+failure as a harness error. A marker alone cannot establish that a trial
+passed. Continue to verify Home with `simctl bootstatus` and check the
+rendered frame and viewer input.
+
 ## Live 4-Cell Verification Matrix (`all_passed: true`)
 
 Every cell executes: `simctl create` -> cold boot + Home settlement (`1170x2532` `frames.shm`) -> third-party `kingfisher` install & launch + rendered-frame check -> warm reboot + Home settlement -> `xsim compat audit --strict` (`fatal=0, tier1=0, tier2=0`) -> `simctl delete` clean directory teardown. Backing kernel filesystem type is verified before boot from `/proc/self/mountinfo`.
