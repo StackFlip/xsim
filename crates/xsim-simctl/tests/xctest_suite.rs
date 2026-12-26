@@ -1,19 +1,21 @@
 //! Integration tests for Milestone 3 (`simctl xctest`: `.xctestrun`, `.xcresult`,
 //! `JUnit` XML, LCOV/profdata coverage, and Stage G fleet-aligned pool sharding).
 
+#[path = "support/xctest.rs"]
+mod fixture;
 #[path = "../../xsim-runtime/src/test_support.rs"]
 mod test_support;
+use fixture::{
+    fresh_temp_dir, hosted_fixture, make_ctx, seed_devices, seed_pool_devices, staged_context,
+};
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use xsim_core::env::XsimPaths;
-use xsim_runtime::ContainerEngine;
+use xsim_simctl as simctl;
 use xsim_simctl::execute::{SimctlContext, SimctlOutcome, execute_simctl};
-use xsim_simctl::store::{DeviceSet, StoredDevice, save_device_set};
 use xsim_simctl::xctest::{
     RunOptions, TestCaseSpec, TestFramework, acquire_xctest_shard_leases, build_test_shards,
     merge_lcov_reports, parse_lcov, parse_mixed_test_events, parse_xctestrun_plist,
@@ -21,32 +23,6 @@ use xsim_simctl::xctest::{
     summarize_coverage,
 };
 use xsim_simctl::{EXIT_OK, EXIT_USAGE, parse_simctl_args};
-
-fn fresh_temp_dir(label: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let dir = PathBuf::from(format!("/tmp/xxct-{label}-{}-{nanos}", std::process::id()));
-    assert!(fs::create_dir_all(&dir).is_ok());
-    dir
-}
-
-fn make_ctx(root: &Path) -> SimctlContext {
-    let paths = XsimPaths {
-        apple_store: root.join("apple"),
-        runtimes_dir: root.join("runtimes"),
-        state_dir: root.join("state"),
-    };
-    assert!(fs::create_dir_all(&paths.apple_store).is_ok());
-    assert!(fs::create_dir_all(&paths.runtimes_dir).is_ok());
-    assert!(fs::create_dir_all(&paths.state_dir).is_ok());
-    SimctlContext {
-        paths,
-        engine: ContainerEngine::Podman,
-        env_vars: BTreeMap::new(),
-        stdin_bytes: None,
-    }
-}
 
 fn run_cmd(ctx: &SimctlContext, args: &[&str]) -> SimctlOutcome {
     let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
@@ -361,30 +337,6 @@ fn lcov_merge_threshold_and_mixed_report_xcresult_junit_outputs() {
     assert_eq!(merge_ok.exit_code, EXIT_OK, "stderr: {}", merge_ok.stderr);
     assert_mixed_report_outputs(&ctx, &root, &merged_path);
     assert!(fs::remove_dir_all(&root).is_ok());
-}
-
-fn seed_pool_devices(ctx: &SimctlContext, d1: &str, d2: &str) {
-    seed_devices(ctx, &[d1, d2]);
-}
-
-fn seed_devices(ctx: &SimctlContext, ids: &[&str]) {
-    let set = DeviceSet {
-        devices: ids
-            .iter()
-            .zip(1_u64..)
-            .map(|(&udid, number)| StoredDevice {
-                udid: udid.to_owned(),
-                name: format!("PoolPhone{number}"),
-                device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-16"
-                    .to_owned(),
-                runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
-                created_at_epoch_s: number,
-                last_booted_at: None,
-            })
-            .collect(),
-        ..DeviceSet::default()
-    };
-    assert!(save_device_set(&ctx.paths, &set).is_ok());
 }
 
 fn assert_dry_run_junit_xml_alias(ctx: &SimctlContext, root: &Path, xcr: &Path) {
@@ -961,78 +913,13 @@ fn xctest_explicit_booted_device_reuses_active_simctl_lease_and_blocks_xctest_le
     assert!(fs::remove_dir_all(root).is_ok());
 }
 
-fn staged_context(root: &Path) -> std::io::Result<SimctlContext> {
-    let mut ctx = make_ctx(root);
-    ctx.engine = ContainerEngine::Docker;
-    seed_pool_devices(&ctx, "D", "E");
-    fs::create_dir_all(ctx.paths.state_dir.join("devices/D/session/device/data"))?;
-    let dev = &ctx.paths.apple_store;
-    for name in ["XCTest", "XCUIAutomation", "Testing"] {
-        fs::create_dir_all(dev.join(format!("Library/Frameworks/{name}.framework")))?;
-    }
-    for name in [
-        "XCTestCore",
-        "XCTAutomationSupport",
-        "XCTestSupport",
-        "XCUnit",
-        "ResultDataPublisher",
-    ] {
-        fs::create_dir_all(dev.join(format!("Library/PrivateFrameworks/{name}.framework")))?;
-    }
-    for name in [
-        "libXCTestBundleInject",
-        "libXCTestSwiftSupport",
-        "lib_TestingInterop",
-    ] {
-        fs::create_dir_all(dev.join("usr/lib"))?;
-        fs::write(dev.join(format!("usr/lib/{name}.dylib")), [])?;
-    }
-    fs::create_dir_all(dev.join("usr/bin"))?;
-    fs::write(dev.join("usr/bin/xctest"), [])?;
-    Ok(ctx)
-}
-
 fn staged_run(
     ctx: &SimctlContext,
     root: &Path,
     script: &str,
     extra: &[&str],
 ) -> std::io::Result<SimctlOutcome> {
-    let bin = root.join("xsim");
-    fs::write(
-        &bin,
-        format!(
-            "#!/bin/sh\nset -eu\ncd \"$XSIM_STATE_DIR\"\nbase=devices/D/session/device/data/tmp\n{script}\n"
-        ),
-    )?;
-    test_support::make_executable(&bin)?;
-    let plan = root.join("plan.xctestrun");
-    let result = root.join("result.xcresult");
-    let junit = root.join("result.xml");
-    let mut args = vec![
-        "xctest",
-        "run",
-        "D",
-        "--xctestrun",
-        plan.to_str().unwrap_or_default(),
-        "--xsim-bin",
-        bin.to_str().unwrap_or_default(),
-        "--sdk-root",
-        ctx.paths.apple_store.to_str().unwrap_or_default(),
-        "--result-bundle",
-        result.to_str().unwrap_or_default(),
-        "--junit",
-        junit.to_str().unwrap_or_default(),
-        "--json",
-    ];
-    args.extend_from_slice(extra);
-    let run = run_cmd(ctx, &args);
-    let tmp = ctx
-        .paths
-        .state_dir
-        .join("devices/D/session/device/data/tmp");
-    assert_eq!(tmp.read_dir()?.count(), 0, "{}", run.stderr);
-    Ok(run)
+    fixture::run_staged_fixture(ctx, root, script, extra, run_cmd)
 }
 
 const UI_SCRIPT: &str = r#"
@@ -1212,23 +1099,6 @@ EOF"#;
     fs::remove_dir_all(root).unwrap();
 }
 
-fn hosted_fixture(root: &Path) -> std::io::Result<SimctlContext> {
-    let ctx = staged_context(root)?;
-    fs::create_dir_all(root.join("Host.app/PlugIns/HostTests.xctest"))?;
-    fs::write(root.join("Host.app/Host"), [])?;
-    fs::write(
-        root.join("Host.app/Info.plist"),
-        "<plist><dict><key>CFBundleIdentifier</key><string>dev.test.Host</string><key>CFBundleExecutable</key><string>Host</string></dict></plist>",
-    )?;
-    fs::write(
-        root.join("plan.xctestrun"),
-        r"<plist><dict><key>HostTests</key><dict>
-    <key>TestHostPath</key><string>Host.app</string>
-    <key>TestBundlePath</key><string>__TESTHOST__/PlugIns/HostTests.xctest</string></dict></dict></plist>",
-    )?;
-    Ok(ctx)
-}
-
 #[test]
 fn hosted_app_with_bundle_id_launches_via_frontboard_and_collects_logs() {
     let root = fresh_temp_dir("hosted-fb");
@@ -1274,131 +1144,6 @@ esac
     assert_eq!(summary["total_count"], 1);
     assert_eq!(summary["failed_count"], 0);
     fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn hosted_timeout_allows_guest_teardown_and_collects_partial_artifacts() -> std::io::Result<()> {
-    hosted_timeout_case(false)
-}
-
-#[test]
-fn hosted_outer_watchdog_terminates_and_collects_partial_artifacts() -> std::io::Result<()> {
-    hosted_timeout_case(true)
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "isolate the fake engine PATH and capture stderr in a child test"
-)]
-fn hosted_timeout_case(outer: bool) -> std::io::Result<()> {
-    const ROOT: &str = "XSIM_TEST_HOSTED_ROOT";
-    if let Some(root) = std::env::var_os(ROOT) {
-        return run_hosted_timeout_fixture(Path::new(&root), outer);
-    }
-    let root = fresh_temp_dir("hosted-timeout");
-    let engine = root.join("docker");
-    let (name, wait, invalid) = if outer {
-        (
-            "hosted_outer_watchdog_terminates_and_collects_partial_artifacts",
-            "exec sleep 30",
-            "XSIM_XCTEST_TIMEOUT_SECS",
-        )
-    } else {
-        (
-            "hosted_timeout_allows_guest_teardown_and_collects_partial_artifacts",
-            "sleep 1.1",
-            "XSIM_XCTEST_HOSTED_TIMEOUT_SECS",
-        )
-    };
-    fs::write(
-        &engine,
-        format!(
-            r#"#!/bin/sh
-set -eu
-test "$1" = exec
-test "$7" = exit || exit 0
-test "$9" = 1
-{wait}
-exit 124
-"#
-        ),
-    )?;
-    test_support::make_executable(&engine)?;
-    let result = std::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", name, "--nocapture"])
-        .env(ROOT, &root)
-        .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
-        .output()?;
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    assert!(result.status.success(), "{stderr}");
-    assert_eq!(
-        stderr
-            .matches(&format!("warning: invalid {invalid}"))
-            .count(),
-        1,
-        "{stderr}"
-    );
-    assert!(stderr.contains("XSIM_XCTEST_TIMEOUT_SECS"), "{stderr}");
-    fs::remove_dir_all(root)
-}
-
-fn run_hosted_timeout_fixture(root: &Path, outer: bool) -> std::io::Result<()> {
-    let mut ctx = hosted_fixture(root)?;
-    let (hosted, legacy) = if outer { ("1", "bad") } else { ("bad", "1") };
-    ctx.env_vars
-        .insert("XSIM_XCTEST_HOSTED_TIMEOUT_SECS".into(), hosted.into());
-    ctx.env_vars
-        .insert("XSIM_XCTEST_TIMEOUT_SECS".into(), legacy.into());
-    let script = r#"
-case "$2" in
-  install) exit 0 ;;
-  get_app_container) echo /Volumes/SystemRoot/Host.app ;;
-  terminate) echo "$4" >> terminated ;;
-  launch)
-    echo '{"udid":"D","engine":"docker","container_name":"stub","socket_dir":".","session_dir":"."}' > devices/D/session.json
-    echo partial-stdout > "$base/xsim-tests/output/host.stdout.log"
-    echo partial-stderr > "$base/xsim-tests/output/host.stderr.log"
-    echo partial-event > "$base/xsim-tests/output/events.jsonl"
-    echo profile > "$base/xsim-tests/output/test.profraw"
-    ;;
-  *) exit 2 ;;
-esac
-"#;
-    let run = staged_run(&ctx, root, script, &["--coverage"])?;
-    assert_eq!(run.exit_code, 1, "{run:?}");
-    assert_eq!(
-        run.stderr.contains("hosted wait watchdog"),
-        outer,
-        "{run:?}"
-    );
-    for marker in [
-        "hosted test app `dev.test.Host` timed out",
-        "partial-stdout",
-        "partial-stderr",
-        "partial-event",
-    ] {
-        assert!(run.stderr.contains(marker), "{run:?}");
-    }
-    let state = &ctx.paths.state_dir;
-    assert_eq!(
-        fs::read_to_string(state.join("terminated"))?,
-        "dev.test.Host\ndev.test.Host\n"
-    );
-    let summary: Value = serde_json::from_str(&run.stdout)?;
-    let run_id = summary
-        .get("run_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| std::io::Error::other("missing run id"))?;
-    let profiles = state.join("fleet/profraw").join(run_id);
-    let mut copied = Vec::new();
-    for entry in profiles.read_dir()? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "profraw") {
-            copied.push(fs::read(path)?);
-        }
-    }
-    assert_eq!(copied, [b"profile\n"]);
-    Ok(())
 }
 
 fn run_ci_fixture(

@@ -34,6 +34,8 @@ pub struct RunOptions {
     pub html_report: Option<PathBuf>,
     pub replace_dead: bool,
     pub watchdog_timeout: Duration,
+    #[cfg(test)]
+    hosted_grace: Option<Duration>,
 }
 
 impl Default for RunOptions {
@@ -44,6 +46,8 @@ impl Default for RunOptions {
             html_report: None,
             replace_dead: false,
             watchdog_timeout: Duration::from_secs(10),
+            #[cfg(test)]
+            hosted_grace: None,
         }
     }
 }
@@ -1234,6 +1238,10 @@ const ZERO_EVENTS: &str = "zero test events emitted; refusing silent pass";
 // Allow engine startup and delivery of the guest's exit 124 before the watchdog fires.
 const HOSTED_WAIT_OUTER_GRACE: Duration = Duration::from_secs(15);
 
+fn hosted_wait_limit(timeout: Option<Duration>, grace: Duration) -> Option<Duration> {
+    timeout.map(|limit| limit.saturating_add(grace))
+}
+
 const HOSTED_WAIT_SCRIPT: &str = r#"
 import os, sys, time
 from pathlib import Path
@@ -2242,6 +2250,9 @@ impl LiveRun<'_> {
         let Ok(engine) = ContainerEngine::parse_name(&record.engine) else {
             return Ok(None);
         };
+        let grace = HOSTED_WAIT_OUTER_GRACE;
+        #[cfg(test)]
+        let grace = self.options.hosted_grace.unwrap_or(grace);
         let needle = Self::container_path(installed_app);
         let out_dir = format!(
             "{}/xsim-tests/output",
@@ -2264,7 +2275,7 @@ impl LiveRun<'_> {
                 &format!("{out_dir}/host.stderr.log"),
             ]),
             udid,
-            timeout.map(|limit| limit.saturating_add(HOSTED_WAIT_OUTER_GRACE)),
+            hosted_wait_limit(timeout, grace),
         );
         let mut diagnosis = match out {
             Ok(out) if mode == "exit" && out.status.code() == Some(124) => String::new(),
@@ -4520,6 +4531,10 @@ fn now_unix_ms() -> u64 {
             .map_or(0, |d| d.as_millis() as u64)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/hosted_timeout.rs"]
+mod hosted_timeout;
 
 #[cfg(test)]
 mod tests {
