@@ -541,3 +541,86 @@ fn pbsync_reads_and_writes_the_clipboard_of_the_computer() {
     assert_ne!(pbsync(&["host", "booted"]).status.code(), Some(0));
     fs::remove_dir_all(&tools).unwrap();
 }
+
+#[test]
+fn list_warns_for_one_stuck_init_and_retries_cleanup_after_exit() {
+    use std::{fs, path::Path, process};
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("stuck-{}", process::id()));
+    let mut init = Command::new("sleep").arg("120").spawn().unwrap();
+    setup_stuck_device(&root, init.id()).unwrap();
+    let devices = root.join("devices");
+    let runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-5";
+    let mut list = Command::new(env!("CARGO_BIN_EXE_xsim"));
+    list.args(["simctl", "list", "devices", "--json"])
+        .env("PATH", &root)
+        .env("INIT", init.id().to_string())
+        .env("XSIM_STATE_DIR", &root)
+        .env("XSIM_CONFIG_DIR", root.join("config"))
+        .env("XSIM_RUNTIMES_DIR", root.join("runtimes"));
+    let first = list.output().unwrap();
+    let retained = devices.join("stuck/session.json").exists();
+    init.kill().unwrap();
+    init.wait().unwrap();
+    assert!(first.status.success() && retained, "{first:?}");
+    let warning = String::from_utf8(first.stderr).unwrap();
+    assert_eq!(warning.lines().count(), 1);
+    assert!(
+        warning.contains("stuck") && warning.contains("still stopping"),
+        "{warning}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    let group = json["devices"][runtime].as_array().unwrap();
+    assert_eq!(group.len(), 2);
+    assert!(
+        group
+            .iter()
+            .any(|d| d["udid"] == "healthy" && d["state"] == "Booted")
+    );
+    let retry = list.output().unwrap();
+    assert!(
+        retry.status.success() && retry.stderr.is_empty(),
+        "{retry:?}"
+    );
+    assert!(!devices.join("stuck/session.json").exists());
+    assert!(devices.join("healthy/session.json").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("removals")).unwrap(),
+        "removed\nremoved\n"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn setup_stuck_device(root: &std::path::Path, init: u32) -> std::io::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt as _, process};
+    let devices = root.join("devices");
+    fs::create_dir_all(&devices)?;
+    let engine = root.join("podman");
+    fs::write(
+        &engine,
+        r#"#!/bin/sh
+case "$1" in
+    inspect) echo "$INIT";;
+    rm) [ "$3" = stuck ] && [ "$#" = 3 ] || exit 125
+        echo removed >> "$XSIM_STATE_DIR/removals";;
+    *) exit 1;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o755))?;
+    let runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-5";
+    let mut entries = Vec::new();
+    for (name, pid) in [("stuck", init), ("healthy", process::id())] {
+        let dir = devices.join(name);
+        fs::create_dir_all(dir.join("session"))?;
+        entries.push(serde_json::json!({"udid":name,"name":name,"runtime_identifier":runtime,
+            "device_type_identifier":"com.apple.CoreSimulator.SimDeviceType.iPhone-17e","created_at_epoch_s":1}));
+        let ticks = xsim_simctl::session::read_proc_starttime(pid)
+            .ok_or_else(|| std::io::Error::other("missing test process"))?;
+        let rec = serde_json::json!({"udid":name,"engine":"podman","container_name":name,
+            "container_pid":pid,"container_starttime":ticks,"session_dir":dir.join("session"),
+            "socket_dir":dir.join("sockets"),"serve_pid":(name=="healthy").then_some(pid),"serve_starttime":ticks});
+        fs::write(dir.join("session.json"), rec.to_string())?;
+    }
+    let set = serde_json::json!({"schema":"xsim-device-set-v1","devices":entries});
+    fs::write(devices.join("device_set.json"), set.to_string())
+}

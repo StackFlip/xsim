@@ -44,7 +44,9 @@ use crate::store::{
 // Allow ten seconds beyond the maximum guest launch watchdog.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(910);
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(8);
-// Podman can spend ten seconds stopping the container before removal.
+// Give the guest the same shutdown window during rollback as during stop.
+const GUEST_STOP_SECS: &str = "3";
+// Leave room for engine cleanup after the guest exits.
 const ENGINE_RM_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const STAGE_TIMEOUT: Duration = Duration::from_secs(120);
 const GPUD_SHUTDOWN_GRACE: Duration = Duration::from_millis(6500);
@@ -628,19 +630,35 @@ pub(crate) fn write_cgroup_freeze(freeze_path: &Path, freeze: bool) -> Result<()
 }
 
 fn inspect_container_init_pid(engine: &str, container_name: &str) -> Option<u32> {
+    checked_container_init_pid(engine, container_name)
+        .ok()
+        .flatten()
+}
+
+fn checked_container_init_pid(engine: &str, container_name: &str) -> Result<Option<u32>, String> {
     let out = bounded_output(
         Command::new(engine).args(["inspect", "-f", "{{.State.Pid}}", container_name]),
         ENGINE_TIMEOUT,
-    )
-    .ok()?;
+    )?;
     if !out.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let message = stderr.trim().to_ascii_lowercase();
+        if message.starts_with("error: no such object:")
+            || message.starts_with("error: no such container:")
+        {
+            return Ok(None);
+        }
+        return Err(format!(
+            "inspect `{container_name}` failed ({}): {}",
+            out.status,
+            stderr.trim()
+        ));
     }
-    String::from_utf8_lossy(&out.stdout)
+    let pid = String::from_utf8_lossy(&out.stdout)
         .trim()
         .parse::<u32>()
-        .ok()
-        .filter(|&pid| pid > 0)
+        .map_err(|e| format!("inspect `{container_name}` returned invalid PID: {e}"))?;
+    Ok((pid > 0).then_some(pid))
 }
 
 fn run_engine_pause_op(engine: &str, op: &str, container_name: &str) -> Result<(), String> {
@@ -832,7 +850,8 @@ impl SpawnedDaemons {
     fn teardown_all(&self) {
         // Stop/remove the container before tearing down xsim-serve so backboardd
         // never sees frame.sock close while still alive ("Framebuffer Server Died").
-        remove_container_best_effort(&self.engine, &self.container_name);
+        // Readiness may have timed out with guest writes still in flight.
+        rollback_container_best_effort(&self.engine, &self.container_name, GUEST_STOP_SECS);
         shutdown_http_best_effort(&self.socket_dir.join("serve.sock"));
         terminate_pid_if_owned(self.serve_pid);
         if let Some(pid) = self.gpud_pid {
@@ -1565,7 +1584,8 @@ fn launch_detached_container(
         && cid.trim().len() == 64
         && cid.trim().bytes().all(|b| b.is_ascii_hexdigit())
     {
-        remove_container_best_effort(prog, cid.trim());
+        // A timed-out detached run may already have started the guest.
+        rollback_container_best_effort(prog, cid.trim(), GUEST_STOP_SECS);
     }
     drop(fs::remove_file(cidfile));
     out
@@ -1640,7 +1660,10 @@ fn start_daemons_and_launch_container(
         });
     }
     if run_res.as_ref().is_ok_and(|out| out.status.success()) {
-        remove_container_best_effort(prog, container_name);
+        // A host daemon failed. Before dispatch PID 1 has no TERM handler.
+        // A slow daemon can fail after dispatch, so preserve the normal grace then.
+        let grace = daemon_failure_grace(&layout.session_dir);
+        rollback_container_best_effort(prog, container_name, grace);
     }
     cleanup_partial_daemons(paths, layout, udid, &p_res, &g_res, &s_res, socket_dir);
     p_res.and(g_res).and(s_res)?;
@@ -3617,21 +3640,23 @@ fn read_container_logs_tail(engine: &str, container_name: &str) -> String {
 /// Returns an error if the original container is still alive or state cleanup fails.
 pub fn shutdown_device(paths: &XsimPaths, record: &SessionRecord) -> Result<(), String> {
     let _guard = thaw_guard(record)?;
-    thaw_before_shutdown(record);
-    // Stop and remove the container before closing xsim-serve / frame.sock so
-    // backboardd does not observe an abrupt SimFramebuffer server disconnect.
-    run_status_best_effort(Command::new(&record.engine).args([
-        "stop",
-        "-t",
-        "3",
-        &record.container_name,
-    ]));
+    // A dead init leaves only engine metadata. Incomplete identities still
+    // need the normal thaw and stop before closing the framebuffer socket.
+    if fast_proc_alive(record) != Some(false) {
+        thaw_before_shutdown(record);
+        run_status_best_effort(Command::new(&record.engine).args([
+            "stop",
+            "-t",
+            GUEST_STOP_SECS,
+            &record.container_name,
+        ]));
+    }
     remove_container_best_effort(&record.engine, &record.container_name);
     // Podman can report Running=false while init is still waiting on writeback.
     // Confirm the engine still associates that PID with this container before
     // retaining the session. A missing container still permits stale cleanup.
     if fast_proc_alive(record) == Some(true)
-        && inspect_container_init_pid(&record.engine, &record.container_name)
+        && checked_container_init_pid(&record.engine, &record.container_name)?
             == record.container_pid
     {
         return Err(format!(
@@ -4364,6 +4389,24 @@ pub(crate) fn bounded_output(
     xsim_runtime::supervisor::monitored_output(cmd, timeout, || {
         Err(format!("{program} timed out after {timeout:?}"))
     })
+}
+
+fn daemon_failure_grace(session_dir: &Path) -> &'static str {
+    // prepare_boot_script clears this marker. The guest publishes it before
+    // installing its stop handlers. On a lookup error, err on the side of grace.
+    match session_dir.join("boot-phases.json").try_exists() {
+        Ok(false) => "0",
+        _ => GUEST_STOP_SECS,
+    }
+}
+
+fn rollback_container_best_effort(engine: &str, name: &str, grace: &str) {
+    // Older Podman versions accept -t only on stop. Keep Docker's immediate
+    // removal and always attempt rm even if stop fails or times out.
+    if engine == "podman" {
+        run_status_best_effort(Command::new(engine).args(["stop", "-t", grace, name]));
+    }
+    remove_container_best_effort(engine, name);
 }
 
 fn remove_container_best_effort(engine: &str, name: &str) {
@@ -5679,6 +5722,16 @@ esac
     }
 
     #[test]
+    fn only_early_podman_daemon_failure_skips_the_stop_grace() -> std::io::Result<()> {
+        let root = PathBuf::from(format!("/tmp/xsim-rm-{}", now_nanos()));
+        fs::create_dir_all(&root)?;
+        assert_eq!(daemon_failure_grace(&root), "0");
+        fs::write(root.join("boot-phases.json"), "{}")?;
+        assert_eq!(daemon_failure_grace(&root), "3");
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn shutdown_retains_lease_until_recorded_init_exits() {
         let root = PathBuf::from(format!("/tmp/xsim-simctl-shutdown-{}", now_nanos()));
         let udid = "22222222-3333-4444-8555-666666666668";
@@ -5728,8 +5781,13 @@ esac
         assert_eq!(sup.list_leases().unwrap().len(), 1);
 
         // A reused PID is not the original container.
+        fs::write(&engine, "#!/bin/sh\necho \"$@\" >> \"$0.calls\"\nexit 1\n").unwrap();
         rec.container_starttime = Some(ticks.saturating_add(1));
         assert!(shutdown_device(&paths, &rec).is_ok());
+        assert_eq!(
+            fs::read_to_string(root.join("engine.calls")).unwrap(),
+            "rm -f xsim-nonexistent-test\n"
+        );
         assert!(!layout.session_json.exists() && !spawn.exists());
         assert_eq!(sup.list_leases().unwrap().len(), 0);
         assert!(fs::remove_dir_all(&root).is_ok());

@@ -97,23 +97,40 @@ fn reconcile_session(
     paths: &XsimPaths,
     udid: &str,
 ) -> Result<(Option<SessionRecord>, SessionState), String> {
-    let Some(record) = load_session_record(paths, udid)? else {
+    reconcile_record(paths, load_session_record(paths, udid)?)
+}
+
+// Keep malformed records visible as errors. Only a cleanup failure is local
+// to one device during a fleet scan. Its session stays on disk for retry.
+fn reconcile_fleet_member(
+    paths: &XsimPaths,
+    udid: &str,
+) -> Result<(Option<SessionRecord>, SessionState), String> {
+    let record = load_session_record(paths, udid)?;
+    Ok(reconcile_record(paths, record).unwrap_or_else(|err| {
+        drop(writeln!(
+            std::io::stderr(),
+            "warning: cleanup of {udid} failed: {}",
+            err.trim()
+        ));
+        (None, SessionState::Dead)
+    }))
+}
+
+fn reconcile_record(
+    paths: &XsimPaths,
+    record: Option<SessionRecord>,
+) -> Result<(Option<SessionRecord>, SessionState), String> {
+    let Some(record) = record else {
         return Ok((None, SessionState::Dead));
     };
     match inspect_session_state(&record) {
         state @ (SessionState::Booted | SessionState::Standby) => Ok((Some(record), state)),
         SessionState::Dead => {
-            cleanup_dead_session(paths, &record);
+            shutdown_device(paths, &record)?;
             Ok((None, SessionState::Dead))
         }
     }
-}
-
-fn cleanup_dead_session(paths: &XsimPaths, record: &SessionRecord) {
-    drop(shutdown_device(paths, record));
-    drop(fs::remove_file(
-        device_layout(paths, &record.udid).session_json,
-    ));
 }
 
 fn reconcile_sessions(paths: &XsimPaths, set: DeviceSet) -> Result<DeviceSessionSet, String> {
@@ -121,7 +138,7 @@ fn reconcile_sessions(paths: &XsimPaths, set: DeviceSet) -> Result<DeviceSession
     let mut session_states = Vec::with_capacity(set.devices.len());
     let mut booted_flags = Vec::with_capacity(set.devices.len());
     for dev in &set.devices {
-        let (active, sess_state) = reconcile_session(paths, &dev.udid)?;
+        let (active, sess_state) = reconcile_fleet_member(paths, &dev.udid)?;
         booted_flags.push(sess_state == SessionState::Booted);
         session_states.push(sess_state);
         live_sessions.push(active);
@@ -906,10 +923,9 @@ fn try_fast_boot_from_standby(ctx: &SimctlContext, selector: &str) -> Option<Sim
             EXIT_INVALID_STATE,
             format!("Unable to boot device in current state: Booted ({udid})"),
         )),
-        SessionState::Dead => {
-            cleanup_dead_session(&ctx.paths, &rec);
-            None
-        }
+        SessionState::Dead => shutdown_device(&ctx.paths, &rec)
+            .err()
+            .map(|err| SimctlOutcome::err(1, err)),
     }
 }
 
@@ -928,7 +944,7 @@ fn exec_boot(
     };
     if selector == "booted" {
         for dev in &set.devices {
-            match reconcile_session(&ctx.paths, &dev.udid) {
+            match reconcile_fleet_member(&ctx.paths, &dev.udid) {
                 Ok((_, SessionState::Booted)) => return already_booted(dev),
                 Ok(_) => {}
                 Err(err) => return SimctlOutcome::err(1, err),
@@ -2685,6 +2701,17 @@ mod tests {
         ctx
     }
 
+    fn missing_engine(root: &Path) -> String {
+        let engine = root.join("engine");
+        fs::write(
+            &engine,
+            "#!/bin/sh\necho \"Error: no such object: $4\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        crate::test_support::make_executable(&engine).unwrap();
+        engine.display().to_string()
+    }
+
     fn selector_fixture() -> (PathBuf, SimctlContext, SessionRecord) {
         let root = PathBuf::from(format!(
             "/tmp/xsim-select-{}",
@@ -2705,7 +2732,7 @@ mod tests {
         let pid = std::process::id();
         let rec = SessionRecord {
             udid: udid.to_owned(),
-            engine: "mock".to_owned(),
+            engine: missing_engine(&root),
             container_name: "mock-selector".to_owned(),
             gpud_pid: None,
             serve_pid: None,
@@ -2720,6 +2747,25 @@ mod tests {
         };
         crate::store::save_session_record(&ctx.paths, &rec).unwrap();
         (root, ctx, rec)
+    }
+
+    #[test]
+    fn reconciliation_keeps_a_live_init_when_inspection_fails() {
+        let (root, ctx, rec) = selector_fixture();
+        fs::write(&rec.engine, "#!/bin/sh\necho unavailable >&2\nexit 125\n").unwrap();
+        let err = reconcile_session(&ctx.paths, &rec.udid).unwrap_err();
+        assert!(err.contains("unavailable"), "{err}");
+        assert!(
+            try_fast_boot_from_standby(&ctx, &rec.udid)
+                .unwrap()
+                .stderr
+                .contains("unavailable")
+        );
+        assert_eq!(
+            load_session_record(&ctx.paths, &rec.udid).unwrap(),
+            Some(rec)
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3727,7 +3773,7 @@ mod tests {
         SessionRecord {
             udid,
             // Exercise shutdown's best-effort stop/remove without calling an OCI engine.
-            engine: "/bin/false".to_owned(),
+            engine: missing_engine(root),
             container_name: "mock-shutdown".to_owned(),
             gpud_pid: None,
             serve_pid: None,
@@ -3917,7 +3963,7 @@ mod tests {
             let pid = std::process::id();
             let record = SessionRecord {
                 udid: udid.clone(),
-                engine: "/bin/false".to_owned(),
+                engine: missing_engine(&root),
                 container_name: format!("mock-all-{idx}"),
                 gpud_pid: None,
                 serve_pid: None,
@@ -4042,7 +4088,6 @@ mod tests {
     #[test]
     fn prewarm_standby_failure_removes_the_new_session() {
         let (root, ctx, mut rec) = selector_fixture();
-        rec.engine = "/bin/false".to_owned();
         rec.cgroup_freeze_path = Some(root.join("missing/cgroup.freeze"));
         rec.socket_dir = root.join("sock");
         fs::create_dir_all(&rec.socket_dir).unwrap();
