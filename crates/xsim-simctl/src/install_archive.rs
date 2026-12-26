@@ -32,24 +32,29 @@ fn check_url(url: &mut Url, secure: bool) -> io::Result<()> {
     }
 }
 
+fn time_limit() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "download: time limit exceeded")
+}
+
 pub(super) fn download_archive(raw: &str, root: &Path) -> io::Result<PathBuf> {
+    download_with_timeout(raw, root, DOWNLOAD_TIMEOUT)
+}
+
+fn download_with_timeout(raw: &str, root: &Path, timeout: Duration) -> io::Result<PathBuf> {
     let failed = || invalid("download: invalid URL or network transfer failed");
     let mut url = Url::parse(raw).map_err(|_| failed())?;
-    let start = Instant::now();
+    let deadline = Instant::now() + timeout;
     let mut secure = false;
     for _ in 0..=REDIRECTS {
         check_url(&mut url, secure)?;
         secure = url.scheme() == "https";
-        let left = DOWNLOAD_TIMEOUT
-            .checked_sub(start.elapsed())
-            .ok_or_else(failed)?;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(left))
-            .build()
-            .into();
-        let mut response = agent.get(url.as_str()).call().map_err(|_| failed())?;
+        let mut response = deadline::agent(deadline)
+            .and_then(|agent| agent.get(url.as_str()).call())
+            .map_err(|error| match error {
+                ureq::Error::Timeout(_) => time_limit(),
+                _ if Instant::now() >= deadline => time_limit(),
+                _ => failed(),
+            })?;
         if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             let location = response
                 .headers()
@@ -79,17 +84,111 @@ pub(super) fn download_archive(raw: &str, root: &Path) -> io::Result<PathBuf> {
         }
         let path = root.join("download.ipa");
         let mut output = File::create_new(&path)?;
-        let n = io::copy(
+        let result = io::copy(
             &mut response.body_mut().as_reader().take(DOWNLOAD_BYTES + 1),
             &mut output,
-        )
-        .map_err(|_| failed())?;
-        if n == 0 || n > DOWNLOAD_BYTES || size.is_some_and(|s| s != n) {
-            return Err(failed());
+        );
+        let valid =
+            matches!(result, Ok(n) if n > 0 && n <= DOWNLOAD_BYTES && size.is_none_or(|s| s == n));
+        let expired = Instant::now() >= deadline;
+        if expired || !valid {
+            fs::remove_file(&path)?;
+            return Err(if expired { time_limit() } else { failed() });
         }
         return Ok(path);
     }
     Err(invalid("download: redirect limit exceeded"))
+}
+
+mod deadline {
+    //! ureq 3.4 treats a zero remaining socket timeout as one more second.
+    //! Enforce the deadline below rustls, including reads within a single TLS record.
+    use std::time::Instant;
+    use ureq::unversioned::resolver::DefaultResolver;
+    use ureq::unversioned::transport::{
+        Buffers, ConnectionDetails, Connector, NextTimeout, RustlsConnector, TcpConnector,
+        Transport,
+    };
+    use ureq::{Agent, Error, Timeout};
+
+    #[derive(Clone, Copy, Debug)]
+    struct Deadline(Instant);
+
+    impl Deadline {
+        fn remaining(self) -> Result<std::time::Duration, Error> {
+            let after = self.0.saturating_duration_since(Instant::now());
+            if after.is_zero() {
+                return Err(Error::Timeout(Timeout::Global));
+            }
+            Ok(after)
+        }
+
+        fn socket_timeout(self) -> Result<NextTimeout, Error> {
+            Ok(NextTimeout {
+                after: self.remaining()?.into(),
+                reason: Timeout::Global,
+            })
+        }
+    }
+
+    pub(super) fn agent(deadline: Instant) -> Result<Agent, Error> {
+        let remaining = Deadline(deadline).remaining()?;
+        let config = Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_global(Some(remaining))
+            .build();
+        let connector = Deadline(deadline).chain(RustlsConnector::default());
+        Ok(Agent::with_parts(
+            config,
+            connector,
+            DefaultResolver::default(),
+        ))
+    }
+
+    impl Connector for Deadline {
+        type Out = Timed<<TcpConnector as Connector>::Out>;
+
+        fn connect(
+            &self,
+            details: &ConnectionDetails<'_>,
+            chained: Option<()>,
+        ) -> Result<Option<Self::Out>, Error> {
+            // DNS may have spent the last of the budget.
+            self.remaining()?;
+            let tcp = TcpConnector::default().connect(details, chained)?;
+            self.remaining()?;
+            Ok(tcp.map(|inner| Timed {
+                inner,
+                deadline: *self,
+            }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct Timed<T> {
+        inner: T,
+        deadline: Deadline,
+    }
+
+    impl<T: Transport> Transport for Timed<T> {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            self.inner.buffers()
+        }
+
+        fn transmit_output(&mut self, amount: usize, _: NextTimeout) -> Result<(), Error> {
+            self.inner
+                .transmit_output(amount, self.deadline.socket_timeout()?)
+        }
+
+        fn await_input(&mut self, _: NextTimeout) -> Result<bool, Error> {
+            self.inner.await_input(self.deadline.socket_timeout()?)
+        }
+
+        fn is_open(&mut self) -> bool {
+            self.inner.is_open()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -225,4 +324,51 @@ fn byte_limits_include_skipped_members() {
     budget.charge(ENTRY_BYTES).unwrap();
     budget.charge(ENTRY_BYTES).unwrap();
     assert!(budget.charge(1).is_err());
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "isolated test directory")]
+fn trickling_body_cannot_extend_deadline() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+
+    let root = std::env::temp_dir().join(crate::store::generate_uuid_v4_upper().unwrap());
+    fs::create_dir(&root).unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/app.ipa", server.local_addr().unwrap());
+    let peer = thread::spawn(move || {
+        let (mut socket, _) = server.accept().unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 600\r\n\r\n")
+            .unwrap();
+        for _ in 0..600 {
+            if socket.write_all(b"x").is_err() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        false
+    });
+    let result = download_with_timeout(&url, &root, Duration::from_millis(200));
+    let empty = fs::read_dir(&root).unwrap().next().is_none();
+    fs::remove_dir_all(root).unwrap();
+    assert!(peer.join().unwrap(), "client read the entire late response");
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(error.to_string().contains("time limit"));
+    assert!(empty);
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "isolated test directory")]
+fn stalled_tls_handshake_hits_download_deadline() {
+    // Leave the TCP connection in the listener queue without answering ClientHello.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}/app.ipa", listener.local_addr().unwrap());
+    let root = std::env::temp_dir().join(crate::store::generate_uuid_v4_upper().unwrap());
+    fs::create_dir(&root).unwrap();
+    let result = download_with_timeout(&url, &root, Duration::from_millis(200));
+    fs::remove_dir(root).unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }
