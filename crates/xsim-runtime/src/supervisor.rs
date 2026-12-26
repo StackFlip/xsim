@@ -1472,11 +1472,11 @@ mod tests {
         for (handler, graceful) in [("echo cleaned; exit 0", true), ("", false)] {
             let ready = temp_state_dir("ready");
             let mut cmd = std::process::Command::new("sh");
-            // The shell runs a trap during `wait`, but not while a foreground child runs. Such a
-            // child loses the signal if it arrives before the child has started `sleep`.
+            // Start the child before signalling readiness so TERM reaches the whole group.
+            // The shell can run its trap while blocked in the interruptible wait builtin.
             cmd.args([
                 "-c",
-                r#"trap "$1" TERM; echo $$ > "$2"; sleep 5 & wait; echo survived"#,
+                r#"trap "$1" TERM; sleep 5 & echo $$ > "$2"; wait; echo survived"#,
                 "runner",
                 handler,
             ])
