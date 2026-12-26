@@ -23,8 +23,8 @@ from typing import TypedDict
 import build_adapters
 
 DEFAULT_MIN_FREE_GIB = 20
-DEFAULT_BUILDER_TAG = "xsim-builder:24.04"
-CROSS_BUILDER_TAG = "xsim-builder-arm64-cross:24.04"
+DEFAULT_BUILDER_TAG = "xsim-builder:24.04-llvm21"
+CROSS_BUILDER_TAG = "xsim-builder-arm64-cross:24.04-llvm21"
 CROSS_TOOLCHAIN = "/opt/xsim/aarch64-linux-gnu.cmake"
 DEFAULT_RUNTIME_TAG = "localhost/xsim-runtime:v1-dev"
 ARCH_TARGETARCH = {"x86_64": "amd64", "arm64": "arm64"}
@@ -255,7 +255,7 @@ def ensure_builder_image(
     platform_name: str | None = None,
     arch: str = "x86_64",
 ) -> None:
-    """Ensure the Ubuntu 24.04 Darling + LLVM-19 builder image is present."""
+    """Ensure the Ubuntu 24.04 Darling + LLVM-21 builder image is present."""
     probe = subprocess.run(
         [engine, "image", "inspect", builder_tag],
         stdout=subprocess.DEVNULL,
@@ -308,7 +308,7 @@ def fex_build_steps(toolchain: str) -> str:
     """Return the script that builds FEXCore, which Darling's loader links to run x86_64 code on ARM64."""
     prefix = f"CMAKE_TOOLCHAIN_FILE={toolchain} " if toolchain else ""
     return f"""echo "Building FEXCore..."
-{prefix}CC=clang-19 CXX=clang++-19 JOBS="${{JOBS}}" \\
+{prefix}CC=clang-21 CXX=clang++-21 JOBS="${{JOBS}}" \\
     bash /src/darling/tests/mldr/build-fex-for-shim.sh /src/fex /work/build-fex
 
 """
@@ -371,6 +371,8 @@ mkdir -p /out/darling-rootfs /work/build-apfs /work/build-darling /work/build-ad
 echo "[1/3] Building apfs-fuse (-O2)..."
 cmake -G Ninja -S /src/apfs-fuse -B /work/build-apfs \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=clang-21 \
+    -DCMAKE_CXX_COMPILER=clang++-21 \
     -DUSE_FUSE3=ON{toolchain}
 cmake --build /work/build-apfs --target apfs-fuse -j "${{JOBS}}"
 install -m 0755 /work/build-apfs/apfs-fuse /out/apfs-fuse
@@ -379,6 +381,10 @@ install -m 0755 /work/build-apfs/apfs-fuse /out/apfs-fuse
 env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS \
     cmake -G "Unix Makefiles" -S /src/darling -B /work/build-darling \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=clang-21 \
+    -DCMAKE_CXX_COMPILER=clang++-21 \
+    -DCMAKE_ASM_COMPILER=clang-21 \
+    -DLLVM_DIR=/usr/lib/llvm-21/lib/cmake/llvm \
     -DCMAKE_SYSTEM_PROCESSOR={sys_proc} \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
@@ -774,6 +780,7 @@ def stage_runtime_context(
     elif not destination.is_file():
         raise FileNotFoundError(f"missing staged Darling launcher: {destination}")
     destination.chmod(0o755)
+    shutil.copyfile(OCI_DIR / "llvm21.sources", _staging_path(context_dir, "llvm21.sources"))
     stage_preparation(context_dir, headers, arch)
     return {"elf_machines": machines, "binaries": binaries, "darling_rootfs_prune": prune}
 
@@ -828,7 +835,7 @@ check_stat() {
     [ "$actual" = "$3" ] || fail "$2 has $actual, expected $3"
 }
 
-for tool in python3 clang-19 llvm-objdump-19 ld64.lld bash /bin/sh /usr/local/bin/apfs-fuse fusermount3 \
+for tool in python3 clang-21 llvm-objdump-21 ld64.lld bash /bin/sh /usr/local/bin/apfs-fuse fusermount3 \
     /usr/bin/darling /usr/bin/darlingserver cp find head dirname mkdir rm chmod chown sleep true getent stat; do
     command -v "$tool" >/dev/null || fail "missing tool $tool"
 done

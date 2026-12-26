@@ -34,13 +34,22 @@ curl -fsSL https://xtoolbox.dev/install.sh | XTOOLBOX_CHANNEL=nightly sh
 xtoolbox doctor
 ```
 
-To build `xsim` from source instead (requires Rust, Python 3, LLVM 19, and the OCI runtime image):
+To build `xsim` from source instead (requires Rust, Python 3, LLVM 21, and the OCI runtime image):
 
 ```sh
 cargo build --release --workspace
 export PATH="$PWD/target/release:$PATH"
 xsim doctor
 xsim setup --persist --pull
+```
+
+For local runtime preparation on Ubuntu 24.04, install LLVM 21 from the LLVM Project archive. The builder and runtime images install these tools automatically. Use a fresh build directory when switching compilers so CMake selects the new toolchain.
+
+```sh
+sudo install -m 0644 oci/llvm21.sources /etc/apt/sources.list.d/llvm21.sources
+sudo apt-get update
+sudo apt-get install clang-21 lld-21 llvm-21 libclang-rt-21-dev
+export PATH="/usr/lib/llvm-21/bin:$PATH"
 ```
 
 ## Quick Start

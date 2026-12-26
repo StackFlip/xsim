@@ -4454,8 +4454,13 @@ pub fn merge_profraw_to_profdata(
     if profraws.is_empty() {
         return Err("no .profraw files specified".to_owned());
     }
-    let tool = find_llvm_tool(&["llvm-profdata", "llvm-profdata-19", "llvm-profdata-18"])
-        .ok_or_else(|| "llvm-profdata binary not found on host".to_owned())?;
+    let tool = find_llvm_tool(&[
+        "llvm-profdata-21",
+        "llvm-profdata",
+        "llvm-profdata-19",
+        "llvm-profdata-18",
+    ])
+    .ok_or_else(|| "llvm-profdata binary not found on host".to_owned())?;
     let mut cmd = Command::new(tool);
     cmd.args(["merge", "-sparse"]);
     for p in profraws {
@@ -4486,7 +4491,7 @@ pub fn export_profdata_to_lcov(
     let Some(first_bin) = binaries.first() else {
         return Err("at least one --binary path is required for llvm-cov export".to_owned());
     };
-    let tool = find_llvm_tool(&["llvm-cov", "llvm-cov-19", "llvm-cov-18"])
+    let tool = find_llvm_tool(&["llvm-cov-21", "llvm-cov", "llvm-cov-19", "llvm-cov-18"])
         .ok_or_else(|| "llvm-cov binary not found on host".to_owned())?;
     let mut cmd = Command::new(tool);
     cmd.args(["export", "-format=lcov", "-instr-profile"])
@@ -4511,7 +4516,12 @@ pub fn export_profdata_to_lcov(
 }
 
 fn find_llvm_tool(names: &[&str]) -> Option<PathBuf> {
-    let dirs = ["/usr/lib/llvm-19/bin", "/usr/lib/llvm-18/bin", "/usr/bin"];
+    let dirs = [
+        "/usr/lib/llvm-21/bin",
+        "/usr/lib/llvm-19/bin",
+        "/usr/lib/llvm-18/bin",
+        "/usr/bin",
+    ];
     for name in names {
         for dir in dirs {
             let candidate = Path::new(dir).join(name);

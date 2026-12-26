@@ -209,6 +209,7 @@ class RuntimeStagingTests(unittest.TestCase):
         machines = dict.fromkeys(STAGED_ELFS, 62)
         for iteration in range(2):
             result = oci_build.stage_runtime_context(self.context, "x86_64", headers=HEADERS)
+            self.assertEqual((self.context / "llvm21.sources").read_bytes(), (OCI_DIR / "llvm21.sources").read_bytes())
             self.assertEqual(result["elf_machines"], machines)
             prune = result["darling_rootfs_prune"]
             assert isinstance(prune, dict)
@@ -617,7 +618,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
 
     def test_receipt_names_the_image_that_compiled_the_files(self) -> None:
         staged = {"darling_rootfs_prune": {}, "elf_machines": {}, "binaries": {}}
-        for cross, expected in ((True, oci_build.CROSS_BUILDER_TAG), (False, "xsim-builder:24.04")):
+        for cross, expected in ((True, oci_build.CROSS_BUILDER_TAG), (False, "xsim-builder:24.04-llvm21")):
             with self.subTest(cross=cross), tempfile.TemporaryDirectory(prefix="xsim-receipt-") as tmp:
                 adapters = Path(tmp) / "context/xsim-adapters"
                 (adapters / "networking").mkdir(parents=True)
@@ -759,20 +760,25 @@ class BuildRuntimeImageTests(unittest.TestCase):
         runs = [line for line in lines if line.startswith("RUN ")]
         copies = [line for line in lines if line.startswith("COPY ")]
         self.assertEqual(len(runs), 1)
-        self.assertLess(lines.index(runs[0]), lines.index(copies[0]))
-        self.assertEqual(runtime.count("apt-get install"), 1)
+        self.assertLess(lines.index(copies[0]), lines.index(runs[0]))
+        self.assertLess(lines.index(runs[0]), lines.index(copies[1]))
+        self.assertEqual(runtime.count("apt-get install"), 2)
         # `simctl runtime add` asks an image without these for a catalog or for Xcode.
         for label in ('prepare="1"', 'catalog="2"', 'xcode="optional"'):
             self.assertIn(f"io.stackflip.xsim.{label}", runtime)
-        packages = runs[0].split("apt-get install -y --no-install-recommends")[1].split(";")[0].split()
+        packages = [
+            package
+            for install in runs[0].split("apt-get install -y --no-install-recommends")[1:]
+            for package in install.split(";")[0].split()
+        ]
         self.assertCountEqual(
             packages,
             [
                 "python3",
                 "python3-cryptography",
-                "clang-19",
-                "llvm-19",
-                "lld-19",
+                "clang-21",
+                "llvm-21",
+                "lld-21",
                 "fuse3",
                 "libfuse3-3",
                 "libbz2-1.0",
@@ -803,6 +809,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
         self.assertEqual(
             copies,
             [
+                "COPY llvm21.sources /tmp/llvm21.sources",
                 "COPY --chown=0:0 darling-rootfs/ /",
                 "COPY --chown=0:0 --chmod=4755 darling /usr/bin/darling",
                 "COPY --chown=0:0 apfs-fuse /usr/local/bin/apfs-fuse",
@@ -812,7 +819,15 @@ class BuildRuntimeImageTests(unittest.TestCase):
         )
         self.assertIn("find /usr/lib/python* -depth -type d -name __pycache__ -exec rm -rf {} +", runtime)
         builder = (OCI_DIR / "Builder.Containerfile").read_text()
+        source = (OCI_DIR / "llvm21.sources").read_text()
+        self.assertIn("Suites: llvm-toolchain-noble-21", source)
+        self.assertIn("Signed-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----", source)
+        self.assertIn("llvm-21-dev", builder)
         for recipe in (runtime, builder):
+            self.assertIn("COPY llvm21.sources /tmp/llvm21.sources", recipe)
+            self.assertIn('ENV PATH="/usr/lib/llvm-21/bin:${PATH}"', recipe)
+            for tool in ("clang-21", "lld-21", "llvm-21"):
+                self.assertIn(tool, recipe)
             self.assertIn('[ -z "${TARGETARCH:-}" ] || [ "${TARGETARCH}" = "$(dpkg --print-architecture)" ]', recipe)
             command = recipe.split("RUN ", 1)[1].split("\n\n", 1)[0]
             subprocess.run(["/bin/sh", "-n", "-c", command], check=True)
@@ -824,7 +839,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
         # Keep only the supervisor's standard library dependencies in the base
         # layer. Running compileall over the whole installation defeats pruning.
         prune = runtime.index("find /usr/lib/python*")
-        base = runtime[prune : runtime.index("COPY ")]
+        base = runtime[prune : runtime.index("COPY ", prune)]
         self.assertNotIn("compileall", base)
         self.assertIn("python3 -I -c", base)
         self.assertIn("pathlib.Path(plistlib.__cached__).is_file()", base)
@@ -905,6 +920,10 @@ class BuildRuntimeImageTests(unittest.TestCase):
             self.assertNotIn("xsim-opt-o2.cmake", script)
             darling_section = script.split("[2/3]")[1]
             self.assertIn("-DCMAKE_BUILD_TYPE=Release", darling_section)
+            self.assertEqual(script.count("-DCMAKE_C_COMPILER=clang-21"), 2)
+            self.assertEqual(script.count("-DCMAKE_CXX_COMPILER=clang++-21"), 2)
+            self.assertIn("-DLLVM_DIR=/usr/lib/llvm-21/lib/cmake/llvm", darling_section)
+            self.assertIn("-DCMAKE_ASM_COMPILER=clang-21", darling_section)
             self.assertIn("-DCOMPONENTS=cli;gui", script)
             self.assertIn("apfs-fuse", script)
 

@@ -16,7 +16,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-LD64_LLD = "/usr/lib/llvm-19/bin/ld64.lld"
+LD64_LLD = shutil.which("ld64.lld-21") or "/usr/lib/llvm-21/bin/ld64.lld"
 
 BANNED_SOURCE_SUFFIXES = frozenset({".S", ".s", ".dylib", ".so", ".o", ".a"})
 BINARY_HEADER_MAGICS = (
@@ -53,7 +53,7 @@ class ArchSpec:
 
     def macos_cflags(self) -> tuple[str, ...]:
         return (
-            "clang-19",
+            "clang-21",
             f"--target={self.macos_target}",
             "-std=c11",
             "-ffreestanding",
@@ -67,7 +67,7 @@ class ArchSpec:
 
     def sim_cflags(self) -> tuple[str, ...]:
         return (
-            "clang-19",
+            "clang-21",
             f"--target={self.ios_sim_target}",
             "-ffreestanding",
             "-O2",
@@ -118,8 +118,8 @@ def display_macho_arch(arch: ArchSpec, host_arch: ArchSpec) -> ArchSpec:
 def host_elf_command(host_arch: ArchSpec) -> tuple[str, ...]:
     """Return the compiler command for Linux programs that run beside Darling on `host_arch`."""
     if ARCH_SPECS.get(MACHINE_ARCHES.get(platform.machine(), "")) == host_arch:
-        return ("clang-19",)
-    return ("clang-19", f"--target={host_arch.elf_target}")
+        return ("clang-21",)
+    return ("clang-21", f"--target={host_arch.elf_target}")
 
 
 def sha256_file(path: Path) -> str:
@@ -232,7 +232,7 @@ def undefined_symbols(obj_paths: Iterable[Path]) -> list[str]:
     syms: set[str] = set()
     for obj in obj_paths:
         out = subprocess.check_output(
-            ["llvm-nm-19", "--undefined-only", "--just-symbol-name", str(obj)],
+            ["llvm-nm-21", "--undefined-only", "--just-symbol-name", str(obj)],
             text=True,
         )
         for line in out.splitlines():
@@ -265,7 +265,7 @@ def macho_slice(path: Path, arch: ArchSpec | None) -> bytes:
 def defined_globals(dylib: Path, arch: ArchSpec) -> set[str]:
     """Return the global Mach-O symbols that the `arch` image of a dylib defines."""
     out = subprocess.check_output(
-        ["llvm-nm-19", f"--arch={arch.macho_arch}", "--defined-only", "-g", "--just-symbol-name", str(dylib)],
+        ["llvm-nm-21", f"--arch={arch.macho_arch}", "--defined-only", "-g", "--just-symbol-name", str(dylib)],
         text=True,
     )
     return {line.strip() for line in out.splitlines() if line.strip()}
@@ -697,7 +697,7 @@ def build_section_c_display_and_metal(
         obj = sec_work / f"{name}.o"
         run_checked(
             [
-                "clang-19",
+                "clang-21",
                 f"--target={target_arch.macos_target}",
                 "-ffreestanding",
                 "-O2",
@@ -1088,7 +1088,7 @@ def build_section_d_dyld_cache_tools(
     redir_obj = sec_work / "redirect_host_libs.o"
     run_checked(
         [
-            "clang-19",
+            "clang-21",
             f"--target={host_arch.macos_target}",
             "-std=c11",
             "-O2",
@@ -1138,7 +1138,7 @@ def build_section_d_dyld_cache_tools(
     sqlite_obj = sec_work / "sqlite3.o"
     run_checked(
         [
-            "clang-19",
+            "clang-21",
             f"--target={host_arch.macos_target}",
             "-O2",
             "-fPIC",
@@ -1244,7 +1244,7 @@ def build_section_d_dyld_cache_tools(
         obj_path = sec_work / f"{lib_name}.o"
         run_checked(
             [
-                "clang-19",
+                "clang-21",
                 f"--target={arch.macos_target}",
                 "-O2",
                 "-ffreestanding",
@@ -1490,7 +1490,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    clang_res_inc = subprocess.check_output(["clang-19", "-print-resource-dir"], text=True).strip()
+    clang_res_inc = subprocess.check_output(["clang-21", "-print-resource-dir"], text=True).strip()
 
     built: dict[str, Path] = {}
     built.update(
