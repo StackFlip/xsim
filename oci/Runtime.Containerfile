@@ -8,6 +8,7 @@ COPY llvm21.sources /tmp/llvm21.sources
 # Ubuntu 24.04 normally ships an ubuntu account at 1000:1000.
 # After pruning, cache only the boot supervisor's standard library imports.
 # The runtime user cannot populate /usr/lib on the first launch.
+# Darling's loader looks for translations of the ARM64 cache in arm64-shared-cache.
 RUN set -eu; \
     [ -z "${TARGETARCH:-}" ] || [ "${TARGETARCH}" = "$(dpkg --print-architecture)" ]; \
     apt-get update; \
@@ -40,6 +41,8 @@ RUN set -eu; \
     fi; \
     mkdir -p -m 0755 /run/xsim /ios-mount /var/lib/xsim/prefix /usr/local/libexec/xsim; \
     chown 1000:1000 /run/xsim /ios-mount /var/lib/xsim/prefix; \
+    mkdir -p /usr/libexec/darling; \
+    ln -s /var/lib/xsim/dyld-cache /usr/libexec/darling/arm64-shared-cache; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \
         /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
         /usr/lib/python*/test /usr/lib/python*/idlelib /usr/lib/python*/tkinter \
