@@ -1220,7 +1220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[xsim-boot] warning: staging timezone {host_tz!r} failed: {exc}", file=sys.stderr, flush=True)
         _readiness.stage_host_libraries(
             prefix,
-            prepared_dir / "overlay/usr/lib/system/libsystem_sim_kernel.dylib",
+            Path(CONTAINER_OVERLAY_MOUNT) / "usr/lib/system/libsystem_sim_kernel.dylib",
             (manifest.get("dyld_cache") or {}).get("host_libraries") or {},
         )
         return accounts_updated
