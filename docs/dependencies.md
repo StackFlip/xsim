@@ -45,7 +45,7 @@ image. Review the policy before changing either version.
 
 | Dependency | Version / Rev | Why |
 | --- | --- | --- |
-| `metal2vulkan` + `metal2vulkan-runtime` | git rev `d8735b75f08b42544c610bf86999dafd00c3c54d` | Metal-on-Vulkan translation inside isolated `xsim-gpud` process over Unix domain socket + `dma-buf`/`memfd` FD IPC (`ADR-0001`). |
+| `metal2vulkan` + `metal2vulkan-runtime` | git rev `036d836906fa7a4669e1c35135c76b3c6ad47a84` | Metal-on-Vulkan translation inside isolated `xsim-gpud` process over Unix domain socket + `dma-buf`/`memfd` FD IPC (`ADR-0001`). |
 | `ash` | `0.38` (`std`) | Vulkan 1.3 command buffer submission & `dma-buf` memory export inside `xsim-gpud`. |
 
 ## Technical References

@@ -28,15 +28,17 @@ use crate::display::{DisplayRouter, export_presented_dmabuf_since};
 use crate::protocol::{
     FLAG_ASYNC_SHMEM_WRITEBACK, FLAG_HAS_DMABUF_FD, FLAG_HAS_SHMEM_FD, FLAG_INLINE_BYTES,
     FLAG_SYNC_TO_SHMEM, MAX_INLINE_BYTES, MAX_RESP_PAYLOAD, MmapReadOnly, MvhReq, MvhResp,
-    OP_BIND_DEVICE_ENDPOINT, OP_COMPUTE_INFO, OP_DELETE_OBJECT, OP_GET_BYTES,
-    OP_GET_PRESENTED_DMABUF, OP_HEAP_SIZE_AND_ALIGN, OP_HEAP_USAGE, OP_LISTEN_EVENTS,
-    OP_MAKE_ALIASABLE, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE, OP_NEW_COMPUTE_PIPELINE,
-    OP_NEW_DEPTH_STENCIL, OP_NEW_EVENT, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_HEAP, OP_NEW_IN_HEAP,
-    OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE, OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW,
-    OP_NEW_TEXTURE_VIEW_EX, OP_NOTIFY_EVENT, OP_PING, OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE,
-    OP_RELEASE_IOSURFACE, OP_RELEASE_PROCESS, OP_REPLACE_REGION, OP_SET_CLIENT_SCOPE,
-    OP_SET_EVENT_VALUE, OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER, OP_SYNC_BUFFERS_BATCH,
-    OP_TEXTURE_ALIGNMENT, OP_UNBIND_DEVICE_ENDPOINT, recv_req_into, send_resp, send_resp_with_fd,
+    OP_BIND_DEVICE_ENDPOINT, OP_COMPUTE_INFO, OP_CONSTANT_DATA_OFFSET, OP_DELETE_OBJECT,
+    OP_GET_BYTES, OP_GET_PRESENTED_DMABUF, OP_GPU_ADDRESS, OP_GPU_RESOURCE_ID,
+    OP_HEAP_SIZE_AND_ALIGN, OP_HEAP_USAGE, OP_LISTEN_EVENTS, OP_MAKE_ALIASABLE,
+    OP_NEW_ARGUMENT_ENCODER, OP_NEW_ARGUMENT_LAYOUT, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE,
+    OP_NEW_COMPUTE_PIPELINE, OP_NEW_DEPTH_STENCIL, OP_NEW_EVENT, OP_NEW_FENCE, OP_NEW_FUNCTION,
+    OP_NEW_HEAP, OP_NEW_IN_HEAP, OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE, OP_NEW_SAMPLER,
+    OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW, OP_NEW_TEXTURE_VIEW_EX, OP_NOTIFY_EVENT, OP_PING,
+    OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE, OP_RELEASE_IOSURFACE, OP_RELEASE_PROCESS,
+    OP_REPLACE_REGION, OP_SET_ARGUMENTS, OP_SET_CLIENT_SCOPE, OP_SET_EVENT_VALUE,
+    OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER, OP_SYNC_BUFFERS_BATCH, OP_TEXTURE_ALIGNMENT,
+    OP_UNBIND_DEVICE_ENDPOINT, recv_req_into, send_resp, send_resp_with_fd,
 };
 use crate::wire::{slice_checked, u16_le, u32_le, u64_le, u64_to_u32, usize_to_u32};
 
@@ -263,6 +265,12 @@ fn op_name(op: u32) -> &'static str {
         OP_HEAP_USAGE => "OP_HEAP_USAGE",
         OP_NEW_IN_HEAP => "OP_NEW_IN_HEAP",
         OP_MAKE_ALIASABLE => "OP_MAKE_ALIASABLE",
+        OP_NEW_ARGUMENT_ENCODER => "OP_NEW_ARGUMENT_ENCODER",
+        OP_NEW_ARGUMENT_LAYOUT => "OP_NEW_ARGUMENT_LAYOUT",
+        OP_SET_ARGUMENTS => "OP_SET_ARGUMENTS",
+        OP_CONSTANT_DATA_OFFSET => "OP_CONSTANT_DATA_OFFSET",
+        OP_GPU_ADDRESS => "OP_GPU_ADDRESS",
+        OP_GPU_RESOURCE_ID => "OP_GPU_RESOURCE_ID",
         _ => "UNKNOWN",
     }
 }
@@ -1005,6 +1013,12 @@ fn dispatch_simple_request(
         | OP_HEAP_USAGE
         | OP_NEW_IN_HEAP
         | OP_MAKE_ALIASABLE => ok_or_err(req, dispatch_heap_op(host, req, payload)),
+        OP_NEW_ARGUMENT_ENCODER
+        | OP_NEW_ARGUMENT_LAYOUT
+        | OP_SET_ARGUMENTS
+        | OP_CONSTANT_DATA_OFFSET
+        | OP_GPU_ADDRESS
+        | OP_GPU_RESOURCE_ID => ok_or_err(req, dispatch_argument_op(host, req, payload)),
         OP_NEW_EVENT | OP_SET_EVENT_VALUE | OP_NOTIFY_EVENT => {
             ok_or_err(req, dispatch_event_op(host, req))
         }
@@ -1132,6 +1146,38 @@ fn dispatch_heap_op(
             (0, 0)
         }
         other => return Err(format!("unexpected heap op {other}")),
+    };
+    Ok((MvhResp::ok(value0, value1), Vec::new()))
+}
+
+fn dispatch_argument_op(
+    host: &VulkanHost,
+    req: &MvhReq,
+    payload: &[u8],
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let pref = req.process_ref;
+    let object_ref = u64_to_u32(req.arg0, "object_ref")?;
+    let (value0, value1) = match req.op {
+        OP_NEW_ARGUMENT_LAYOUT => (host.new_argument_layout(pref, payload)?.into(), 0),
+        OP_NEW_ARGUMENT_ENCODER => {
+            let (made, length, alignment) = host.new_argument_encoder(pref, object_ref)?;
+            let length = u64_to_u32(length, "encoded length")?;
+            (made.into(), u64::from(length) | (alignment << 32))
+        }
+        OP_SET_ARGUMENTS => {
+            host.set_arguments(pref, object_ref, payload)?;
+            (0, 0)
+        }
+        OP_CONSTANT_DATA_OFFSET => {
+            let buffer_ref = u64_to_u32(req.arg1, "buffer_ref")?;
+            (
+                host.constant_data_offset(pref, object_ref, buffer_ref, req.arg2)?,
+                0,
+            )
+        }
+        OP_GPU_ADDRESS => (host.gpu_address(pref, object_ref)?, 0),
+        OP_GPU_RESOURCE_ID => (host.gpu_resource_id(pref, object_ref)?, 0),
+        other => return Err(format!("unexpected argument op {other}")),
     };
     Ok((MvhResp::ok(value0, value1), Vec::new()))
 }

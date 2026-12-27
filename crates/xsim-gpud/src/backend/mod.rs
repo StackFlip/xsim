@@ -1,5 +1,6 @@
 //! Host Vulkan device ownership, physical device scoring, and async queue execution.
 
+mod arguments;
 mod decode;
 pub(crate) mod events;
 mod finisher;
@@ -26,6 +27,7 @@ use metal2vulkan_runtime::{
     TextureUsage,
 };
 
+pub(crate) use arguments::ProcessArguments;
 pub(crate) use finisher::PipelineFinisher;
 pub(crate) use heaps::{ProcessHeaps, texel_bytes};
 #[cfg(test)]
@@ -1271,7 +1273,10 @@ impl VulkanHost {
             ));
         }
         let import_len = mapped_len.max(length);
-        match prep.device.import_dma_buf(fd, import_len, None) {
+        match prep
+            .device
+            .import_dma_buf((fd, import_len), import_len, None)
+        {
             Ok((block, _mem_type)) => {
                 prep.import_metrics
                     .dmabuf_direct_imports
@@ -1325,7 +1330,10 @@ impl VulkanHost {
         else {
             return Ok(None);
         };
-        match prep.device.import_dma_buf(dmabuf_fd, import_len, None) {
+        match prep
+            .device
+            .import_dma_buf((dmabuf_fd, import_len), import_len, None)
+        {
             Ok((block, _mem_type)) => {
                 prep.import_metrics
                     .udmabuf_promoted_imports
@@ -2234,7 +2242,11 @@ impl VulkanHost {
             }) else {
                 continue;
             };
-            if !is_shared_shmem || len == 0 || len > MAX_RENAME_BUFFER_BYTES {
+            if !is_shared_shmem
+                || len == 0
+                || len > MAX_RENAME_BUFFER_BYTES
+                || proc.arguments.is_addressed(buf_ref)
+            {
                 stall_refs.push(buf_ref);
                 continue;
             }
@@ -3625,6 +3637,9 @@ fn dispatch_delete_op(
     if let (1000 | 1001, Some(resource)) = (delete_op, obj_id) {
         proc.heaps.free_part(resource);
     }
+    if let (1000, Some(buffer)) = (delete_op, obj_id) {
+        proc.arguments.forget_buffer(buffer);
+    }
     match delete_op {
         1000 => {
             let (removed, quota) = delete_buffer_deferred(proc, obj_id, cbs_to_drain, deferred);
@@ -3680,7 +3695,11 @@ fn dispatch_delete_op(
             None,
             ResourceQuota::None,
         )),
-        1010 | 1011 => Ok((false, None, ResourceQuota::None)),
+        1010 | 1011 => Ok((
+            obj_id.is_some_and(|id| proc.arguments.remove(delete_op == 1010, id)),
+            None,
+            ResourceQuota::None,
+        )),
         _ => Err(format!("invalid delete_op {delete_op}")),
     }
 }
