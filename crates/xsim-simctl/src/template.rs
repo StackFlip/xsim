@@ -338,6 +338,44 @@ fn scoped_data(
     (meta.engine.as_deref() == Some(engine.as_str())).then(|| dir.join("data"))
 }
 
+/// The runtime with another iPhone model that has a template for this engine.
+///
+/// iOS adapts the data at the next start: an iPhone 17 Pro and an iPhone SE started from the data of an iPhone 17e
+/// had their own layout and settings.
+fn other_iphone(
+    paths: &XsimPaths,
+    runtime: &DiscoveredRuntime,
+    engine: ContainerEngine,
+) -> Option<DiscoveredRuntime> {
+    const IPHONE: &str = "com.apple.CoreSimulator.SimDeviceType.iPhone-";
+    if !runtime.device_type_identifier.starts_with(IPHONE) {
+        return None;
+    }
+    let mut models: Vec<String> = fs::read_dir(templates_root(paths))
+        .ok()?
+        .flatten()
+        .filter_map(|entry| load_template_meta(&entry.path()))
+        .map(|meta| meta.device_type_identifier)
+        .filter(|model| model.starts_with(IPHONE))
+        .collect();
+    models.sort();
+    models.into_iter().find_map(|model| {
+        let mut other = runtime.clone();
+        other.device_type_identifier = model;
+        scoped_data(paths, &other, engine).map(|_| other)
+    })
+}
+
+/// Whether a new device starts from a template, its own model's or another iPhone's.
+pub(crate) fn has_template_for_new_device(
+    paths: &XsimPaths,
+    runtime: &DiscoveredRuntime,
+    engine: ContainerEngine,
+) -> bool {
+    find_matching_template_for_engine(paths, runtime, engine).is_some()
+        || other_iphone(paths, runtime, engine).is_some()
+}
+
 /// Prefer the engine's tree. A legacy tree must also be readable by the caller.
 #[must_use]
 pub fn find_matching_template_for_engine(
@@ -418,11 +456,18 @@ pub(crate) fn lock_matching_template(
     }
     drop(guard);
     let legacy = template_key(rt, device);
-    if !root.join(&legacy).is_dir() {
-        return Ok(None);
+    if root.join(&legacy).is_dir() {
+        let guard = lock_template(&root, &legacy, LockMode::Shared)?;
+        if let Some(data) = legacy_data(paths, runtime, engine) {
+            return Ok(Some((data, guard)));
+        }
     }
-    let guard = lock_template(&root, &legacy, LockMode::Shared)?;
-    Ok(legacy_data(paths, runtime, engine).map(|data| (data, guard)))
+    let Some(other) = other_iphone(paths, runtime, engine) else {
+        return Ok(None);
+    };
+    let key = template_key_for_engine(rt, &other.device_type_identifier, engine);
+    let guard = lock_template(&root, &key, LockMode::Shared)?;
+    Ok(scoped_data(paths, &other, engine).map(|data| (data, guard)))
 }
 
 /// Retry a create-time miss once under the boot lease. Never merge a clone
@@ -621,6 +666,10 @@ pub(crate) fn auto_capture(
     let key = template_key_for_engine(&dev.runtime_identifier, &dev.device_type_identifier, engine);
     let layout = device_layout(paths, &dev.udid);
     if !ready_for_auto_capture(&layout) {
+        return Ok(None);
+    }
+    // One clean tree serves every iPhone. A later device may carry changed settings.
+    if runtime.is_some_and(|rt| other_iphone(paths, rt, engine).is_some()) {
         return Ok(None);
     }
     // Auto-capture is opportunistic. Never queue behind another publisher or clone.
@@ -1275,6 +1324,58 @@ mod tests {
         fs::remove_file(&layout.session_json).unwrap();
         assert!(capture().unwrap().is_some());
         assert!(live.join("data").is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn another_iphone_starts_from_the_same_template() {
+        use ContainerEngine::{Docker, Podman};
+        let (root, paths, dev) = migrated_device();
+        let model = |name: &str, sha: &str| {
+            let mut rt = test_runtime(&root, Some(sha));
+            rt.device_type_identifier = format!("com.apple.CoreSimulator.SimDeviceType.{name}");
+            rt
+        };
+        let lookup = |rt: &DiscoveredRuntime, engine| {
+            let locked = lock_matching_template(&paths, rt, engine).unwrap();
+            let data = locked.map(|(data, _guard)| data);
+            assert_eq!(
+                data.is_some(),
+                has_template_for_new_device(&paths, rt, engine)
+            );
+            data
+        };
+        let pro = model("iPhone-17-Pro", "sha-one");
+        assert_eq!(lookup(&pro, Docker), None);
+        let shared = capture_template(&paths, Docker, &dev, Some("sha-one".to_owned())).unwrap();
+        assert_eq!(lookup(&pro, Docker), Some(shared.data_dir));
+        assert_eq!(lookup(&pro, Podman), None);
+        assert_eq!(lookup(&model("iPhone-17-Pro", "sha-two"), Docker), None);
+        assert_eq!(
+            lookup(&model("iPad-Air-11-inch-M3", "sha-one"), Docker),
+            None
+        );
+
+        // A started device of another model leaves the shared copy alone, but its owner can still make one.
+        let layout = device_layout(&paths, &dev.udid);
+        fs::create_dir_all(&layout.session_dir).unwrap();
+        fs::write(layout.session_dir.join("home-ready"), b"").unwrap();
+        fs::write(
+            layout.session_dir.join("boot-phases.json"),
+            r#"{"boot_profile":"full","phases_ms":{"deferred_rc":0},"deferred_jobs":[]}"#,
+        )
+        .unwrap();
+        let mut other = dev;
+        other
+            .device_type_identifier
+            .clone_from(&pro.device_type_identifier);
+        let auto = |rt| {
+            maybe_auto_capture_template(&paths, Docker, &other, Some(rt), &BTreeMap::new()).unwrap()
+        };
+        assert_eq!(auto(&pro), None);
+        assert!(auto(&model("iPhone-17-Pro", "sha-two")).is_some());
+        let own = capture_template(&paths, Docker, &other, Some("sha-one".to_owned())).unwrap();
+        assert_eq!(lookup(&pro, Docker), Some(own.data_dir));
         fs::remove_dir_all(root).unwrap();
     }
 

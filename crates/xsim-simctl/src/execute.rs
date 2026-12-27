@@ -529,7 +529,7 @@ fn create_device_data(
     Ok(())
 }
 
-fn exec_create(
+pub(crate) fn exec_create(
     ctx: &SimctlContext,
     name: &str,
     device_type: &str,
@@ -641,7 +641,7 @@ fn reap_delete_tombstones(ctx: &SimctlContext) -> String {
     )
 }
 
-fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
+pub(crate) fn exec_delete(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
     let warnings = reap_delete_tombstones(ctx);
     delete_devices(ctx, target).with_warnings(&warnings)
 }
@@ -1341,7 +1341,7 @@ fn bounded_prewarm_final_check(serve_sock: &Path) {
     }
 }
 
-fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
+pub(crate) fn exec_prewarm(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
     let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -1504,7 +1504,7 @@ fn shutdown_all_devices(ctx: &SimctlContext, state: &LoadedState, standby: bool)
     outcome
 }
 
-fn exec_shutdown(ctx: &SimctlContext, selector: &str, standby: bool) -> SimctlOutcome {
+pub(crate) fn exec_shutdown(ctx: &SimctlContext, selector: &str, standby: bool) -> SimctlOutcome {
     let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),

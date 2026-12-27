@@ -32,6 +32,9 @@ xsim simctl runtime add "$DMG"
 xsim simctl list runtimes --json
 ```
 
+At the end, `xsim` starts one device to make the first start of new devices faster.
+See [Boot and readiness](configuration.md#boot-and-readiness) for how to switch that off.
+
 To supply an existing pair, add `--catalog-dir "$CATALOG"` or set
 `XSIM_CATALOG_DIR`. The flag takes precedence. Invalid inputs fail preparation
 without falling back to generation.

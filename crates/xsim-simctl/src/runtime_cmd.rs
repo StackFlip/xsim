@@ -301,12 +301,18 @@ fn exec_runtime_add(
         &mut emit,
     );
     match res {
-        Ok(staged) => SimctlOutcome {
-            exit_code: EXIT_OK,
-            stdout: format!("{}\n", staged.runtime_identifier),
-            stderr: buffered_stderr,
-            raw_stdout: None,
-        },
+        Ok(staged) => {
+            let added = discover_prepared_runtimes(&ctx.paths.runtimes_dir).unwrap_or_default();
+            if let Some(runtime) = added.iter().find(|rt| rt.prepared_dir == staged.dest_dir) {
+                crate::first_start::prepare(ctx, runtime, &mut emit);
+            }
+            SimctlOutcome {
+                exit_code: EXIT_OK,
+                stdout: format!("{}\n", staged.runtime_identifier),
+                stderr: buffered_stderr,
+                raw_stdout: None,
+            }
+        }
         Err(err) => SimctlOutcome {
             exit_code: 1,
             stdout: String::new(),
@@ -402,6 +408,13 @@ pub fn refresh_outdated_runtimes(
         refresh_runtime(&input, on_progress)
             .map_err(|err| format!("refresh {}: {err}", runtime.runtime_identifier))?;
         refreshed.push(runtime.runtime_identifier.clone());
+        let current = discover_prepared_runtimes(&ctx.paths.runtimes_dir)?;
+        if let Some(current) = current
+            .iter()
+            .find(|rt| rt.prepared_dir == runtime.prepared_dir)
+        {
+            crate::first_start::prepare(ctx, current, on_progress);
+        }
     }
     Ok(refreshed)
 }
@@ -701,6 +714,42 @@ mod tests {
         assert!(planned.stdout.contains("iOS-26-5"), "{}", planned.stderr);
         assert!(ctx.paths.runtimes_dir.join("ios/26.5").exists());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn adding_a_runtime_succeeds_when_the_first_start_fails_and_leaves_no_device() {
+        for (case, setting) in [
+            ("first-start", None),
+            ("no-auto", Some("XSIM_DISABLE_AUTO_TEMPLATE")),
+            ("no-golden", Some("XSIM_DISABLE_GOLDEN_TEMPLATE")),
+        ] {
+            let root = fresh_dir(case);
+            let src = root.join("prepared-src");
+            seed_prepared_src(&src, &root.join("coresim"));
+            // The empty PATH of this context has no container engine, so the device cannot start.
+            let mut ctx = test_ctx(&root);
+            if let Some(name) = setting {
+                ctx.env_vars.insert(name.to_owned(), "1".to_owned());
+            }
+            let command = vecs(&["runtime", "add", &src.display().to_string()]);
+            let added = execute_simctl(&parse_simctl_args(&command).unwrap(), &ctx);
+            assert_eq!(added.exit_code, EXIT_OK, "{}", added.stderr);
+            let tried = setting.is_none();
+            for text in [
+                "Starting one iPhone",
+                "The runtime is ready, but this start failed",
+            ] {
+                assert_eq!(
+                    added.stderr.contains(text),
+                    tried,
+                    "{case}: {}",
+                    added.stderr
+                );
+            }
+            let set = crate::store::load_device_set(&ctx.paths).unwrap();
+            assert_eq!(set.devices, Vec::new(), "{case}");
+            fs::remove_dir_all(&root).unwrap();
+        }
     }
 
     #[test]

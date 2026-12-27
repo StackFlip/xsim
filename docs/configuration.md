@@ -196,15 +196,21 @@ template capture still requires the migration plist.
 | `XSIM_BOOTSTATUS_TIMEOUT_SECS` | Positive integer seconds for the status checks. Falls back to `XSIM_BOOT_TIMEOUT_SECS`, then 120 (`DEFAULT_BOOTSTATUS_TIMEOUT_SECS`). Invalid nonempty values produce a warning. |
 | `XSIM_PREWARM_SETTLE_SECS` | Positive integer seconds to wait for Home. Fresh devices get 180 (`PREWARM_FRESH_SECS`), migrated devices 60 (`PREWARM_MIGRATED_SECS`). Prewarm then allows up to 12 s (`PREWARM_DEFERRED_MAX`) for deferred jobs. |
 | `XSIM_DEFERRED_TIMEOUT_SECS` | Guest bootstrap timeout in seconds, default 120. Accepts positive fractional or whole seconds up to 2147483. A timeout records exit code 124. |
-| `XSIM_DISABLE_AUTO_TEMPLATE` | Set to `1` to skip automatic golden template capture. |
+| `XSIM_DISABLE_AUTO_TEMPLATE` | Set to `1` to skip automatic golden template capture, also the start of one device after `runtime add` or a refresh. |
 | `XSIM_DISABLE_GOLDEN_TEMPLATE` | Set to `1` to skip automatic seeding and capture. Both template switches also accept `true`, `yes` or `on` and default to off. |
 | `XSIM_HOST_TZ` | IANA name such as `Europe/Paris`. A device preset can supply the zone if unset. Otherwise detection tries `TZ`, `/etc/localtime` and `/etc/timezone`, then UTC. |
 
-For a batch of new devices, let one clean device finish migration and Home
-startup before installing apps. Run `xsim simctl prewarm "$udid"` on that
-shut-down device and then `xsim simctl shutdown "$udid"` to allow automatic
-capture. Check `xsim simctl template list` for a matching runtime, device type
-and engine. The first migration still runs when no matching template exists.
+After `simctl runtime add` and `setup --refresh-runtimes`, `xsim` starts one device
+of the runtime's default model if no template matches. It keeps the data as the
+template and deletes the device. This takes about a minute. New devices of every
+iPhone model are then ready after 14 to 22 seconds instead of about 50. A failure is
+reported and does not affect the runtime. A template of the same model comes first.
+
+Without that start, the first clean shutdown of a settled device without user apps
+makes the template. `xsim simctl prewarm "$udid"` followed by
+`xsim simctl shutdown "$udid"` does it on purpose. Check `xsim simctl template list`
+for a matching runtime and engine. To give one model its own template, run
+`xsim simctl template capture "$udid"`.
 
 `create` clones a matching template with copy-on-write where supported. An
 empty device created before capture checks again at first boot. Setting a

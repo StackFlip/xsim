@@ -12,6 +12,7 @@ mod device_types;
 pub mod diagnose;
 pub mod execute;
 pub mod extra_cmds;
+mod first_start;
 pub mod gdb_stub;
 mod icon_cache;
 mod install_archive;
