@@ -1784,12 +1784,12 @@ mod tests {
 
     fn expo_service() -> DiscoveredService {
         DiscoveredService {
-            name: "MedMate".to_owned(),
+            name: "Harbour".to_owned(),
             regtype: "_expo._tcp.".to_owned(),
             domain: "local.".to_owned(),
             hosttarget: "xdev-192-168-10-210.local.".to_owned(),
             port: 8081,
-            txt_rdata: parse_avahi_txt_rdata("\"slug=medmate-mobile\" \"name=MedMate\\032App\""),
+            txt_rdata: parse_avahi_txt_rdata("\"slug=harbour-mobile\" \"name=Harbour\\032App\""),
         }
     }
 
@@ -2009,18 +2009,18 @@ mod tests {
     #[test]
     fn parses_avahi_lines_with_escapes_and_prefers_resolved_ipv4() {
         let sample = "\
-+;veth1;IPv6;MedMate;_expo._tcp;local\n\
-=;veth1;IPv6;MedMate;_expo._tcp;local;xdev.local;192.168.10.210;8081;\"name=Med\\032Mate\"\n\
-=;lo;IPv4;MedMate;_expo._tcp;local;xdev.local;127.0.0.1;8081;\"slug=medmate\" \"name=Med\\032Mate\"\n";
++;veth1;IPv6;Harbour;_expo._tcp;local\n\
+=;veth1;IPv6;Harbour;_expo._tcp;local;xdev.local;192.168.10.210;8081;\"name=Harbour\\032App\"\n\
+=;lo;IPv4;Harbour;_expo._tcp;local;xdev.local;127.0.0.1;8081;\"slug=harbour\" \"name=Harbour\\032App\"\n";
         let items = parse_avahi_output(sample);
         assert_eq!(items.len(), 1);
         let svc = &items[0];
-        assert_eq!(svc.name, "MedMate");
+        assert_eq!(svc.name, "Harbour");
         assert_eq!(svc.regtype, "_expo._tcp.");
         assert_eq!(svc.domain, "local.");
         assert_eq!(svc.hosttarget, "xdev.local.");
         assert_eq!(svc.port, 8081);
-        assert!(svc.txt_rdata.windows(13).any(|w| w == b"name=Med Mate"));
+        assert!(svc.txt_rdata.windows(16).any(|w| w == b"name=Harbour App"));
     }
 
     #[test]
@@ -2118,7 +2118,7 @@ mod tests {
         assert_eq!(read_be_u32(&body, &mut off).unwrap(), FLAG_ADD);
         let _ifidx = read_be_u32(&body, &mut off).unwrap();
         assert_eq!(read_be_u32(&body, &mut off).unwrap(), 0);
-        assert_eq!(parse_cstr(&body, &mut off).unwrap(), "MedMate");
+        assert_eq!(parse_cstr(&body, &mut off).unwrap(), "Harbour");
         assert_eq!(parse_cstr(&body, &mut off).unwrap(), "_expo._tcp.");
         assert_eq!(parse_cstr(&body, &mut off).unwrap(), "local.");
 
@@ -2145,7 +2145,7 @@ mod tests {
         let mut ack = [0_u8; 4];
 
         let mut res_body = vec![0_u8; 8];
-        push_cstr(&mut res_body, "MedMate");
+        push_cstr(&mut res_body, "Harbour");
         push_cstr(&mut res_body, "_expo._tcp");
         push_cstr(&mut res_body, "local.");
         client
@@ -2159,7 +2159,7 @@ mod tests {
         let mut roff = 12_usize;
         assert_eq!(
             parse_cstr(&rbody, &mut roff).unwrap(),
-            "MedMate._expo._tcp.local."
+            "Harbour._expo._tcp.local."
         );
         assert_eq!(
             parse_cstr(&rbody, &mut roff).unwrap(),
@@ -2170,14 +2170,14 @@ mod tests {
         assert!(
             rbody[roff..roff + txt_len]
                 .windows(19)
-                .any(|w| w == b"slug=medmate-mobile")
+                .any(|w| w == b"slug=harbour-mobile")
         );
 
         for (rrtype, expect_min_len) in [(RRTYPE_SRV, 7), (RRTYPE_TXT, 5), (RRTYPE_PTR, 10)] {
             let qname = if rrtype == RRTYPE_PTR {
                 "_services._dns-sd._udp.local."
             } else {
-                "MedMate._expo._tcp.local."
+                "Harbour._expo._tcp.local."
             };
             let mut qbody = vec![0_u8; 8];
             push_cstr(&mut qbody, qname);
@@ -2275,7 +2275,7 @@ mod tests {
         client.set_nonblocking(true).unwrap();
         let conn = MdnsConn::new(server, Arc::new(AtomicBool::new(false)));
         let backend = MockBackend::default();
-        let name = "MedMate._expo._tcp.local.";
+        let name = "Harbour._expo._tcp.local.";
         let initial = backend.query_record(name, RRTYPE_TXT, RRCLASS_IN);
         let mut service = expo_service();
         let old = service.txt_rdata.clone();
