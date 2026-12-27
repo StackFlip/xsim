@@ -3077,12 +3077,14 @@ fn live_hardware_host_imported_submit_drains_synchronously_and_delete_drains_rea
 
     {
         let proc = &mut *handle.lock().unwrap();
-        push_test_in_flight_buffers(proc, queue_ref, vec![buf_ref], vec![], true);
+        push_test_in_flight_buffers(proc, queue_ref, vec![buf_ref], vec![], false);
     }
     let del_plan = host
         .prepare_delete_object(pref, 1000, u64::from(buf_ref))
         .expect("prepare delete");
     assert_eq!(del_plan.cbs_to_drain.len(), 1);
+    // Committed only now: the GPU could finish an empty buffer before the delete looks for it.
+    del_plan.cbs_to_drain[0].commit().expect("commit");
     VulkanHost::drain_cbs(&del_plan.cbs_to_drain).expect("drain reader cbs");
     host.apply_deferred_releases_sync(del_plan.deferred);
     assert!(del_plan.removed);
