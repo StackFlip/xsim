@@ -85,6 +85,11 @@ extern void *dispatch_group_create(void);
 extern void dispatch_group_enter(void *);
 extern void dispatch_group_leave(void *);
 extern long dispatch_group_wait(void *, uint64_t);
+extern void *dispatch_semaphore_create(long);
+extern long dispatch_semaphore_signal(void *);
+extern long dispatch_semaphore_wait(void *, uint64_t);
+extern uint64_t dispatch_time(uint64_t, int64_t);
+extern void dispatch_release(void *);
 extern void *dlsym(void *, const char *);
 #define DARWIN_RTLD_DEFAULT ((void *)(intptr_t)-2)
 
@@ -173,6 +178,7 @@ struct ProcessPeers {
     uint64_t process_ref;
     uint32_t active_peers;
     struct Peer *main_peer;
+    int listens_to_events;
 };
 
 struct TrackedBuffer {
@@ -1736,6 +1742,7 @@ static int retain_process_peer(uint64_t pref)
     tracked_processes[empty_idx].process_ref = pref;
     tracked_processes[empty_idx].active_peers = 1u;
     tracked_processes[empty_idx].main_peer = 0;
+    tracked_processes[empty_idx].listens_to_events = 0;
     os_unfair_lock_unlock(&g_metal_lock);
     return 0;
 }
@@ -2525,6 +2532,160 @@ static void handle_vulkan_new_function(struct Peer *peer, uint64_t seq,
     }
 }
 
+/* Tells an app that an event reached a value it asked for. */
+#define EVENT_REACHED_MESSAGE 16u
+/* An app may signal the event that its own earlier work waits for, so a wait for that work must end. */
+#define EVENT_TURN_NS 100000000LL
+
+struct EventListener {
+    int fd;
+    xpc_connection_t connection;
+    struct ClientLane *lane;
+    dispatch_queue_t queue;
+};
+
+struct EventTurn {
+    dispatch_queue_t writebacks;
+    void *done;
+    uint32_t refs;
+};
+
+static void release_event_turn(struct EventTurn *turn)
+{
+    if (__atomic_sub_fetch(&turn->refs, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+    dispatch_release(turn->done);
+    free(turn);
+}
+
+static void event_turn_after_writebacks(void *ctx)
+{
+    struct EventTurn *turn = ctx;
+    dispatch_semaphore_signal(turn->done);
+    release_event_turn(turn);
+}
+
+static void event_turn_after_submits(void *ctx)
+{
+    struct EventTurn *turn = ctx;
+    dispatch_async_f(turn->writebacks, turn, event_turn_after_writebacks);
+}
+
+/* The app may read a buffer as soon as it hears of the signal that follows the work on it. Let the
+ * submissions that already arrived copy their results back first. */
+static void wait_for_event_turn(struct ClientLane *lane)
+{
+    if (!lane || !lane->queue || !lane->writeback_queue) return;
+    struct EventTurn *turn = calloc(1, sizeof(*turn));
+    if (!turn) return;
+    turn->writebacks = lane->writeback_queue;
+    turn->done = dispatch_semaphore_create(0);
+    turn->refs = 2u;
+    dispatch_async_f(lane->queue, turn, event_turn_after_submits);
+    dispatch_semaphore_wait(turn->done, dispatch_time(0, EVENT_TURN_NS));
+    release_event_turn(turn);
+}
+
+static void forward_events(void *ctx)
+{
+    struct EventListener *listener = ctx;
+    struct XsimMvhResp reached;
+    while (read_all(listener->fd, &reached, sizeof(reached), 0) == 0 &&
+           reached.magic == XSIM_MVH_MAGIC && reached.payload_len == 0u) {
+        uint64_t reached_us = g_frame_trace ? xsim_now_mono_us() : 0;
+        wait_for_event_turn(listener->lane);
+        if (g_frame_trace) {
+            printf("FRAME_TRACE metal_sim_event ts_wall_us=%llu notification=%llu turn_us=%llu\n",
+                   (unsigned long long)xsim_now_wall_us(), (unsigned long long)reached.value0,
+                   (unsigned long long)xsim_us_diff(reached_us, xsim_now_mono_us()));
+        }
+        xpc_object_t msg = xpc_dictionary_create(0, 0, 0);
+        if (!msg) continue;
+        xpc_dictionary_set_uint64(msg, "messageType", EVENT_REACHED_MESSAGE);
+        xpc_dictionary_set_uint64(msg, "notificationRef", reached.value0);
+        xpc_connection_send_message(listener->connection, msg);
+        xpc_release(msg);
+    }
+    close(listener->fd);
+    xpc_release(listener->connection);
+    dispatch_release(listener->queue);
+    free(listener);
+}
+
+/* The host sends reached values over a connection of their own, which ends with the process. */
+static int listen_to_events(struct Peer *peer)
+{
+    struct Peer *main_peer = find_main_peer_for_process(peer->process_ref);
+    struct ProcessPeers *process = 0;
+    os_unfair_lock_lock(&g_metal_lock);
+    for (size_t i = 0; i < MAX_TRACKED_PROCESSES; ++i) {
+        if (tracked_processes[i].process_ref == peer->process_ref) process = &tracked_processes[i];
+    }
+    int listening = process && process->listens_to_events;
+    os_unfair_lock_unlock(&g_metal_lock);
+    if (listening) return 0;
+    if (!main_peer || !process || !peer->process_ref) return -1;
+
+    struct EventListener *listener = calloc(1, sizeof(*listener));
+    if (!listener) return -1;
+    listener->queue = dispatch_queue_create("org.xsim.metal.events", 0);
+    listener->fd = listener->queue ? connect_vulkan_fd_only(cfg_vulkan_socket) : -1;
+    struct XsimMvhResp resp = {0};
+    char err_buf[256];
+    size_t err_len = 0;
+    if (listener->fd < 0 ||
+        vulkan_rpc_fd(listener->fd, XSIM_MVH_OP_LISTEN_EVENTS, peer->process_ref, 0, 0, 0, 0, -1, 0, 0,
+                      &resp, err_buf, sizeof(err_buf) - 1, &err_len) != 0 || resp.status != 0) {
+        if (listener->fd >= 0) close(listener->fd);
+        if (listener->queue) dispatch_release(listener->queue);
+        free(listener);
+        return -1;
+    }
+    listener->connection = xpc_retain(main_peer->connection);
+    listener->lane = main_peer->lane;
+    os_unfair_lock_lock(&g_metal_lock);
+    process->listens_to_events = 1;
+    os_unfair_lock_unlock(&g_metal_lock);
+    dispatch_async_f(listener->queue, listener, forward_events);
+    return 0;
+}
+
+/* Operations 28 (new), 29 (notify at a value) and 30 (set the value) on events. */
+static void handle_event_command(struct Peer *peer, uint64_t seq, const unsigned char *cmd,
+                                 size_t cmd_len, xpc_object_t reply)
+{
+    uint32_t cmd_op = read_u32_le(cmd);
+    struct XsimMvhResp resp = {0};
+    char err_buf[256];
+    size_t err_len = 0;
+    int rc = -1;
+    if (cmd_op == 28u) {
+        rc = vulkan_rpc_peer(peer, XSIM_MVH_OP_NEW_EVENT, peer->process_ref, 0, 0, 0, 0, -1, 0, 0,
+                             &resp, err_buf, sizeof(err_buf) - 1, &err_len);
+        if (rc == 0 && resp.status == 0 && resp.value0 != 0 && resp.value0 <= 0xffffffffULL) {
+            set_new_object_ref_reply_data(reply, 1, (uint32_t)resp.value0);
+            return;
+        }
+    } else if (cmd_op == 30u && cmd_len >= 20u) {
+        rc = vulkan_rpc_peer(peer, XSIM_MVH_OP_SET_EVENT_VALUE, peer->process_ref,
+                             read_u32_le(cmd + 8), read_u64_le(cmd + 12), 0, 0, -1, 0, 0,
+                             &resp, err_buf, sizeof(err_buf) - 1, &err_len);
+    } else if (cmd_op == 29u && cmd_len >= 24u && listen_to_events(peer) == 0) {
+        rc = vulkan_rpc_peer(peer, XSIM_MVH_OP_NOTIFY_EVENT, peer->process_ref,
+                             read_u32_le(cmd + 8), read_u64_le(cmd + 16), read_u32_le(cmd + 12),
+                             0, -1, 0, 0, &resp, err_buf, sizeof(err_buf) - 1, &err_len);
+    }
+    if (rc == 0 && resp.status == 0 && cmd_op != 28u) return;
+    err_buf[err_len] = 0;
+    const char *emsg = err_len ? err_buf : "event command failed";
+    if (cmd_op == 28u) {
+        set_new_object_error_reply_data(reply, emsg);
+    } else {
+        xpc_dictionary_set_string(reply, "error", emsg);
+    }
+    printf("metal-sim-server reply seq=%llu event op=%u error=\"%s\" rc=%d status=%u\n",
+           (unsigned long long)seq, (unsigned)cmd_op, emsg, rc, (unsigned)resp.status);
+}
+
 static void handle_vulkan_dispatch(struct Peer *peer, uint64_t seq,
                                  xpc_object_t event, xpc_object_t reply)
 {
@@ -2536,6 +2697,10 @@ static void handle_vulkan_dispatch(struct Peer *peer, uint64_t seq,
     }
     if (cmd_ptr && cmd_len >= 12 && cmd_op >= 1u && cmd_op <= 4u) {
         handle_vulkan_object_command(peer, seq, 12, 1, event, reply);
+        return;
+    }
+    if (cmd_ptr && cmd_len >= 12 && (cmd_op == 28u || cmd_op == 30u)) {
+        handle_event_command(peer, seq, cmd_ptr, cmd_len, reply);
         return;
     }
     if (cmd_ptr && cmd_op == 7u) {
@@ -2920,7 +3085,7 @@ static int collect_segment_buffer_refs(xpc_object_t segments, size_t seg_count,
         if (!seg || seg_len < 8u) return refs_fail(out_fail_enc, out_fail_cmd, out_fail_reason, -1, 0u, 1);
         uint32_t used_bytes = read_u32_le(seg + 0);
         unsigned char enc_type = seg[4];
-        if (used_bytes < 8u || (size_t)used_bytes > seg_len || enc_type > 2u) {
+        if (used_bytes < 8u || (size_t)used_bytes > seg_len || enc_type > 3u) {
             return refs_fail(out_fail_enc, out_fail_cmd, out_fail_reason, (int)enc_type, 0u, 1);
         }
         size_t off = 8u;
@@ -3022,6 +3187,11 @@ static int collect_segment_buffer_refs(xpc_object_t segments, size_t seg_count,
                         break;
                     default:
                         return refs_fail(out_fail_enc, out_fail_cmd, out_fail_reason, 1, cmd_id, 2);
+                }
+            } else if (enc_type == 3u) {
+                /* Between encoders: 400 waits for an event, 401 signals one. */
+                if (cmd_id != 400u && cmd_id != 401u) {
+                    return refs_fail(out_fail_enc, out_fail_cmd, out_fail_reason, 3, cmd_id, 2);
                 }
             } else {
                 switch (cmd_id) {
@@ -4127,6 +4297,13 @@ static int enqueue_compile(struct Peer *peer, uint64_t seq, uint64_t type,
     return 1;
 }
 
+static int is_event_request(xpc_object_t event)
+{
+    size_t cmd_len = 0;
+    const void *cmd = xpc_dictionary_get_data(event, "command", &cmd_len);
+    return cmd && cmd_len >= 12u && read_u32_le(cmd) == 29u;
+}
+
 static void handle_peer_event(struct Peer *peer, xpc_object_t event)
 {
     uint64_t seq = __atomic_add_fetch(&next_message_seq, 1ULL, __ATOMIC_RELAXED);
@@ -4204,6 +4381,10 @@ static void handle_peer_event(struct Peer *peer, xpc_object_t event)
         handle_vulkan_new_iosurface_texture(peer, seq, event, reply);
     } else if (vulkan_fd >= 0 && has_msg_type && msg_type == 15) {
         handle_vulkan_new_function(peer, seq, event, reply);
+    } else if (vulkan_fd >= 0 && has_msg_type && msg_type == 16 && is_event_request(event)) {
+        size_t cmd_len = 0;
+        const void *cmd = xpc_dictionary_get_data(event, "command", &cmd_len);
+        handle_event_command(peer, seq, cmd, cmd_len, reply);
     } else if (vulkan_fd >= 0) {
         if (has_msg_type && (msg_type == 16 || msg_type == 17 ||
                              msg_type == 18 || msg_type == 21 || msg_type == 51)) {

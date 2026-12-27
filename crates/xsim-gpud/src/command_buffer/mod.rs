@@ -10,7 +10,11 @@ use metal2vulkan_runtime::{
 };
 
 use crate::backend::ProcessState;
+use crate::backend::events::{SIGNAL_EVENT, WAIT_FOR_EVENT};
 use crate::wire::{slice_checked, slice_checked_lazy, u32_le};
+
+/// Segment type of the commands between encoders: event signals and waits.
+const EVENT_COMMANDS: u8 = 3;
 
 /// Counts and GPU-written/touched resources accumulated across one submitted command buffer.
 #[derive(Debug, Default)]
@@ -162,7 +166,7 @@ fn collect_compute_or_blit_cmd_refs(
 fn collect_segment_ref_ids(seg: &[u8], refs: &mut Vec<u32>) -> Result<(), ()> {
     let used_bytes = u32_le(seg, 0).map_err(|_| ())? as usize;
     let enc_type = *seg.get(4).ok_or(())?;
-    if enc_type > 2 || used_bytes < 8 || used_bytes > seg.len() {
+    if enc_type > EVENT_COMMANDS || used_bytes < 8 || used_bytes > seg.len() {
         return Err(());
     }
     let block = slice_checked(seg, 8, used_bytes, "refs").map_err(|_| ())?;
@@ -172,6 +176,10 @@ fn collect_segment_ref_ids(seg: &[u8], refs: &mut Vec<u32>) -> Result<(), ()> {
     {
         if enc_type == 0 {
             collect_render_cmd_refs(cmd_id, pay, refs)?;
+        } else if enc_type == EVENT_COMMANDS {
+            if !matches!(cmd_id, WAIT_FOR_EVENT | SIGNAL_EVENT) {
+                return Err(());
+            }
         } else {
             collect_compute_or_blit_cmd_refs(enc_type, cmd_id, pay, refs)?;
         }
@@ -379,6 +387,15 @@ fn execute_segment_blocks(
             active,
             report,
         ),
+        EVENT_COMMANDS => {
+            let mut off = 0usize;
+            while let Some((cmd_id, pay)) =
+                next_command(block, &mut off, || format!("segment {seg_idx} events"))?
+            {
+                proc.events.encode(cb, cmd_id, pay)?;
+            }
+            Ok(())
+        }
         other => Err(format!("unsupported encoder_type {other}")),
     }
 }

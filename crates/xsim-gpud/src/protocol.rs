@@ -36,6 +36,11 @@ pub const OP_SET_CLIENT_SCOPE: u32 = 25;
 pub const OP_BIND_DEVICE_ENDPOINT: u32 = 26;
 pub const OP_UNBIND_DEVICE_ENDPOINT: u32 = 27;
 pub const OP_RELEASE_IOSURFACE: u32 = 28;
+pub const OP_NEW_EVENT: u32 = 29;
+pub const OP_SET_EVENT_VALUE: u32 = 30;
+pub const OP_NOTIFY_EVENT: u32 = 31;
+/// Turns the connection into the one that carries the event notifications of a process.
+pub const OP_LISTEN_EVENTS: u32 = 32;
 
 pub const WRITTEN_LAZY_GPU_BIT: u32 = 0x8000_0000;
 pub const WRITTEN_SHMEM_BUF_BIT: u32 = 0x4000_0000;

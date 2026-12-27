@@ -29,13 +29,13 @@ use crate::protocol::{
     FLAG_ASYNC_SHMEM_WRITEBACK, FLAG_HAS_DMABUF_FD, FLAG_HAS_SHMEM_FD, FLAG_INLINE_BYTES,
     FLAG_SYNC_TO_SHMEM, MAX_INLINE_BYTES, MAX_RESP_PAYLOAD, MmapReadOnly, MvhReq, MvhResp,
     OP_BIND_DEVICE_ENDPOINT, OP_COMPUTE_INFO, OP_DELETE_OBJECT, OP_GET_BYTES,
-    OP_GET_PRESENTED_DMABUF, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE, OP_NEW_COMPUTE_PIPELINE,
-    OP_NEW_DEPTH_STENCIL, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE,
-    OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW, OP_NEW_TEXTURE_VIEW_EX, OP_PING,
-    OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE, OP_RELEASE_IOSURFACE, OP_RELEASE_PROCESS,
-    OP_REPLACE_REGION, OP_SET_CLIENT_SCOPE, OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER,
-    OP_SYNC_BUFFERS_BATCH, OP_TEXTURE_ALIGNMENT, OP_UNBIND_DEVICE_ENDPOINT, recv_req_into,
-    send_resp, send_resp_with_fd,
+    OP_GET_PRESENTED_DMABUF, OP_LISTEN_EVENTS, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE,
+    OP_NEW_COMPUTE_PIPELINE, OP_NEW_DEPTH_STENCIL, OP_NEW_EVENT, OP_NEW_FENCE, OP_NEW_FUNCTION,
+    OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE, OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW,
+    OP_NEW_TEXTURE_VIEW_EX, OP_NOTIFY_EVENT, OP_PING, OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE,
+    OP_RELEASE_IOSURFACE, OP_RELEASE_PROCESS, OP_REPLACE_REGION, OP_SET_CLIENT_SCOPE,
+    OP_SET_EVENT_VALUE, OP_SUBMIT_COMMAND_BUFFER, OP_SYNC_BUFFER, OP_SYNC_BUFFERS_BATCH,
+    OP_TEXTURE_ALIGNMENT, OP_UNBIND_DEVICE_ENDPOINT, recv_req_into, send_resp, send_resp_with_fd,
 };
 use crate::wire::{slice_checked, u16_le, u32_le, u64_le, u64_to_u32, usize_to_u32};
 
@@ -253,6 +253,10 @@ fn op_name(op: u32) -> &'static str {
         OP_BIND_DEVICE_ENDPOINT => "OP_BIND_DEVICE_ENDPOINT",
         OP_UNBIND_DEVICE_ENDPOINT => "OP_UNBIND_DEVICE_ENDPOINT",
         OP_RELEASE_IOSURFACE => "OP_RELEASE_IOSURFACE",
+        OP_NEW_EVENT => "OP_NEW_EVENT",
+        OP_SET_EVENT_VALUE => "OP_SET_EVENT_VALUE",
+        OP_NOTIFY_EVENT => "OP_NOTIFY_EVENT",
+        OP_LISTEN_EVENTS => "OP_LISTEN_EVENTS",
         _ => "UNKNOWN",
     }
 }
@@ -990,6 +994,9 @@ fn dispatch_simple_request(
         OP_NEW_COMMAND_QUEUE | OP_NEW_SAMPLER | OP_NEW_DEPTH_STENCIL | OP_NEW_FENCE => {
             ok_or_err(req, dispatch_resource_op(host, req, payload))
         }
+        OP_NEW_EVENT | OP_SET_EVENT_VALUE | OP_NOTIFY_EVENT => {
+            ok_or_err(req, dispatch_event_op(host, req))
+        }
         OP_NEW_TEXTURE_VIEW | OP_NEW_TEXTURE_VIEW_EX | OP_TEXTURE_ALIGNMENT => {
             ok_or_err(req, dispatch_view_or_alignment_op(host, req, payload))
         }
@@ -1084,6 +1091,21 @@ fn dispatch_resource_op(
         }
         other => Err(format!("unexpected resource op {other}")),
     }
+}
+
+fn dispatch_event_op(host: &VulkanHost, req: &MvhReq) -> Result<(MvhResp, Vec<u8>), String> {
+    if req.op == OP_NEW_EVENT {
+        let ref_id = host.new_event(req.process_ref)?;
+        return Ok((MvhResp::ok(u64::from(ref_id), 0), Vec::new()));
+    }
+    let event_ref = u64_to_u32(req.arg0, "event_ref")?;
+    if req.op == OP_SET_EVENT_VALUE {
+        host.set_event_value(req.process_ref, event_ref, req.arg1)?;
+    } else {
+        let notification = u64_to_u32(req.arg2, "notification")?;
+        host.notify_event(req.process_ref, event_ref, notification, req.arg1)?;
+    }
+    Ok((MvhResp::ok(0, 0), Vec::new()))
 }
 
 fn dispatch_view_or_alignment_op(
@@ -2109,8 +2131,15 @@ fn handle_client_scoped(stream: &UnixStream, handles: &ServerHandles, initial_sc
                     req.process_ref,
                     Instant::now(),
                 );
-                let (resp, resp_payload, resp_fd, deferred_trace) = guard
-                    .dispatch(|| dispatch_request(handles, &mut session, &req, fd, &req_payload));
+                let (resp, resp_payload, resp_fd, deferred_trace) = guard.dispatch(|| {
+                    if req.op == OP_LISTEN_EVENTS {
+                        let listening = handles.host.listen_events(req.process_ref, stream);
+                        let reply = listening.map(|()| (MvhResp::ok(0, 0), Vec::new()));
+                        let (resp, resp_payload) = ok_or_err(&req, reply);
+                        return (resp, resp_payload, None, None);
+                    }
+                    dispatch_request(handles, &mut session, &req, fd, &req_payload)
+                });
                 if req_payload.capacity() > 4 * 1024 * 1024 && req_payload.len() < 64 * 1024 {
                     req_payload.clear();
                     req_payload.shrink_to(64 * 1024);

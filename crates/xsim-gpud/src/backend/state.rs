@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
+use super::events::ProcessEvents;
 use crate::config::ClientQuotaConfig;
 
 use metal2vulkan::library::{Function, FunctionStage};
@@ -679,6 +680,7 @@ pub(crate) struct ProcessState {
     pub(crate) samplers: BTreeMap<u32, HostedSampler>,
     pub(crate) depth_stencils: BTreeMap<u32, DepthStencilState>,
     pub(crate) fences: BTreeMap<u32, Fence>,
+    pub(crate) events: ProcessEvents,
     pub(crate) functions: BTreeMap<u32, HostedFunction>,
     pub(crate) render_pipelines: BTreeMap<u32, HostedRenderPipeline>,
     pub(crate) pending_render_pipelines: Arc<AtomicUsize>,
@@ -701,6 +703,7 @@ impl ProcessState {
             samplers: BTreeMap::new(),
             depth_stencils: BTreeMap::new(),
             fences: BTreeMap::new(),
+            events: ProcessEvents::default(),
             functions: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
             pending_render_pipelines: Arc::new(AtomicUsize::new(0)),
@@ -716,6 +719,7 @@ impl ProcessState {
             || self.samplers.contains_key(&id)
             || self.depth_stencils.contains_key(&id)
             || self.fences.contains_key(&id)
+            || self.events.contains(id)
             || self.functions.contains_key(&id)
             || self.render_pipelines.contains_key(&id)
             || self.compute_pipelines.contains_key(&id)

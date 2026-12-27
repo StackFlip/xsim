@@ -517,6 +517,109 @@ fn live_lavapipe_view_ex_and_fences() {
     assert!(host.shutdown());
 }
 
+fn event_segment(cmd_id: u32, event_ref: u32, value: u64) -> Vec<u8> {
+    let mut pay = event_ref.to_le_bytes().to_vec();
+    pay.extend_from_slice(&value.to_le_bytes());
+    build_test_segment_block(3, 0, 0, &make_cmd_packet(cmd_id, &pay))
+}
+
+fn fill_segment(buffer_ref: u32, len: u64, value: u32) -> Vec<u8> {
+    let mut pay = buffer_ref.to_le_bytes().to_vec();
+    pay.extend_from_slice(&0u64.to_le_bytes());
+    pay.extend_from_slice(&len.to_le_bytes());
+    pay.extend_from_slice(&value.to_le_bytes());
+    build_test_segment_block(2, 0, 0, &make_cmd_packet(306, &pay))
+}
+
+/// A signal from the GPU reaches the listener after the work before it. A wait holds back the work
+/// after it until the processor sets the value.
+#[test]
+fn live_lavapipe_events_order_work_and_notify() {
+    use std::io::Read;
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let queue = host.new_command_queue(pref, 64).expect("queue");
+    let (buffer, _) = host.new_buffer(pref, 64, 0, 0, None, &[]).expect("buffer");
+    let event = host.new_event(pref).expect("event");
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().expect("pair");
+    theirs
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    host.listen_events(pref, &ours).expect("listen");
+    host.notify_event(pref, event, 5, 7).expect("notify");
+    let submit = |segments: &[Vec<u8>]| {
+        host.submit_command_buffer_with_options(
+            pref,
+            queue,
+            1,
+            segments.len(),
+            &pack_test_segments(segments),
+            true,
+        )
+        .expect("submit")
+    };
+
+    submit(&[fill_segment(buffer, 64, 9), event_segment(401, event, 7)]);
+    let mut frame = [0u8; crate::protocol::RESP_SIZE];
+    theirs.read_exact(&mut frame).expect("notification");
+    let resp = crate::protocol::MvhResp::decode(&frame);
+    assert_eq!((resp.value0, resp.value1), (5, 7));
+    assert_eq!(
+        host.sync_buffer_out(pref, buffer, 64).expect("read"),
+        [9; 64]
+    );
+
+    submit(&[event_segment(400, event, 9), event_segment(401, event, 10)]);
+    host.notify_event(pref, event, 6, 10).expect("notify");
+    theirs
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("timeout");
+    assert!(theirs.read_exact(&mut frame).is_err(), "nobody set 9 yet");
+    theirs
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    host.set_event_value(pref, event, 9).expect("set");
+    theirs.read_exact(&mut frame).expect("notification");
+    let resp = crate::protocol::MvhResp::decode(&frame);
+    assert_eq!((resp.value0, resp.value1), (6, 10));
+
+    assert!(host.set_event_value(pref, event + 1000, 1).is_err());
+    assert!(host.release_process(pref));
+    assert!(host.shutdown());
+}
+
+/// An app can exit or forget an event while its GPU work waits for it.
+#[test]
+fn live_lavapipe_waits_end_with_their_event_or_process() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    for delete in [true, false] {
+        let pref = host.new_process();
+        let queue = host.new_command_queue(pref, 64).expect("queue");
+        let event = host.new_event(pref).expect("event");
+        host.submit_command_buffer_with_options(
+            pref,
+            queue,
+            1,
+            1,
+            &pack_test_segments(&[event_segment(400, event, 3)]),
+            true,
+        )
+        .expect("submit");
+        if delete {
+            assert_eq!(host.delete_object(pref, 1013, u64::from(event)), Ok(true));
+            assert!(host.set_event_value(pref, event, 3).is_err());
+        }
+        assert!(host.release_process(pref), "release must not wait forever");
+    }
+    assert!(host.shutdown());
+}
+
 const TEST_COMPUTE_WRITE_TAG_AIR: &[u8] = &[
     0xde, 0xc0, 0x17, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0xd8, 0x0a, 0x00, 0x00,
     0xff, 0xff, 0xff, 0xff, 0x42, 0x43, 0xc0, 0xde, 0x35, 0x14, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,

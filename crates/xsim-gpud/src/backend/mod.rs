@@ -1,6 +1,7 @@
 //! Host Vulkan device ownership, physical device scoring, and async queue execution.
 
 mod decode;
+pub(crate) mod events;
 mod finisher;
 mod state;
 #[cfg(test)]
@@ -798,6 +799,8 @@ impl VulkanHost {
         surfaces: &Arc<Mutex<PresentedSurfaceRegistry>>,
     ) -> (Vec<u32>, Vec<u32>) {
         let _wait = phase("wait");
+        // Work that waits for an event of this process would never finish otherwise.
+        proc.events.retire();
         let deferred = drain_best_effort(&mut proc);
         let mut tex_indices: Vec<u32> = proc
             .textures
@@ -3637,7 +3640,12 @@ fn dispatch_delete_op(
             None,
             ResourceQuota::None,
         )),
-        1010..=1013 => Ok((false, None, ResourceQuota::None)),
+        1013 => Ok((
+            obj_id.is_some_and(|id| proc.events.remove(id)),
+            None,
+            ResourceQuota::None,
+        )),
+        1010..=1012 => Ok((false, None, ResourceQuota::None)),
         _ => Err(format!("invalid delete_op {delete_op}")),
     }
 }
