@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
+use super::ProcessHeaps;
 use super::events::ProcessEvents;
 use crate::config::ClientQuotaConfig;
 
@@ -233,6 +234,8 @@ impl HostedBuffer {
 
 pub(crate) struct HostedTexture {
     pub(crate) texture: Texture,
+    /// The bytes of a texture buffer that was made without a buffer.
+    pub(crate) row: Option<Buffer>,
     pub(crate) index: Option<u32>,
     pub(crate) descriptor: TextureDescriptor,
     pub(crate) parent_ref: Option<u32>,
@@ -681,6 +684,7 @@ pub(crate) struct ProcessState {
     pub(crate) depth_stencils: BTreeMap<u32, DepthStencilState>,
     pub(crate) fences: BTreeMap<u32, Fence>,
     pub(crate) events: ProcessEvents,
+    pub(crate) heaps: ProcessHeaps,
     pub(crate) functions: BTreeMap<u32, HostedFunction>,
     pub(crate) render_pipelines: BTreeMap<u32, HostedRenderPipeline>,
     pub(crate) pending_render_pipelines: Arc<AtomicUsize>,
@@ -704,6 +708,7 @@ impl ProcessState {
             depth_stencils: BTreeMap::new(),
             fences: BTreeMap::new(),
             events: ProcessEvents::default(),
+            heaps: ProcessHeaps::default(),
             functions: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
             pending_render_pipelines: Arc::new(AtomicUsize::new(0)),

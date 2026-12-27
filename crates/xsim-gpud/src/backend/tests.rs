@@ -1671,6 +1671,156 @@ fn live_lavapipe_shared_iosurface_lazy_readback() {
 }
 
 #[test]
+fn live_lavapipe_heap_sizes_are_usable() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    // RealityKit divides by the alignment.
+    for (width, storage_mode) in [(64, 0), (65, 2), (1024, 2)] {
+        let raw = make_raw_texture_desc(2, 5, 80, width, 33, 1, storage_mode);
+        let desc = decode_texture_descriptor(&raw).expect("descriptor");
+        let (size, align) = host
+            .heap_texture_size_and_align(pref, &desc)
+            .expect("texture");
+        assert!(align.is_power_of_two());
+        assert!(size >= u64::from(width) * 33 * 4);
+    }
+    assert_eq!(
+        host.heap_buffer_size_and_align(pref, 1000).expect("buffer"),
+        (1000, 256)
+    );
+    assert!(host.heap_buffer_size_and_align(pref + 1, 1000).is_err());
+}
+
+#[test]
+fn live_lavapipe_heap_counts_its_resources() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let heap = host.new_heap(pref, 256 * 1024).expect("heap");
+    assert!(host.new_heap(pref, 0).is_err());
+    let raw = make_raw_texture_desc(2, 5, 80, 64, 64, 1, 2);
+    let texture = host.new_heap_texture(pref, heap, &raw).expect("texture");
+    let used = host.heap_usage(pref, heap).expect("usage").1;
+    assert!(used >= 64 * 64 * 4);
+    // Private storage, as the simulator asks for; 1000 bytes take four times 256.
+    let buffer = host
+        .new_heap_buffer(pref, heap, 1000, 0x20)
+        .expect("buffer");
+    assert_eq!(
+        host.heap_usage(pref, heap).expect("usage"),
+        (256 * 1024, used + 1024)
+    );
+
+    let error = host
+        .new_heap_buffer(pref, heap, 256 * 1024, 0x20)
+        .expect_err("the heap is too full");
+    assert!(error.contains("no room"), "{error}");
+    assert!(host.new_heap_texture(pref, heap, &raw[..31]).is_err());
+    assert!(host.new_heap_buffer(pref, heap + 100, 16, 0x20).is_err());
+    assert_eq!(
+        host.heap_usage(pref, heap).expect("usage").1,
+        used + 1024,
+        "a refused resource takes nothing"
+    );
+
+    host.make_aliasable(pref, texture).expect("aliasable");
+    assert_eq!(host.heap_usage(pref, heap).expect("usage").1, 1024);
+    for (op, resource) in [(1001, texture), (1000, buffer)] {
+        assert!(
+            host.delete_object(pref, op, u64::from(resource))
+                .expect("delete")
+        );
+    }
+    assert_eq!(host.heap_usage(pref, heap).expect("usage").1, 0);
+    assert!(
+        host.delete_object(pref, 1012, u64::from(heap))
+            .expect("delete")
+    );
+    assert!(host.heap_usage(pref, heap).is_err());
+}
+
+#[test]
+fn live_lavapipe_copies_to_and_from_a_texture_buffer() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let queue = host.new_command_queue(pref, 0).expect("queue");
+    let bytes: Vec<u8> = (0..64).collect();
+    let buffer = |name: &str, bytes: &[u8]| {
+        let memfd = crate::protocol::create_memfd_with_bytes(name, bytes, 4096);
+        host.new_buffer(pref, 64, 0, 4096, Some(memfd), &[])
+            .expect("buffer")
+            .0
+    };
+    let source = buffer("row-source", &bytes);
+    let target = buffer("row-target", &[0xee; 64]);
+    for storage_mode in [0, 2] {
+        // A row of 16 RGBA8Unorm texels.
+        let raw = make_raw_texture_desc(9, 1, 70, 16, 1, 1, storage_mode);
+        let (texture, ..) = host.new_texture(pref, &raw, false, 0).expect("texture");
+        let into = |x: u64, width: u64, offset: u64| {
+            let mut cmd = vec![0u8; 96];
+            cmd[0..4].copy_from_slice(&300u32.to_le_bytes());
+            cmd[4..8].copy_from_slice(&96u32.to_le_bytes());
+            cmd[8..12].copy_from_slice(&source.to_le_bytes());
+            cmd[12..16].copy_from_slice(&texture.to_le_bytes());
+            let words = [offset, 64, 64, width, 1, 1, x, 0, 0];
+            for (at, word) in (16..).step_by(8).zip(words) {
+                cmd[at..at + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            cmd
+        };
+        let out = build_test_blit_copy_tex_to_buf_cmd(texture, target, [16, 1, 1], 0, 64, 64);
+        // All texels, then the first two again at texel 4.
+        let cmds = [into(0, 16, 0), into(4, 2, 0), out].concat();
+        let segments = pack_test_segments(&[build_test_segment_block(2, 0, 0, &cmds)]);
+        let done = host
+            .submit_command_buffer(pref, queue, 1, 1, &segments)
+            .expect("copies");
+        assert_eq!(done.status, 4);
+        let mut expected = bytes.clone();
+        expected.copy_within(0..8, 16);
+        let copied = host.sync_buffer_out(pref, target, 64).expect("sync");
+        assert_eq!(&copied[..64], &expected[..]);
+
+        let past_the_end = pack_test_segments(&[build_test_segment_block(2, 0, 0, &into(9, 8, 0))]);
+        let refused = host
+            .submit_command_buffer(pref, queue, 2, 1, &past_the_end)
+            .map(|done| done.status);
+        assert!(refused.is_err() || refused == Ok(5), "{refused:?}");
+    }
+}
+
+#[test]
+fn live_lavapipe_makes_texture_buffers_without_a_buffer() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    // Texture type 9: a row of 300 texels, one to sixteen bytes each.
+    for (format, bytes) in [(10, 1), (23, 2), (55, 4), (80, 4), (115, 8), (125, 16)] {
+        for storage_mode in [0, 2] {
+            let raw = make_raw_texture_desc(9, 1, format, 300, 1, 1, storage_mode);
+            let desc = decode_texture_descriptor(&raw).expect("descriptor");
+            assert_eq!(
+                host.heap_texture_size_and_align(pref, &desc).expect("size"),
+                (300 * bytes, 256)
+            );
+            host.new_texture(pref, &raw, false, 0)
+                .unwrap_or_else(|e| panic!("format {format}: {e}"));
+        }
+    }
+}
+
+#[test]
 fn live_lavapipe_shared_iosurface_lazy_readback_after_texture_delete() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()

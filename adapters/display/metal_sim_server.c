@@ -2649,6 +2649,86 @@ static int listen_to_events(struct Peer *peer)
     return 0;
 }
 
+/* The operations of Metal heaps, by the length of their command. */
+static int is_heap_command(uint32_t cmd_op, size_t cmd_len)
+{
+    switch (cmd_op) {
+    case 20u: return cmd_len >= 24u; /* new heap */
+    case 21u: return cmd_len >= 48u; /* new texture in a heap */
+    case 22u: return cmd_len >= 40u; /* size and alignment of a texture */
+    case 23u: return cmd_len >= 16u; /* size and alignment of a buffer */
+    case 24u: return cmd_len >= 40u; /* new buffer in a heap */
+    case 25u: return cmd_len >= 12u; /* make a resource aliasable */
+    case 31u: return cmd_len >= 12u; /* size, allocated and used bytes of a heap */
+    case 32u: return cmd_len >= 20u; /* the largest free space of an alignment */
+    default: return 0;
+    }
+}
+
+static void handle_heap_command(struct Peer *peer, uint64_t seq, const unsigned char *cmd,
+                                uint32_t cmd_op, xpc_object_t reply)
+{
+    int new_object = cmd_op == 20u || cmd_op == 21u || cmd_op == 24u;
+    uint32_t op = XSIM_MVH_OP_HEAP_USAGE;
+    uint64_t arg0 = read_u32_le(cmd + 8), arg1 = 0, arg2 = 0;
+    const unsigned char *descriptor = 0;
+    switch (cmd_op) {
+    case 20u: op = XSIM_MVH_OP_NEW_HEAP; arg0 = read_u64_le(cmd + 12); break;
+    case 21u: op = XSIM_MVH_OP_NEW_IN_HEAP; arg0 = read_u32_le(cmd + 12); descriptor = cmd + 16; break;
+    case 22u: op = XSIM_MVH_OP_HEAP_SIZE_AND_ALIGN; arg0 = 0; descriptor = cmd + 8; break;
+    case 23u: op = XSIM_MVH_OP_HEAP_SIZE_AND_ALIGN; arg0 = read_u64_le(cmd + 8); break;
+    case 24u:
+        op = XSIM_MVH_OP_NEW_IN_HEAP;
+        arg0 = read_u32_le(cmd + 12);
+        arg1 = read_u64_le(cmd + 16);
+        arg2 = read_u64_le(cmd + 32);
+        break;
+    case 25u: op = XSIM_MVH_OP_MAKE_ALIASABLE; break;
+    default: break;
+    }
+    struct XsimMvhResp resp = {0};
+    char err_buf[256];
+    size_t err_len = 0;
+    int rc = vulkan_rpc_peer(peer, op, peer->process_ref, arg0, arg1, arg2,
+                             descriptor ? XSIM_MVH_FLAG_INLINE_BYTES : 0, -1,
+                             descriptor, descriptor ? 32u : 0u,
+                             &resp, err_buf, sizeof(err_buf) - 1, &err_len);
+    if (rc != 0 || resp.status != 0) {
+        err_buf[err_len] = 0;
+        const char *emsg = err_len ? err_buf : "heap command failed";
+        if (new_object) {
+            set_new_object_error_reply_data(reply, emsg);
+        } else {
+            /* The app reads sizes without looking at the error first. */
+            static const uint64_t nothing[3];
+            xpc_dictionary_set_string(reply, "error", emsg);
+            xpc_dictionary_set_data(reply, "replyData", nothing, sizeof(nothing));
+        }
+        printf("metal-sim-server reply seq=%llu messageType=12 op=%u error=\"%s\" rc=%d status=%u\n",
+               (unsigned long long)seq, (unsigned)cmd_op, emsg, rc, (unsigned)resp.status);
+        return;
+    }
+    if (new_object) {
+        set_new_object_ref_reply_data(reply, 1, (uint32_t)resp.value0);
+        return;
+    }
+    if (cmd_op == 25u) return;
+    uint64_t values[3] = {resp.value0, resp.value1, 0};
+    size_t count = 2u;
+    if (cmd_op == 31u) {
+        /* Size, allocated, used: a heap has all its memory from the start. */
+        values[1] = resp.value0;
+        values[2] = resp.value1;
+        count = 3u;
+    } else if (cmd_op == 32u) {
+        uint64_t align = read_u64_le(cmd + 12);
+        values[0] = resp.value0 - resp.value1;
+        if (align > 1u) values[0] -= values[0] % align;
+        count = 1u;
+    }
+    xpc_dictionary_set_data(reply, "replyData", values, count * sizeof(values[0]));
+}
+
 /* Operations 28 (new), 29 (notify at a value) and 30 (set the value) on events. */
 static void handle_event_command(struct Peer *peer, uint64_t seq, const unsigned char *cmd,
                                  size_t cmd_len, xpc_object_t reply)
@@ -2937,6 +3017,10 @@ static void handle_vulkan_dispatch(struct Peer *peer, uint64_t seq,
             printf("metal-sim-server reply seq=%llu messageType=12 op=14 error=\"%s\" rc=%d status=%u\n",
                    (unsigned long long)seq, emsg, rc, (unsigned)resp.status);
         }
+        return;
+    }
+    if (cmd_ptr && is_heap_command(cmd_op, cmd_len)) {
+        handle_heap_command(peer, seq, cmd_ptr, cmd_op, reply);
         return;
     }
     if (cmd_ptr && cmd_len >= 12 && (cmd_op == 33u || cmd_op == 34u)) {

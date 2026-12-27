@@ -160,12 +160,12 @@ sha256 = "8b6e5efe4342954421393934177760b710f67935f2eaa8a689e2bbc1eae7f179"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "5b99d78ad46a45d6ae2370c98e6ecede3d7ad835520928137b6be03f19de18f8"
+sha256 = "3fc2e5676b1ebd1c7b0e74e10f46957e7d11dab205bb4d7415f0595da38af76a"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"
 group = "display"
-sha256 = "4822c25e851f6bf232a828eba1a21019f1d64ba80e447e4d3a0ea73d424c6eef"
+sha256 = "89b4dc7a6c2d5a116979d39ae5067f698431935201578417fa7484a07feeaa48"
 
 [[files]]
 path = "display/net_proxy_sim.c"

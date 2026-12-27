@@ -1,14 +1,14 @@
 //! Blit encoder deserialization for serialized Metal command segments.
 
 use metal2vulkan_runtime::{
-    BlitCommandEncoder, BlitOption, BufferLayout, CommandBuffer, Resource, TexturePlace,
+    BlitCommandEncoder, BlitOption, Buffer, BufferLayout, CommandBuffer, Resource, TexturePlace,
 };
 
 use super::{
     ActiveEncoder, ExecutionReport, lookup_buffer, lookup_fence, lookup_texture, next_command,
     read_u64_triple_u32, require_len,
 };
-use crate::backend::ProcessState;
+use crate::backend::{ProcessState, texel_bytes};
 use crate::wire::{u16_le, u32_le, u64_le};
 
 fn map_blit_option(raw: u32) -> Result<BlitOption, String> {
@@ -77,6 +77,40 @@ pub(super) fn execute_block(
     Ok(())
 }
 
+/// The texels of a texture buffer, which are one row of bytes. The library copies no texture
+/// buffer, so these copies are copies between buffers.
+struct TextureRow<'a> {
+    buffer: &'a Buffer,
+    texel_bytes: u64,
+    width: u32,
+}
+
+impl TextureRow<'_> {
+    /// Offset and length in bytes of `size` texels at `place`.
+    fn span(&self, place: TexturePlace, size: [u32; 3]) -> Result<(u64, u64), String> {
+        let [x, y, z] = place.origin;
+        let [width, height, depth] = size;
+        let end = x.checked_add(width).filter(|end| *end <= self.width);
+        if end.is_none() || height > 1 || depth > 1 || [y, z, place.slice, place.level] != [0; 4] {
+            return Err(format!(
+                "{size:?} texels at {place:?} are outside a texture buffer of {} texels",
+                self.width
+            ));
+        }
+        let texels = u64::from(width) * u64::from(height) * u64::from(depth);
+        Ok((u64::from(x) * self.texel_bytes, texels * self.texel_bytes))
+    }
+}
+
+fn texture_row(proc: &ProcessState, tex_ref: u32) -> Option<TextureRow<'_>> {
+    let hosted = proc.textures.get(&tex_ref)?;
+    Some(TextureRow {
+        buffer: hosted.row.as_ref()?,
+        texel_bytes: texel_bytes(hosted.descriptor.pixel_format),
+        width: hosted.descriptor.width,
+    })
+}
+
 fn blit_buf_to_tex(
     enc: &mut BlitCommandEncoder,
     proc: &ProcessState,
@@ -110,8 +144,14 @@ fn blit_buf_to_tex(
         level: u32::from(u16_le(pay, 82)?),
     };
     let opt = map_blit_option(u32_le(pay, 84)?)?;
-    enc.copy_from_buffer_with_options(src_buf, layout, size, dst_tex, to, opt)
-        .map_err(|e| format!("cmd 300 copy_from_buffer_with_options failed: {e}"))?;
+    if let Some(row) = texture_row(proc, dst_tex_ref) {
+        let (offset, bytes) = row.span(to, size)?;
+        enc.copy_from_buffer_to_buffer(src_buf, layout.offset, row.buffer, offset, bytes)
+            .map_err(|e| format!("cmd 300 copy to a texture buffer failed: {e}"))?;
+    } else {
+        enc.copy_from_buffer_with_options(src_buf, layout, size, dst_tex, to, opt)
+            .map_err(|e| format!("cmd 300 copy_from_buffer_with_options failed: {e}"))?;
+    }
     report.gpu_written_textures.push(dst_tex_ref);
     Ok(())
 }
@@ -124,9 +164,10 @@ fn blit_tex_to_buf(
     report: &mut ExecutionReport,
 ) -> Result<(), String> {
     require_len(pay, 88, cmd_id)?;
+    let src_tex_ref = u32_le(pay, 0)?;
     let src_tex = lookup_texture(
         proc,
-        u32_le(pay, 0)?,
+        src_tex_ref,
         "blit302.sourceTexture",
         &mut report.gpu_touched_textures,
     )?;
@@ -149,8 +190,14 @@ fn blit_tex_to_buf(
         bytes_per_image: u64_le(pay, 72)?,
     };
     let opt = map_blit_option(u32::from(u16_le(pay, 84)?))?;
-    enc.copy_from_texture_to_buffer_with_options(src_tex, from, size, dst_buf, layout, opt)
-        .map_err(|e| format!("cmd 302 copy_from_texture_to_buffer failed: {e}"))?;
+    if let Some(row) = texture_row(proc, src_tex_ref) {
+        let (offset, bytes) = row.span(from, size)?;
+        enc.copy_from_buffer_to_buffer(row.buffer, offset, dst_buf, layout.offset, bytes)
+            .map_err(|e| format!("cmd 302 copy from a texture buffer failed: {e}"))?;
+    } else {
+        enc.copy_from_texture_to_buffer_with_options(src_tex, from, size, dst_buf, layout, opt)
+            .map_err(|e| format!("cmd 302 copy_from_texture_to_buffer failed: {e}"))?;
+    }
     report.gpu_written_buffers.push(dst_ref);
     Ok(())
 }

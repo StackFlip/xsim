@@ -3,6 +3,7 @@
 mod decode;
 pub(crate) mod events;
 mod finisher;
+mod heaps;
 mod state;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -26,6 +27,7 @@ use metal2vulkan_runtime::{
 };
 
 pub(crate) use finisher::PipelineFinisher;
+pub(crate) use heaps::{ProcessHeaps, texel_bytes};
 #[cfg(test)]
 use state::ClientScopeUsage;
 use state::{
@@ -294,6 +296,7 @@ pub(crate) enum PreparedNewTexture {
 
 pub(crate) struct AllocatedDeviceTexture {
     pub(crate) texture: Texture,
+    pub(crate) row: Option<Buffer>,
     pub(crate) assigned_idx: Option<u32>,
     pub(crate) actual_desc: TextureDescriptor,
     pub(crate) unused_idx: Option<u32>,
@@ -1525,23 +1528,56 @@ impl VulkanHost {
         })
     }
 
-    fn alloc_raw_device_texture_unlocked(
+    /// The buffer under a texture buffer that an app makes without one, and the bytes of its row.
+    /// The texture keeps the memory.
+    fn alloc_texture_buffer_memory(
         device: &Device,
         desc: &TextureDescriptor,
+    ) -> Result<(Buffer, u64), String> {
+        let row = u64::from(desc.width) * texel_bytes(desc.pixel_format);
+        let class = match desc.storage_mode {
+            StorageMode::Shared | StorageMode::Managed => MemoryClass::Shared,
+            StorageMode::Private | StorageMode::Memoryless => MemoryClass::Private,
+        };
+        let block = device
+            .take_block(class, row.max(4096))
+            .map_err(|e| format!("take_block(texture buffer) failed: {e}"))?;
+        let buffer = device
+            .new_buffer(block.id, 0, row, None)
+            .map_err(|e| format!("new_buffer(texture buffer, {row}) failed: {e}"))?;
+        Ok((buffer, row))
+    }
+
+    fn alloc_raw_device_texture_unlocked(
+        device: &Device,
+        desc: TextureDescriptor,
         reserved_idx: u32,
-    ) -> Result<(Texture, Option<u32>, Option<u32>), String> {
-        match device.new_texture(desc, Some(reserved_idx)) {
-            Ok(texture) => Ok((texture, Some(reserved_idx), None)),
+    ) -> Result<AllocatedDeviceTexture, String> {
+        let row = (desc.texture_type == TextureType::TextureBuffer)
+            .then(|| Self::alloc_texture_buffer_memory(device, &desc))
+            .transpose()?;
+        let make = |index| match &row {
+            Some((buffer, bytes)) => buffer.new_texture(&desc, index, 0, *bytes),
+            None => device.new_texture(&desc, index),
+        };
+        let (texture, assigned_idx, unused_idx) = match make(Some(reserved_idx)) {
+            Ok(texture) => (texture, Some(reserved_idx), None),
             Err(metal2vulkan_runtime::Error::Refused(
                 metal2vulkan_runtime::Refusal::TextureIndex { .. },
             )) => {
-                let texture = device
-                    .new_texture(desc, None)
-                    .map_err(|e| format!("new_texture(no index) failed: {e}"))?;
-                Ok((texture, None, Some(reserved_idx)))
+                let texture =
+                    make(None).map_err(|e| format!("new_texture(no index) failed: {e}"))?;
+                (texture, None, Some(reserved_idx))
             }
-            Err(e) => Err(format!("new_texture failed: {e}")),
-        }
+            Err(e) => return Err(format!("new_texture failed: {e}")),
+        };
+        Ok(AllocatedDeviceTexture {
+            texture,
+            row: row.map(|(buffer, _)| buffer),
+            assigned_idx,
+            actual_desc: desc,
+            unused_idx,
+        })
     }
 
     pub(crate) fn alloc_device_texture_unlocked(
@@ -1556,28 +1592,16 @@ impl VulkanHost {
                 | TextureUsage::RENDER_TARGET
                 | TextureUsage::PIXEL_FORMAT_VIEW;
         }
-        match Self::alloc_raw_device_texture_unlocked(&prep.device, &actual_desc, prep.reserved_idx)
+        match Self::alloc_raw_device_texture_unlocked(&prep.device, actual_desc, prep.reserved_idx)
         {
-            Ok((texture, assigned_idx, unused_idx)) => Ok(AllocatedDeviceTexture {
-                texture,
-                assigned_idx,
-                actual_desc,
-                unused_idx,
-            }),
             Err(_) if prep.widen_shared && actual_desc.usage != prep.orig_desc.usage => {
-                let (texture, assigned_idx, unused_idx) = Self::alloc_raw_device_texture_unlocked(
+                Self::alloc_raw_device_texture_unlocked(
                     &prep.device,
-                    &prep.orig_desc,
+                    prep.orig_desc,
                     prep.reserved_idx,
-                )?;
-                Ok(AllocatedDeviceTexture {
-                    texture,
-                    assigned_idx,
-                    actual_desc: prep.orig_desc,
-                    unused_idx,
-                })
+                )
             }
-            Err(e) => Err(e),
+            made => made,
         }
     }
 
@@ -1636,7 +1660,6 @@ impl VulkanHost {
         if let Some(unused) = alloc.unused_idx {
             self.release_unused_texture_index(unused);
         }
-        let assigned = alloc.assigned_idx;
         let vram_bytes = estimate_texture_vram_bytes(&alloc.actual_desc);
         let surface = if is_iosurface { iosurface_id } else { 0 };
         let result = self.insert_resource(
@@ -1646,7 +1669,8 @@ impl VulkanHost {
                 let scope = proc.client_scope;
                 let mut hosted = HostedTexture {
                     texture: alloc.texture,
-                    index: assigned,
+                    row: alloc.row,
+                    index: alloc.assigned_idx,
                     descriptor: alloc.actual_desc,
                     parent_ref: None,
                     iosurface_id: surface,
@@ -1676,7 +1700,7 @@ impl VulkanHost {
                             process_ref,
                             id,
                             hosted.texture.clone(),
-                            assigned,
+                            alloc.assigned_idx,
                             hosted.descriptor,
                         );
                         hosted.shared_iosurface = true;
@@ -1694,7 +1718,7 @@ impl VulkanHost {
         if !result
             .as_ref()
             .is_ok_and(|(_, created)| !created.3.reused_existing)
-            && let Some(idx) = assigned
+            && let Some(idx) = alloc.assigned_idx
         {
             self.release_unused_texture_index(idx);
         }
@@ -1744,6 +1768,7 @@ impl VulkanHost {
             derived_view_descriptor(base_desc, desc.pixel_format, tt, lvl_s, lvl_n, sl_n);
         let hosted = HostedTexture {
             texture: view,
+            row: None,
             index: view_idx,
             descriptor: view_desc,
             parent_ref: None,
@@ -1809,6 +1834,7 @@ impl VulkanHost {
                 id,
                 HostedTexture {
                     texture,
+                    row: None,
                     index,
                     descriptor,
                     parent_ref: None,
@@ -1908,6 +1934,7 @@ impl VulkanHost {
         let desc = derived_view_descriptor(base_desc, pixel_format, tt, lvl_s, lvl_n, sl_n);
         let hosted = HostedTexture {
             texture: view,
+            row: None,
             index: idx,
             descriptor: desc,
             parent_ref: Some(base_tex_ref),
@@ -3415,12 +3442,12 @@ impl VulkanHost {
     #[cfg(test)]
     pub(crate) fn test_new_texture(&self, desc: &TextureDescriptor) -> Result<Texture, String> {
         let reserved_idx = self.alloc_texture_index()?;
-        match Self::alloc_raw_device_texture_unlocked(&self.device, desc, reserved_idx) {
-            Ok((tex, _assigned_idx, unused_idx)) => {
-                if let Some(i) = unused_idx {
+        match Self::alloc_raw_device_texture_unlocked(&self.device, *desc, reserved_idx) {
+            Ok(made) => {
+                if let Some(i) = made.unused_idx {
                     self.release_unused_texture_index(i);
                 }
-                Ok(tex)
+                Ok(made.texture)
             }
             Err(e) => {
                 self.release_unused_texture_index(reserved_idx);
@@ -3595,6 +3622,9 @@ fn dispatch_delete_op(
     cbs_to_drain: &mut Vec<CommandBuffer>,
     deferred: &mut DeferredReleases,
 ) -> Result<(bool, Option<u32>, ResourceQuota), String> {
+    if let (1000 | 1001, Some(resource)) = (delete_op, obj_id) {
+        proc.heaps.free_part(resource);
+    }
     match delete_op {
         1000 => {
             let (removed, quota) = delete_buffer_deferred(proc, obj_id, cbs_to_drain, deferred);
@@ -3645,7 +3675,12 @@ fn dispatch_delete_op(
             None,
             ResourceQuota::None,
         )),
-        1010..=1012 => Ok((false, None, ResourceQuota::None)),
+        1012 => Ok((
+            obj_id.is_some_and(|id| proc.heaps.remove(id)),
+            None,
+            ResourceQuota::None,
+        )),
+        1010 | 1011 => Ok((false, None, ResourceQuota::None)),
         _ => Err(format!("invalid delete_op {delete_op}")),
     }
 }

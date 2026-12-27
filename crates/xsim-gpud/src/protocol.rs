@@ -41,6 +41,15 @@ pub const OP_SET_EVENT_VALUE: u32 = 30;
 pub const OP_NOTIFY_EVENT: u32 = 31;
 /// Turns the connection into the one that carries the event notifications of a process.
 pub const OP_LISTEN_EVENTS: u32 = 32;
+/// Heap size and alignment of the texture in the payload, or without one of a buffer of `arg0` bytes.
+pub const OP_HEAP_SIZE_AND_ALIGN: u32 = 33;
+/// A heap of `arg0` bytes.
+pub const OP_NEW_HEAP: u32 = 34;
+/// Size and used bytes of heap `arg0`.
+pub const OP_HEAP_USAGE: u32 = 35;
+/// In heap `arg0`, the texture in the payload, or without one a buffer of `arg1` bytes and options `arg2`.
+pub const OP_NEW_IN_HEAP: u32 = 36;
+pub const OP_MAKE_ALIASABLE: u32 = 37;
 
 pub const WRITTEN_LAZY_GPU_BIT: u32 = 0x8000_0000;
 pub const WRITTEN_SHMEM_BUF_BIT: u32 = 0x4000_0000;

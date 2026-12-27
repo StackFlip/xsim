@@ -21,7 +21,7 @@ use crate::backend::{
     ClientQuotaDelta, DeferredReleases, MAX_LOCKED_OP_RETRIES, PipelineFinisher,
     PreparedComputePipeline, PreparedReplaceRegion, PreparedSubmit, PresentedSurfaceRegistry,
     ProcessHandle, ProcessState, SubmitResult, SubmitStepOutcome, VulkanHost,
-    decode_texture_view_ex_req, pending_for_texture,
+    decode_texture_descriptor, decode_texture_view_ex_req, pending_for_texture,
 };
 use crate::config::DaemonArgs;
 use crate::display::{DisplayRouter, export_presented_dmabuf_since};
@@ -29,8 +29,9 @@ use crate::protocol::{
     FLAG_ASYNC_SHMEM_WRITEBACK, FLAG_HAS_DMABUF_FD, FLAG_HAS_SHMEM_FD, FLAG_INLINE_BYTES,
     FLAG_SYNC_TO_SHMEM, MAX_INLINE_BYTES, MAX_RESP_PAYLOAD, MmapReadOnly, MvhReq, MvhResp,
     OP_BIND_DEVICE_ENDPOINT, OP_COMPUTE_INFO, OP_DELETE_OBJECT, OP_GET_BYTES,
-    OP_GET_PRESENTED_DMABUF, OP_LISTEN_EVENTS, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE,
-    OP_NEW_COMPUTE_PIPELINE, OP_NEW_DEPTH_STENCIL, OP_NEW_EVENT, OP_NEW_FENCE, OP_NEW_FUNCTION,
+    OP_GET_PRESENTED_DMABUF, OP_HEAP_SIZE_AND_ALIGN, OP_HEAP_USAGE, OP_LISTEN_EVENTS,
+    OP_MAKE_ALIASABLE, OP_NEW_BUFFER, OP_NEW_COMMAND_QUEUE, OP_NEW_COMPUTE_PIPELINE,
+    OP_NEW_DEPTH_STENCIL, OP_NEW_EVENT, OP_NEW_FENCE, OP_NEW_FUNCTION, OP_NEW_HEAP, OP_NEW_IN_HEAP,
     OP_NEW_PROCESS, OP_NEW_RENDER_PIPELINE, OP_NEW_SAMPLER, OP_NEW_TEXTURE, OP_NEW_TEXTURE_VIEW,
     OP_NEW_TEXTURE_VIEW_EX, OP_NOTIFY_EVENT, OP_PING, OP_PRESENT_IOSURFACE, OP_READBACK_IOSURFACE,
     OP_RELEASE_IOSURFACE, OP_RELEASE_PROCESS, OP_REPLACE_REGION, OP_SET_CLIENT_SCOPE,
@@ -257,6 +258,11 @@ fn op_name(op: u32) -> &'static str {
         OP_SET_EVENT_VALUE => "OP_SET_EVENT_VALUE",
         OP_NOTIFY_EVENT => "OP_NOTIFY_EVENT",
         OP_LISTEN_EVENTS => "OP_LISTEN_EVENTS",
+        OP_HEAP_SIZE_AND_ALIGN => "OP_HEAP_SIZE_AND_ALIGN",
+        OP_NEW_HEAP => "OP_NEW_HEAP",
+        OP_HEAP_USAGE => "OP_HEAP_USAGE",
+        OP_NEW_IN_HEAP => "OP_NEW_IN_HEAP",
+        OP_MAKE_ALIASABLE => "OP_MAKE_ALIASABLE",
         _ => "UNKNOWN",
     }
 }
@@ -994,6 +1000,11 @@ fn dispatch_simple_request(
         OP_NEW_COMMAND_QUEUE | OP_NEW_SAMPLER | OP_NEW_DEPTH_STENCIL | OP_NEW_FENCE => {
             ok_or_err(req, dispatch_resource_op(host, req, payload))
         }
+        OP_HEAP_SIZE_AND_ALIGN
+        | OP_NEW_HEAP
+        | OP_HEAP_USAGE
+        | OP_NEW_IN_HEAP
+        | OP_MAKE_ALIASABLE => ok_or_err(req, dispatch_heap_op(host, req, payload)),
         OP_NEW_EVENT | OP_SET_EVENT_VALUE | OP_NOTIFY_EVENT => {
             ok_or_err(req, dispatch_event_op(host, req))
         }
@@ -1091,6 +1102,38 @@ fn dispatch_resource_op(
         }
         other => Err(format!("unexpected resource op {other}")),
     }
+}
+
+fn dispatch_heap_op(
+    host: &VulkanHost,
+    req: &MvhReq,
+    payload: &[u8],
+) -> Result<(MvhResp, Vec<u8>), String> {
+    let pref = req.process_ref;
+    let texture = !payload.is_empty();
+    let (value0, value1) = match req.op {
+        OP_HEAP_SIZE_AND_ALIGN if texture => {
+            host.heap_texture_size_and_align(pref, &decode_texture_descriptor(payload)?)?
+        }
+        OP_HEAP_SIZE_AND_ALIGN => host.heap_buffer_size_and_align(pref, req.arg0)?,
+        OP_NEW_HEAP => (host.new_heap(pref, req.arg0)?.into(), 0),
+        OP_HEAP_USAGE => host.heap_usage(pref, u64_to_u32(req.arg0, "heap_ref")?)?,
+        OP_NEW_IN_HEAP => {
+            let heap_ref = u64_to_u32(req.arg0, "heap_ref")?;
+            let made = if texture {
+                host.new_heap_texture(pref, heap_ref, payload)?
+            } else {
+                host.new_heap_buffer(pref, heap_ref, req.arg1, req.arg2)?
+            };
+            (made.into(), 0)
+        }
+        OP_MAKE_ALIASABLE => {
+            host.make_aliasable(pref, u64_to_u32(req.arg0, "resource_ref")?)?;
+            (0, 0)
+        }
+        other => return Err(format!("unexpected heap op {other}")),
+    };
+    Ok((MvhResp::ok(value0, value1), Vec::new()))
 }
 
 fn dispatch_event_op(host: &VulkanHost, req: &MvhReq) -> Result<(MvhResp, Vec<u8>), String> {
