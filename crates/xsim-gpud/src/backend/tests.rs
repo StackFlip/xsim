@@ -1745,6 +1745,45 @@ fn live_lavapipe_heap_counts_its_resources() {
 }
 
 #[test]
+fn live_lavapipe_accepts_heap_use_with_stages_and_slice_hints() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let queue = host.new_command_queue(pref, 0).expect("queue");
+    let raw = make_raw_texture_desc(2, 5, 80, 4, 4, 1, 2);
+    let (texture, ..) = host.new_texture(pref, &raw, false, 0).expect("texture");
+    let command = |id: u32, payload: &[u8]| {
+        let len = u32::try_from(8 + payload.len()).expect("length");
+        [&id.to_le_bytes()[..], &len.to_le_bytes(), payload].concat()
+    };
+    let submit = |render: &[Vec<u8>], blit: &[Vec<u8>]| {
+        let clear = build_test_render_pass_clear_cmd(texture, 4, 4, [1.0; 4]);
+        let render = [clear, render.concat()].concat();
+        let segments = pack_test_segments(&[
+            build_test_segment_block(0, 0, 0, &render),
+            build_test_segment_block(2, 0, 0, &blit.concat()),
+        ]);
+        host.submit_command_buffer(pref, queue, 1, 2, &segments)
+            .map(|done| done.status)
+    };
+    // As the app's driver sends them: one heap for two stages, and a scale of 2.
+    let heaps = [1, 0, 0, 0, 3, 0, 9, 0, 0, 0, 0, 0];
+    let scale = command(123, &2f32.to_le_bytes());
+    let hint = [texture.to_le_bytes(), [0; 4]].concat();
+    let hints = [command(310, &hint), command(311, &hint)];
+    assert_eq!(submit(&[command(27, &heaps), scale], &hints), Ok(4));
+
+    let missing_heaps = [3, 0, 0, 0, 3, 0, 9, 0, 0, 0, 0, 0];
+    let refused = submit(&[command(27, &missing_heaps)], &[]);
+    assert!(refused.is_err() || refused == Ok(5), "{refused:?}");
+    let unknown = [77, 0, 0, 0, 0, 0, 0, 0];
+    let refused = submit(&[], &[command(310, &unknown)]);
+    assert!(refused.is_err() || refused == Ok(5), "{refused:?}");
+}
+
+#[test]
 fn live_lavapipe_copies_to_and_from_a_texture_buffer() {
     let _guard = LIVE_VULKAN_LOCK
         .lock()

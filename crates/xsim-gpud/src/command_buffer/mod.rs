@@ -112,9 +112,10 @@ fn collect_render_cmd_refs(cmd_id: u32, pay: &[u8], refs: &mut Vec<u32>) -> Resu
         135 | 137 => collect_u32_table_refs(pay, 0, 4, refs)?,
         0..=5
         | 22..=25
+        | 27
         | 101..=109
         | 111..=121
-        | 124
+        | 123..=124
         | 126..=134
         | 136
         | 138
@@ -157,7 +158,7 @@ fn collect_compute_or_blit_cmd_refs(
         302 if pay.len() >= 8 => {
             push_unique_buf_ref(refs, u32_le(pay, 4).map_err(|_| ())?);
         }
-        303..=304 | 307..=309 | 315..=318 => {}
+        303..=304 | 307..=311 | 315..=318 => {}
         _ => return Err(()),
     }
     Ok(())

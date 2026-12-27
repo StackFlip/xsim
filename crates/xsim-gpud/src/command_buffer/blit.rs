@@ -343,7 +343,8 @@ fn execute_command(
             report.gpu_written_textures.push(tex_ref);
             Ok(())
         }
-        308 | 309 => {
+        // Hints to optimize a texture, or one level of a slice, for the GPU or the CPU.
+        308..=311 => {
             require_len(pay, 4, cmd_id)?;
             let _ = lookup_texture(
                 proc,

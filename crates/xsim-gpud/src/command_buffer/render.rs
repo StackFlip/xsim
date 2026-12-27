@@ -829,6 +829,8 @@ fn execute_command(
         22 | 148 | 149 => Ok(()),
         23 => require_len(pay, 4, cmd_id),
         24 | 25 => exec_render_fence(&mut state.enc, proc, cmd_id, pay),
+        // `useHeaps:count:stages:`: a count, two bytes of stages, then the heaps.
+        27 => validate_u32_list(cmd_id, pay, 6, "heap list").map(|_| ()),
         101..=109 | 115..=124 | 130..=138 => exec_render_state(state, proc, cmd_id, pay, report),
         110..=114 | 125..=129 | 141 | 142 => {
             exec_render_bindings(&mut state.enc, proc, cmd_id, pay, report)
@@ -1051,6 +1053,8 @@ fn exec_render_state_ext_geom(
             enc.set_tessellation_factor_buffer(buf, u64_le(pay, 4)?, u64_le(pay, 12)?)
                 .map_err(|e| format!("cmd 122 set_tessellation_factor_buffer failed: {e}"))
         }
+        // Only a pipeline with the scale enabled reads it, and the library makes none of those.
+        123 => require_len(pay, 4, cmd_id),
         124 => {
             require_len(pay, 8, cmd_id)?;
             let mode: TriangleFillMode = map_enum(
