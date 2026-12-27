@@ -160,7 +160,7 @@ sha256 = "8b6e5efe4342954421393934177760b710f67935f2eaa8a689e2bbc1eae7f179"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "607b99510cfa2a9c5d994683108f83a21452fa17158d78d3b82e9edfbd47683e"
+sha256 = "daf731e45f22d2e480cee85143f2c071c7f301b4e273502678df9c944802bd28"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"
@@ -240,7 +240,7 @@ sha256 = "bc1cbec1c05644c6a814ddeac04681dcf38fe1a201af138b2b2452bbffa9a603"
 [[files]]
 path = "display/xpc_abi.h"
 group = "display"
-sha256 = "9a3f149174aebf874fc5ed67b8145e86add8bd71e7e1d32c388b9601bdc15b90"
+sha256 = "048981e62e84899aa040f965f3ee2fdc41ee2e418d8f1f80b2f866b565ade303"
 
 [[files]]
 path = "display/xsim_diag_stderr.c"

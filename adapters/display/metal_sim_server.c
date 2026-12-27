@@ -3181,8 +3181,18 @@ static size_t compute_segment_send_len(const unsigned char *seg_ptr, size_t seg_
     return seg_len;
 }
 
+/* When a command buffer arrived here and when it went on to the host, in microseconds of host time. */
+struct CommandBufferTimes {
+    uint64_t arrived;
+    uint64_t submitted;
+};
+
+/* Message 100 tells that a command buffer is scheduled and carries its kernel times, message 101
+ * that it is completed and carries its GPU times. The app reads seconds of host time. The GPU times
+ * are those this server sees: they include the way to the host and back. */
 static int send_command_buffer_status_msg(xpc_connection_t conn, uint64_t msg_type,
-                                          uint64_t cmd_buf_ref, uint64_t status, uint64_t error)
+                                          uint64_t cmd_buf_ref, uint64_t status, uint64_t error,
+                                          struct CommandBufferTimes times)
 {
     xpc_object_t msg = xpc_dictionary_create(0, 0, 0);
     if (!msg) return 0;
@@ -3190,6 +3200,11 @@ static int send_command_buffer_status_msg(xpc_connection_t conn, uint64_t msg_ty
     xpc_dictionary_set_uint64(msg, "commandBufferRef", cmd_buf_ref);
     xpc_dictionary_set_uint64(msg, "status", status);
     xpc_dictionary_set_uint64(msg, "error", error);
+    int completed = msg_type == 101u;
+    uint64_t start = completed ? times.submitted : times.arrived;
+    uint64_t end = completed ? xsim_now_mono_us() : times.submitted;
+    xpc_dictionary_set_double(msg, "startTime", (double)start / 1e6);
+    xpc_dictionary_set_double(msg, "endTime", (double)end / 1e6);
     xpc_connection_send_message(conn, msg);
     xpc_release(msg);
     return 1;
@@ -3411,6 +3426,7 @@ struct AsyncWritebackJob {
     uint64_t cmd_buf_ref;
     uint64_t cb_status;
     uint64_t cb_error;
+    struct CommandBufferTimes times;
     int client_pid;
     int send_100;
     int counted_wb;
@@ -3499,7 +3515,7 @@ static void run_async_writeback(void *ctx)
     uint64_t t_wb_0 = g_frame_trace ? xsim_now_mono_us() : 0;
     size_t bytes_out = 0;
     if (job->send_100) {
-        send_command_buffer_status_msg(job->conn, 100u, job->cmd_buf_ref, 3u, 0u);
+        send_command_buffer_status_msg(job->conn, 100u, job->cmd_buf_ref, 3u, 0u, job->times);
     }
     for (size_t k = 0; k < job->count; ++k) {
         sync_tracked_buffer_out(0, job->lane, 1, job->seq, job->process_ref,
@@ -3507,7 +3523,7 @@ static void run_async_writeback(void *ctx)
     }
     uint64_t t_st_0 = g_frame_trace ? xsim_now_mono_us() : 0;
     send_command_buffer_status_msg(job->conn, 101u, job->cmd_buf_ref,
-                                   job->cb_status, job->cb_error);
+                                   job->cb_status, job->cb_error, job->times);
     if (g_frame_trace && job->count > 0u) {
         uint64_t t_end = xsim_now_mono_us();
         uint64_t wb_us = xsim_us_diff(t_wb_0, t_st_0);
@@ -3556,6 +3572,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
 
     uint64_t cmd_queue = xpc_dictionary_get_uint64(event, "commandQueue");
     uint64_t cmd_buf_ref = xpc_dictionary_get_uint64(event, "commandBufferRef");
+    struct CommandBufferTimes times = {xsim_now_mono_us(), 0};
     xpc_object_t segments = xpc_dictionary_get_value(event, "segments");
     size_t seg_count = segments ? xpc_array_get_count(segments) : 0;
 
@@ -4014,6 +4031,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
     unsigned char out_pay[4096];
     size_t out_len = 0;
     int vulkan_rc = -1;
+    times.submitted = xsim_now_mono_us();
     if (pack_ok) {
         uint32_t submit_flags = XSIM_MVH_FLAG_ASYNC_SHMEM_WRITEBACK |
                                 (total_pack_len ? XSIM_MVH_FLAG_INLINE_BYTES : 0u);
@@ -4264,6 +4282,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
             job->cmd_buf_ref = cmd_buf_ref;
             job->cb_status = cb_status;
             job->cb_error = cb_error;
+            job->times = times;
             job->client_pid = peer->client_pid;
             job->count = wb_count;
             if (wb_count > 0u) {
@@ -4272,7 +4291,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                 job->counted_wb = has_cpu_wb ? 1 : 0;
                 uint64_t t_st_0 = g_frame_trace ? xsim_now_mono_us() : 0;
                 int ok100 = send_command_buffer_status_msg(target_peer->connection, 100u,
-                                                           cmd_buf_ref, 3u, 0u);
+                                                           cmd_buf_ref, 3u, 0u, times);
                 if (g_frame_trace) {
                     status_us = xsim_us_diff(t_st_0, xsim_now_mono_us());
                 }
@@ -4335,8 +4354,10 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
         }
         uint64_t t_st_0 = g_frame_trace ? xsim_now_mono_us() : 0;
         if (sent_100_101) {
-            int ok100 = send_command_buffer_status_msg(target_peer->connection, 100u, cmd_buf_ref, 3u, 0u);
-            int ok101 = send_command_buffer_status_msg(target_peer->connection, 101u, cmd_buf_ref, cb_status, cb_error);
+            int ok100 = send_command_buffer_status_msg(target_peer->connection, 100u, cmd_buf_ref,
+                                                       3u, 0u, times);
+            int ok101 = send_command_buffer_status_msg(target_peer->connection, 101u, cmd_buf_ref,
+                                                       cb_status, cb_error, times);
             sent_100_101 = (ok100 && ok101) ? 1 : 0;
         }
         if (g_frame_trace) {
