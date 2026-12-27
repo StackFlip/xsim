@@ -49,6 +49,10 @@ pub(crate) struct ActiveRenderEncoder {
     pub vis_buf_ref: Option<u32>,
     pub vis_enabled: bool,
     pub vis_written: bool,
+    pub pipeline_ref: Option<u32>,
+    /// The bound references by shader stage (vertex, fragment) and slot; 0 is none.
+    pub bound_buffers: [[u32; 31]; 2],
+    pub bound_textures: [[u32; 128]; 2],
 }
 
 pub(crate) struct ActiveComputeEncoder {

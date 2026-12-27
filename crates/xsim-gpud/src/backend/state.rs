@@ -10,9 +10,9 @@ use crate::config::ClientQuotaConfig;
 
 use metal2vulkan::library::{Function, FunctionStage};
 use metal2vulkan_runtime::{
-    Block, Buffer, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState,
-    DepthStencilState, Fence, IndexGrant, NumberedSampler, RenderPipelineState, SamplerState,
-    Texture, TextureDescriptor,
+    BindingAccess, Block, Buffer, CommandBuffer, CommandBufferStatus, CommandQueue,
+    ComputePipelineState, DepthStencilState, Fence, IndexGrant, NumberedSampler,
+    RenderPipelineState, SamplerState, Stage, Texture, TextureDescriptor,
 };
 
 use crate::protocol::{MmapReadOnly, MmapShared, WRITTEN_HOST_IMPORTED_BIT, WRITTEN_SHMEM_BUF_BIT};
@@ -267,8 +267,39 @@ enum RenderPipelineSlotState {
     Failed(String),
 }
 
+/// Slots of its bound resources that a pipeline's functions write, by function: vertex, fragment.
+#[derive(Default)]
+pub(crate) struct ShaderWrites {
+    pub(crate) buffers: [Vec<u32>; 2],
+    pub(crate) textures: [Vec<u32>; 2],
+}
+
+impl ShaderWrites {
+    const NONE: &Self = &Self {
+        buffers: [Vec::new(), Vec::new()],
+        textures: [Vec::new(), Vec::new()],
+    };
+
+    fn of(state: &RenderPipelineState) -> Self {
+        let stages = [Stage::Vertex, Stage::Fragment];
+        Self {
+            buffers: stages.map(|stage| written_slots(state.buffer_accesses(stage))),
+            textures: stages.map(|stage| written_slots(state.texture_accesses(stage))),
+        }
+    }
+}
+
+fn written_slots(accesses: Vec<(u32, BindingAccess)>) -> Vec<u32> {
+    let writes = |access| matches!(access, BindingAccess::WriteOnly | BindingAccess::ReadWrite);
+    accesses
+        .into_iter()
+        .filter_map(|(slot, access)| writes(access).then_some(slot))
+        .collect()
+}
+
 pub(crate) struct AsyncRenderPipeline {
     inner: Mutex<RenderPipelineSlotState>,
+    writes: OnceLock<ShaderWrites>,
     ready_state: OnceLock<RenderPipelineState>,
     ready: Condvar,
     pending_count: Option<Arc<AtomicUsize>>,
@@ -282,6 +313,7 @@ impl AsyncRenderPipeline {
         }
         Arc::new(Self {
             inner: Mutex::new(RenderPipelineSlotState::Pending { retire_to: None }),
+            writes: OnceLock::new(),
             ready_state: OnceLock::new(),
             ready: Condvar::new(),
             pending_count,
@@ -307,6 +339,7 @@ impl AsyncRenderPipeline {
                 {
                     release_sampler_indices(pool, std::mem::take(&mut constexpr_sampler_indices));
                 }
+                self.writes.get_or_init(|| ShaderWrites::of(&state));
                 self.ready_state.get_or_init(|| state.clone());
                 RenderPipelineSlotState::Ready {
                     state,
@@ -364,6 +397,11 @@ impl AsyncRenderPipeline {
                 RenderPipelineSlotState::Failed(msg) => return Err(msg.clone()),
             }
         }
+    }
+
+    /// What the pipeline's functions write, known once `wait_state` has answered.
+    pub(crate) fn shader_writes(&self) -> &ShaderWrites {
+        self.writes.get().unwrap_or(ShaderWrites::NONE)
     }
 
     /// Hand unresolved indices to the compiler so reaping never waits for compilation.
