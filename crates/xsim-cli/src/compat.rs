@@ -154,6 +154,14 @@ fn handle_audit(args: &[String]) -> CliOutcome {
     if strict && !report.passed && outcome.exit_code == 0 {
         outcome.exit_code = 1;
     }
+    // A wrong directory must not look like a clean simulator.
+    if strict && report.logs_scanned == 0 {
+        outcome.exit_code = 1;
+        outcome.stderr = format!(
+            "compat audit error: no logs in `{}`; pass a device's session or host-logs directory\n",
+            logs_dir.display()
+        );
+    }
     outcome
 }
 
@@ -416,7 +424,29 @@ fn push_fmt(out: &mut String, args: Arguments<'_>) {
 mod tests {
     use std::time::Duration;
 
-    use super::{UNIX_EPOCH, matrix_timestamp, parse_matrix_args};
+    use super::{PathBuf, UNIX_EPOCH, handle_audit, matrix_timestamp, parse_matrix_args};
+
+    #[test]
+    fn strict_audit_fails_when_it_finds_no_logs() {
+        let dir = PathBuf::from(format!("/tmp/xsim-audit-empty-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("session/logs")).unwrap();
+        let args = |dir: &std::path::Path, strict: bool| {
+            let mut args = vec![dir.display().to_string()];
+            args.extend(strict.then(|| "--strict".to_owned()));
+            args
+        };
+
+        let strict = handle_audit(&args(&dir, true));
+        assert_eq!(strict.exit_code, 1);
+        assert!(strict.stdout.contains("logs=0"));
+        assert!(strict.stderr.contains("no logs in"));
+        assert_eq!(handle_audit(&args(&dir, false)).exit_code, 0);
+
+        std::fs::write(dir.join("session/logs/a.stdout.log"), "ready\n").unwrap();
+        let found = handle_audit(&args(&dir.join("session"), true));
+        assert_eq!((found.exit_code, found.stderr.as_str()), (0, ""));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn matrix_distinguishes_unknown_flags_from_missing_values() {
