@@ -2729,6 +2729,89 @@ static void handle_heap_command(struct Peer *peer, uint64_t seq, const unsigned 
     xpc_dictionary_set_data(reply, "replyData", values, count * sizeof(values[0]));
 }
 
+/* The operations of argument buffers, by the length of their command. */
+static int is_argument_command(uint32_t cmd_op, size_t cmd_len)
+{
+    switch (cmd_op) {
+    case 16u: return cmd_len >= 20u; /* new layout, from a description */
+    case 17u: return cmd_len >= 16u; /* new encoder of a layout */
+    case 19u: return cmd_len >= 44u; /* set the argument buffer or arguments */
+    case 35u: return cmd_len >= 24u; /* the place of a constant */
+    case 38u: return cmd_len >= 12u; /* GPU address of a buffer */
+    case 39u: return cmd_len >= 16u; /* resource ID of a sampler */
+    default: return 0;
+    }
+}
+
+static void handle_argument_command(struct Peer *peer, uint64_t seq, const unsigned char *cmd,
+                                    size_t cmd_len, xpc_object_t reply)
+{
+    uint32_t cmd_op = read_u32_le(cmd);
+    int new_object = cmd_op == 16u || cmd_op == 17u;
+    uint32_t op = XSIM_MVH_OP_GPU_RESOURCE_ID;
+    uint64_t arg0 = read_u32_le(cmd + 8), arg1 = 0, arg2 = 0;
+    const unsigned char *payload = 0;
+    size_t payload_len = 0;
+    switch (cmd_op) {
+    case 16u:
+        op = XSIM_MVH_OP_NEW_ARGUMENT_LAYOUT;
+        arg0 = 0;
+        payload = cmd + 20;
+        payload_len = read_u32_le(cmd + 12);
+        /* Too short a description is refused by the reader. */
+        if (payload_len > cmd_len - 20u) payload_len = cmd_len - 20u;
+        break;
+    case 17u: op = XSIM_MVH_OP_NEW_ARGUMENT_ENCODER; arg0 = read_u32_le(cmd + 12); break;
+    case 19u:
+        op = XSIM_MVH_OP_SET_ARGUMENTS;
+        payload = cmd + 12;
+        payload_len = cmd_len - 12u;
+        break;
+    case 35u:
+        op = XSIM_MVH_OP_CONSTANT_DATA_OFFSET;
+        arg1 = read_u32_le(cmd + 12);
+        arg2 = read_u64_le(cmd + 16);
+        break;
+    case 38u: op = XSIM_MVH_OP_GPU_ADDRESS; break;
+    default: break;
+    }
+    struct XsimMvhResp resp = {0};
+    char err_buf[256];
+    size_t err_len = 0;
+    int rc = vulkan_rpc_peer(peer, op, peer->process_ref, arg0, arg1, arg2,
+                             payload ? XSIM_MVH_FLAG_INLINE_BYTES : 0, -1, payload, payload_len,
+                             &resp, err_buf, sizeof(err_buf) - 1, &err_len);
+    if (rc != 0 || resp.status != 0) {
+        err_buf[err_len] = 0;
+        const char *emsg = err_len ? err_buf : "argument command failed";
+        if (new_object) {
+            set_new_object_error_reply_data(reply, emsg);
+        } else {
+            /* The app reads the value without looking at the error first. */
+            static const uint64_t nothing;
+            xpc_dictionary_set_string(reply, "error", emsg);
+            xpc_dictionary_set_data(reply, "replyData", &nothing, sizeof(nothing));
+        }
+        printf("metal-sim-server reply seq=%llu messageType=12 op=%u error=\"%s\" rc=%d status=%u\n",
+               (unsigned long long)seq, (unsigned)cmd_op, emsg, rc, (unsigned)resp.status);
+        return;
+    }
+    if (cmd_op == 16u) {
+        set_new_object_ref_reply_data(reply, 1, (uint32_t)resp.value0);
+    } else if (cmd_op == 17u) {
+        /* The ref, then the alignment in 16 bits and the length in 32, without padding. */
+        unsigned char made[16] = {0};
+        uint32_t ref = (uint32_t)resp.value0, length = (uint32_t)resp.value1;
+        uint16_t alignment = (uint16_t)(resp.value1 >> 32);
+        memcpy(made, &ref, sizeof(ref));
+        memcpy(made + 8, &alignment, sizeof(alignment));
+        memcpy(made + 10, &length, sizeof(length));
+        xpc_dictionary_set_data(reply, "replyData", made, sizeof(made));
+    } else if (cmd_op != 19u) {
+        xpc_dictionary_set_data(reply, "replyData", &resp.value0, sizeof(resp.value0));
+    }
+}
+
 /* Operations 28 (new), 29 (notify at a value) and 30 (set the value) on events. */
 static void handle_event_command(struct Peer *peer, uint64_t seq, const unsigned char *cmd,
                                  size_t cmd_len, xpc_object_t reply)
@@ -3021,6 +3104,10 @@ static void handle_vulkan_dispatch(struct Peer *peer, uint64_t seq,
     }
     if (cmd_ptr && is_heap_command(cmd_op, cmd_len)) {
         handle_heap_command(peer, seq, cmd_ptr, cmd_op, reply);
+        return;
+    }
+    if (cmd_ptr && is_argument_command(cmd_op, cmd_len)) {
+        handle_argument_command(peer, seq, cmd_ptr, cmd_len, reply);
         return;
     }
     if (cmd_ptr && cmd_len >= 12 && (cmd_op == 33u || cmd_op == 34u)) {

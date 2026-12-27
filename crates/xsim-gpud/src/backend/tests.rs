@@ -3498,3 +3498,171 @@ fn live_lavapipe_present_iosurface_drains_holder_in_flight_cbs() {
     drop((prepared.src_tex, prepared.pending_cbs));
     assert!(host.shutdown());
 }
+
+#[test]
+fn live_lavapipe_answers_addresses_and_resource_ids() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let new_buffer = || {
+        host.new_buffer(pref, 64, 0, 4096, None, &[])
+            .expect("buffer")
+            .0
+    };
+    let (first, second) = (new_buffer(), new_buffer());
+    let address = host.gpu_address(pref, first).expect("address");
+    assert_ne!(address, 0);
+    assert_eq!(host.gpu_address(pref, first), Ok(address));
+    assert_ne!(host.gpu_address(pref, second), Ok(address));
+
+    let raw = make_raw_texture_desc(2, 1, 80, 4, 4, 1, 2);
+    let new_texture = || host.new_texture(pref, &raw, false, 0).expect("texture").0;
+    let (texture, other) = (new_texture(), new_texture());
+    let id = host.gpu_resource_id(pref, texture).expect("id");
+    assert_ne!(id, 0);
+    assert_ne!(host.gpu_resource_id(pref, other), Ok(id));
+
+    assert!(host.gpu_address(pref, texture).is_err());
+    assert!(host.gpu_resource_id(pref, first).is_err());
+    assert!(host.gpu_address(pref + 1, first).is_err());
+}
+
+fn test_words(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// Two buffers, a texture and a constant, as `newArgumentEncoderWithArguments:` describes them.
+fn test_argument_description() -> Vec<u8> {
+    let member = |offset: u32, id: u32, kind: u32, count: u32, ty: &[u32]| {
+        let place = [test_words(&[offset, id, 57, 0, 0, 1]), vec![0]].concat();
+        let binding = [
+            test_words(&[kind, id, count]),
+            test_words(ty),
+            vec![0xff; 8],
+        ]
+        .concat();
+        [vec![0], place, binding].concat()
+    };
+    [
+        b"MTLPSBIN".to_vec(),
+        test_words(&[2, 1, 3]),
+        member(0, 0, 0x222, 2, &[3, 0, 0, 4, 4, 0]),
+        member(16, 4, 0x204, 1, &[0, 2, 0]),
+        member(24, 6, 0x208, 1, &[3, 0, 0, 4, 4, 0]),
+    ]
+    .concat()
+}
+
+/// A request of the app's driver that sets arguments.
+fn test_argument_request(kind: u8, index: u64, count: u64, values: &[u32]) -> Vec<u8> {
+    let place = [index.to_le_bytes(), count.to_le_bytes()].concat();
+    [&[kind][..], &place, &[0; 3], &test_words(values)].concat()
+}
+
+#[test]
+fn live_lavapipe_argument_encoder_writes_addresses_and_ids_for_the_app() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let layout = host
+        .new_argument_layout(pref, &test_argument_description())
+        .expect("layout");
+    let (encoder, length, alignment) = host.new_argument_encoder(pref, layout).expect("encoder");
+    assert_eq!((length, alignment), (32, 8));
+
+    let fd = crate::protocol::create_memfd_with_bytes("shm-arguments", &[7u8; 128], 4096);
+    let target = host
+        .new_buffer(pref, 128, 0, 4096, Some(fd), &[])
+        .expect("target")
+        .0;
+    let new_buffer = || {
+        host.new_buffer(pref, 64, 0, 4096, None, &[])
+            .expect("buffer")
+            .0
+    };
+    let (first, second) = (new_buffer(), new_buffer());
+    let raw = make_raw_texture_desc(2, 1, 80, 4, 4, 1, 2);
+    let texture = host.new_texture(pref, &raw, false, 0).expect("texture").0;
+    let set = |kind, index, count, values: &[u32]| {
+        host.set_arguments(
+            pref,
+            encoder,
+            &test_argument_request(kind, index, count, values),
+        )
+    };
+    assert!(set(1, 0, 1, &[first, 0, 0]).is_err(), "no argument buffer");
+    assert!(host.constant_data_offset(pref, encoder, target, 6).is_err());
+    set(0, 0, 1, &[target, 64, 0]).expect("argument buffer");
+    set(1, 0, 2, &[first, 0, 0, second, 16, 0]).expect("buffers");
+    set(2, 4, 1, &[texture, 0, 0]).expect("texture");
+    assert_eq!(host.constant_data_offset(pref, encoder, target, 6), Ok(88));
+    assert!(host.constant_data_offset(pref, encoder, first, 6).is_err());
+
+    let argument = |at: usize| {
+        let handle = host.process(pref).unwrap();
+        let proc = handle.lock().unwrap();
+        let hosted = proc.buffers.get(&target).expect("target");
+        let shmem = hosted.guest_shmem.as_ref().expect("shared with the app");
+        let bytes = shmem.as_slice()[at..at + 8].try_into();
+        u64::from_le_bytes(bytes.expect("eight bytes"))
+    };
+    assert_eq!(Ok(argument(64)), host.gpu_address(pref, first));
+    assert_eq!(argument(72), host.gpu_address(pref, second).unwrap() + 16);
+    assert_eq!(Ok(argument(80)), host.gpu_resource_id(pref, texture));
+    assert_eq!(argument(56), 0x0707_0707_0707_0707);
+    set(1, 1, 1, &[0, 0, 0]).expect("nil");
+    assert_eq!(argument(72), 0);
+
+    assert!(set(1, 7, 1, &[first, 0, 0]).is_err(), "no such argument");
+    assert!(
+        set(1, 0, 1, &[target + 100, 0, 0]).is_err(),
+        "no such buffer"
+    );
+    assert!(set(1, 0, u64::MAX, &[first, 0, 0]).is_err(), "too few refs");
+    assert!(set(1, u64::MAX, 2, &[first, 0, 0, first, 0, 0]).is_err());
+    assert!(set(9, 0, 1, &[first, 0, 0]).is_err(), "no such kind");
+    set(0, 0, 1, &[target, 120, 0]).expect("argument buffer");
+    assert!(
+        set(2, 4, 1, &[texture, 0, 0]).is_err(),
+        "outside the buffer"
+    );
+
+    assert_eq!(host.delete_object(pref, 1010, layout.into()), Ok(true));
+    set(0, 0, 1, &[target, 0, 0]).expect("the encoder keeps its layout");
+    set(2, 4, 1, &[texture, 0, 0]).expect("texture");
+    assert_eq!(host.delete_object(pref, 1011, encoder.into()), Ok(true));
+    assert!(set(0, 0, 1, &[target, 0, 0]).is_err());
+}
+
+#[test]
+fn live_lavapipe_keeps_the_memory_of_a_buffer_with_a_known_address() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let pref = host.new_process();
+    let handle = host.process(pref).unwrap();
+    let queue_ref = host.new_command_queue(pref, 64).expect("queue");
+    let fd = crate::protocol::create_memfd_with_bytes("shm-address", &[1u8; 64], 4096);
+    let (buffer, _) = host
+        .new_buffer(pref, 64, 0, 4096, Some(fd), &[])
+        .expect("buffer");
+    let address = host.gpu_address(pref, buffer).expect("address");
+    {
+        let proc = &mut *handle.lock().unwrap();
+        push_test_in_flight_buffers(proc, queue_ref, vec![buffer], vec![], true);
+        let hosted = proc.buffers.get_mut(&buffer).expect("hosted");
+        hosted.guest_shmem.as_mut().expect("shmem").as_mut_slice()[0] = 99;
+    }
+    let submit = host
+        .prepare_submit(&mut handle.lock().unwrap(), Some(&[buffer]), 0, &[])
+        .expect("prepare");
+    // It waits for the earlier work instead of moving the buffer.
+    assert_eq!(submit.pending_cbs.len(), 1);
+    assert_eq!(host.gpu_address(pref, buffer), Ok(address));
+    VulkanHost::drain_cbs(&submit.pending_cbs).expect("wait");
+}

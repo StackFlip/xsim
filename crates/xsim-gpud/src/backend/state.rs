@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
-use super::ProcessHeaps;
 use super::events::ProcessEvents;
+use super::{ProcessArguments, ProcessHeaps};
 use crate::config::ClientQuotaConfig;
 
 use metal2vulkan::library::{Function, FunctionStage};
@@ -182,6 +182,36 @@ impl HostedBuffer {
             .contents()
             .ok_or_else(|| "Shared buffer unexpectedly has no host mapping".to_owned())?;
         Ok((len, contents))
+    }
+
+    /// Write into the buffer as the app would: into the memory it shares, or else the buffer's own.
+    pub(crate) fn write_from_guest(&mut self, offset: u64, bytes: &[u8]) -> Result<(), String> {
+        let length = self.buffer.length();
+        let end = offset.checked_add(bytes.len() as u64);
+        if end.is_none_or(|end| end > length) {
+            return Err(format!(
+                "{} bytes at {offset} do not fit in a buffer of {length} bytes",
+                bytes.len()
+            ));
+        }
+        let start = usize::try_from(offset).map_err(|e| format!("buffer offset {offset}: {e}"))?;
+        if let Some(shmem) = self.guest_shmem.as_mut() {
+            return shmem
+                .as_mut_slice()
+                .get_mut(start..start + bytes.len())
+                .map(|place| place.copy_from_slice(bytes))
+                .ok_or_else(|| format!("offset {offset} lies outside the shared memory"));
+        }
+        let contents = self
+            .buffer
+            .contents()
+            .ok_or("the app cannot write into a private buffer")?;
+        // SAFETY: `contents` points to `length` mapped bytes, and `start` is at most that.
+        let place = unsafe { contents.as_ptr().add(start) };
+        // SAFETY: `start + bytes.len()` is at most `length`, as checked above, and `bytes` is
+        // the caller's own memory.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), place, bytes.len()) };
+        Ok(())
     }
 
     pub(crate) fn sync_from_guest_shmem(&self) -> Result<usize, String> {
@@ -723,6 +753,7 @@ pub(crate) struct ProcessState {
     pub(crate) fences: BTreeMap<u32, Fence>,
     pub(crate) events: ProcessEvents,
     pub(crate) heaps: ProcessHeaps,
+    pub(crate) arguments: ProcessArguments,
     pub(crate) functions: BTreeMap<u32, HostedFunction>,
     pub(crate) render_pipelines: BTreeMap<u32, HostedRenderPipeline>,
     pub(crate) pending_render_pipelines: Arc<AtomicUsize>,
@@ -747,6 +778,7 @@ impl ProcessState {
             fences: BTreeMap::new(),
             events: ProcessEvents::default(),
             heaps: ProcessHeaps::default(),
+            arguments: ProcessArguments::default(),
             functions: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
             pending_render_pipelines: Arc::new(AtomicUsize::new(0)),
