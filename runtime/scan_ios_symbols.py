@@ -244,9 +244,11 @@ def parse_metal_ops(xsim_root: Path) -> tuple[list[str], list[int], list[int]]:
         if not fpath.is_file():
             continue
         text = fpath.read_text(encoding="utf-8")
-        fn_m = re.search(r"fn execute_command\b.*?match cmd_id \{(.*?)\n\s*\}", text, re.S)
+        # The table ends at the brace below its own `match`, not at one that closes an arm.
+        fn_m = re.search(r"fn execute_command\b.*?\n( *)match cmd_id \{(.*?)\n\1\}", text, re.S)
         if fn_m:
-            cmd_opcodes.update(_expand_cmd_match_arms(fn_m.group(1)))
+            arms = re.findall(rf"^{fn_m.group(1)}    (\S.*)$", fn_m.group(2), re.M)
+            cmd_opcodes.update(_expand_cmd_match_arms("\n".join(arms)))
     return rpc_ops, sorted(server_ops), sorted(cmd_opcodes)
 
 
