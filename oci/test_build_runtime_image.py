@@ -85,6 +85,7 @@ class RuntimeStagingTests(unittest.TestCase):
         self.rootfs = self.context / "darling-rootfs"
         self.darling = self.rootfs / "usr/libexec/darling"
         self.enterContext(patch.object(oci_build.prepare_runtime, "compile_appctl_bridge", side_effect=write_appctl))
+        self.enterContext(patch.object(oci_build.prepare_runtime, "bridge_tool", side_effect=str))
         self.enterContext(patch.object(oci_build, "darling_headers", return_value=HEADERS))
 
     def test_prune_darling_rootfs(self) -> None:
@@ -640,6 +641,7 @@ class BuildRuntimeImageTests(unittest.TestCase):
                         build_runtime_image=lambda **_: "0" * 64,
                         import_emulated_image=lambda *_: None,
                     ),
+                    patch.object(oci_build.prepare_runtime, "bridge_tool", side_effect=str),
                     patch.object(oci_build, "build_staged_artifacts") as build,
                     patch("builtins.print"),
                 ):
@@ -752,6 +754,13 @@ class BuildRuntimeImageTests(unittest.TestCase):
             builder.assert_not_called()
             foundation.touch()
             self.assertEqual(oci_build.darling_headers(Path(tmp)), sdk)
+            with (
+                patch.object(oci_build, "ensure_builder_image") as builder,
+                patch.object(oci_build.prepare_runtime, "bridge_tool", side_effect=FileNotFoundError("clang-21")),
+                self.assertRaisesRegex(FileNotFoundError, "clang-21"),
+            ):
+                oci_build.main(["--forks-dir", tmp, "--build-dir", tmp, "--skip-fork-check", "--min-free-gib", "0"])
+            builder.assert_not_called()
         self.assertIn("/opt/xsim/prebuilt/xsim-appctl", oci_build.RUNTIME_IMAGE_PROBE)
 
     def test_runtime_containerfile_contract(self) -> None:

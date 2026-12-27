@@ -1124,6 +1124,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise FileNotFoundError(f"missing migrated adapter source {CONFIGD_SOURCE}")
     build_adapters.verify_adapter_sources(ADAPTERS_DIR)
     headers = darling_headers(args.forks_dir.resolve())
+    # `xsim-appctl` is compiled on this computer after everything else. Look for its tools before the long build.
+    for tool in ("clang", "ld64.lld"):
+        prepare_runtime.bridge_tool(tool)
 
     check_disk_floor(args.build_dir, args.min_free_gib)
 
