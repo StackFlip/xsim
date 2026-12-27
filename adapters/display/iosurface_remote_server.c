@@ -571,6 +571,15 @@ static uint32_t copy_attachments(struct Allocation *a, xpc_object_t reply)
     return 0;
 }
 
+/* CoreVideo asks for the colour matrix (method 26) before it stores a new one. Without an answer it stores
+ * nothing, and video that names BT.709 is shown with the matrix of BT.601. */
+static uint32_t copy_matrix(struct Allocation *a, xpc_object_t reply)
+{
+    uint64_t matrix = a->attachments ? xpc_dictionary_get_uint64(a->attachments, "YCbCrMatrixIndex") : 0;
+    if (reply) xpc_dictionary_set_uint64(reply, "YCbCrMatrixIndex", matrix);
+    return 0;
+}
+
 static int ensure_cached_state(struct Allocation *a)
 {
     if (a->cached_state_valid) return 0;
@@ -859,7 +868,7 @@ static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t rep
     }
     if (method == 2) return create_or_lookup(peer, request, reply);
     if (method != 3 && method != 4 && method != 5 && method != 6 &&
-        (method < 9 || method > 17) && (method < 20 || method > 23)) {
+        (method < 9 || method > 17) && (method < 20 || method > 23) && method != 26) {
         diag_keys("unsupported_method", peer, request, method);
         return UNSUPPORTED;
     }
@@ -893,6 +902,7 @@ static uint32_t handle(struct Peer *peer, xpc_object_t request, xpc_object_t rep
         return handle_use_count(a, r, method, request, reply);
     if (method == 20) return set_attachments(a, request);
     if (method == 21) return copy_attachments(a, reply);
+    if (method == 26) return copy_matrix(a, reply);
     if (method == 13) return handle_set_purgeable(a, request, reply);
     if (method == 14) {
         if (!reply) return 0;

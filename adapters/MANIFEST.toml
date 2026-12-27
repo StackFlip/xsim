@@ -145,7 +145,7 @@ sha256 = "76179a69f8ae1de996d4d0164d409954628b54a8c303c459e052bd25feaefc84"
 [[files]]
 path = "display/iosurface_remote_server.c"
 group = "display"
-sha256 = "64101762098bdd6b1ffe6d9e1aa3ab9c1ce4ead65c02ccc32b21b887cb52e44c"
+sha256 = "20cd9743d9d4227bd8e93b2c40304c9e8dfe8187bb2c8b7feb29676b4e78e32d"
 
 [[files]]
 path = "display/metal_host_compat.c"

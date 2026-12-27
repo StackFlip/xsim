@@ -319,7 +319,7 @@ const TIER3_MACH_RULES: &[CatalogRule] = &[
 ];
 
 const IMPLEMENTED_IOSURFACE_METHODS: &[u32] = &[
-    0, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23,
+    0, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 26,
 ];
 
 const ADDITIONAL_CATALOG_RULES: &[CatalogRule] = &[

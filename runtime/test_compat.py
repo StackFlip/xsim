@@ -164,6 +164,9 @@ void* __bsd_syscall_table[600] = {
         rust_tier2 = {int(m.group(1)) for m in re.finditer(r"rule_bsd_tier2\(\s*(\d+),", rust_compat)}
         self.assertEqual(scan_ios_symbols.TIER3_BSD_SYSCALLS, rust_tier3)
         self.assertEqual(scan_ios_symbols.TIER2_BSD_SYSCALLS, rust_tier2)
+        rust_methods = re.search(r"IMPLEMENTED_IOSURFACE_METHODS: &\[u32\] = &\[([^]]*)\]", rust_compat)
+        assert rust_methods is not None
+        self.assertEqual(methods, [int(m) for m in re.findall(r"\d+", rust_methods.group(1))])
 
     def test_scan_ios_runtime_end_to_end_synthetic_tree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
