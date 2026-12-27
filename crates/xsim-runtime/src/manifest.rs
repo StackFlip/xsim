@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::guest_abi::{AbiGuestArch, AbiHostArch};
+use crate::translations::RECORDED;
 use crate::{
     CONTAINER_CORESIM_MOUNT, CONTAINER_OVERLAY_MOUNT, CONTAINER_PREFIX_MOUNT,
     CONTAINER_PREPARED_MOUNT, CONTAINER_RUNTIME_MOUNT, CONTAINER_SESSION_MOUNT,
@@ -129,6 +130,8 @@ pub(crate) const SELINUX_ENFORCE: &str = "/sys/fs/selinux/enforce";
 
 /// In-container read-only mount point for staged `dyld_sim_shared_cache` files.
 pub const CONTAINER_DYLD_CACHE_MOUNT: &str = "/var/lib/xsim/dyld-cache";
+/// In-container mount point of the recording in the dyld cache, see [`crate::CacheTranslations`].
+const CONTAINER_RECORDED_MOUNT: &str = "/var/lib/xsim/dyld-cache/recorded";
 /// In-container path where `in_container_boot.py` is bind-mounted read-only.
 pub const CONTAINER_BOOT_SCRIPT_MOUNT: &str = "/usr/local/libexec/xsim/in_container_boot.py";
 
@@ -1863,6 +1866,11 @@ impl PreparedSessionLaunch {
         }
         if let Some(dyld) = &self.manifest.dyld_cache {
             mounts.push((path_str(&dyld.path), CONTAINER_DYLD_CACHE_MOUNT, "ro"));
+            // Programs add to this file while the first device of a runtime runs.
+            let recorded = dyld.path.join(RECORDED);
+            if recorded.is_file() {
+                mounts.push((path_str(&recorded), CONTAINER_RECORDED_MOUNT, "rw"));
+            }
         }
         for (host, target, mode) in mounts {
             argv.extend(["-v".to_owned(), format!("{host}:{target}:{mode}")]);
@@ -2541,6 +2549,35 @@ mod tests {
                 .windows(2)
                 .any(|w| w == ["--security-opt", "apparmor=unconfined"])
         );
+    }
+
+    #[test]
+    fn programs_can_write_only_an_existing_recording_of_the_cache() -> std::io::Result<()> {
+        let cache = PathBuf::from(format!("/tmp/xsim-cache-mount-{}", std::process::id()));
+        fs::create_dir_all(&cache)?;
+        let mut launch = sample_launch(ContainerEngine::Podman);
+        if let Some(meta) = &mut launch.manifest.dyld_cache {
+            meta.path.clone_from(&cache);
+        }
+        let mounts = || {
+            launch
+                .to_detached_run_argv()
+                .map(|(_, argv)| argv.join(" "))
+        };
+        let read_only = format!("{}:{CONTAINER_DYLD_CACHE_MOUNT}:ro", cache.display());
+        let recorded = format!("{}/recorded:{CONTAINER_RECORDED_MOUNT}:rw", cache.display());
+        let argv = mounts().map_err(std::io::Error::other)?;
+        assert!(
+            argv.contains(&read_only) && !argv.contains("recorded"),
+            "{argv}"
+        );
+        fs::write(cache.join(RECORDED), "")?;
+        let argv = mounts().map_err(std::io::Error::other)?;
+        assert!(
+            argv.contains(&read_only) && argv.contains(&recorded),
+            "{argv}"
+        );
+        fs::remove_dir_all(cache)
     }
 
     #[test]

@@ -35,6 +35,12 @@ xsim simctl list runtimes --json
 At the end, `xsim` starts one device to make the first start of new devices faster.
 See [Boot and readiness](configuration.md#boot-and-readiness) for how to switch that off.
 
+An `x86_64` computer must translate the code of an `arm64` runtime. The first device
+therefore also records which parts of the system libraries programs use, and opens
+two apps for that. `xsim` then translates these parts once, in about a minute, into
+files next to the library cache (0.7 GB). All programs share them. A refresh for
+another image translates the same parts again without a new recording.
+
 To supply an existing pair, add `--catalog-dir "$CATALOG"` or set
 `XSIM_CATALOG_DIR`. The flag takes precedence. Invalid inputs fail preparation
 without falling back to generation.

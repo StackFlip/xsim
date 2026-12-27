@@ -1850,7 +1850,11 @@ fn wait_for_bootstatus_ready(
     }
 }
 
-fn exec_bootstatus(ctx: &SimctlContext, selector: &str, boot_if_needed: bool) -> SimctlOutcome {
+pub(crate) fn exec_bootstatus(
+    ctx: &SimctlContext,
+    selector: &str,
+    boot_if_needed: bool,
+) -> SimctlOutcome {
     let start = Instant::now();
     let mut warnings = String::new();
     let timeout = bootstatus_timeout(&ctx.env_vars, &mut warnings);

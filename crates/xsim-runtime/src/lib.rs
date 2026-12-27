@@ -16,6 +16,7 @@ pub mod refresh;
 pub mod supervisor;
 #[cfg(test)]
 mod test_support;
+mod translations;
 pub mod tz;
 
 pub use dyld_cache::shared_cache_hint;
@@ -38,6 +39,7 @@ pub use prepare::{
     preflight_dmg_add, remove_prepared_runtime_tree, validate_catalog_dir, validate_coresim_root,
 };
 pub use refresh::{RuntimeRefreshInput, refresh_runtime};
+pub use translations::{CacheTranslations, TranslateInput};
 
 use std::fmt;
 use std::path::PathBuf;
