@@ -9,7 +9,7 @@ use metal2vulkan_runtime::{
 
 use super::bindings::{
     for_each_buffer_binding, for_each_sampler_binding, for_each_sampler_lod_binding,
-    for_each_texture_binding, lookup_opt_sampler,
+    for_each_texture_binding, lookup_opt_sampler, use_resources,
 };
 use super::{
     ActiveEncoder, ActiveRenderEncoder, ExecutionReport, lookup_buffer, lookup_fence,
@@ -1140,27 +1140,6 @@ fn exec_render_state_ext_geom(
     }
 }
 
-fn mark_render_used_buffers(
-    proc: &ProcessState,
-    cmd_id: u32,
-    pay: &[u8],
-    report: &mut ExecutionReport,
-) -> Result<(), String> {
-    let count = validate_u32_list(cmd_id, pay, 8, "resource list")?;
-    for i in 0..count {
-        let res_ref = u32_le(pay, 8 + i * 4)?;
-        if res_ref == 0 {
-            continue;
-        }
-        if proc.buffers.contains_key(&res_ref) {
-            report.gpu_touched_buffers.push(res_ref);
-        } else if proc.textures.contains_key(&res_ref) {
-            report.gpu_touched_textures.push(res_ref);
-        }
-    }
-    Ok(())
-}
-
 fn exec_render_state_ext_view(
     state: &mut ActiveRenderEncoder,
     proc: &ProcessState,
@@ -1209,7 +1188,9 @@ fn exec_render_state_ext_view(
             .memory_barrier()
             .map_err(|e| format!("cmd 133 memory_barrier failed: {e}")),
         134 => validate_u32_list(cmd_id, pay, 4, "heap list").map(|_| ()),
-        135 | 137 => mark_render_used_buffers(proc, cmd_id, pay, report),
+        135 | 137 => use_resources(proc, cmd_id, pay, report, |resource, usage| {
+            state.enc.use_resource(resource, usage)
+        }),
         136 => {
             require_len(pay, 4, cmd_id)?;
             state.enc.set_line_width(f32_le(pay, 0)?);
