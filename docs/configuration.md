@@ -53,6 +53,11 @@ absolute directory overrides. The defaults below use shell notation.
     the simulator starts with `slirp4netns` instead, and apps are online as soon
     as the network returns. Without `slirp4netns` it starts with a loopback
     address only.
+  - With `pasta` older than `2025_01_21`, such as the version in Ubuntu 24.04,
+    an app that connects to a closed port waits for its own timeout instead of
+    getting "connection refused". This is a [fixed bug in
+    `pasta`](https://passt.top/passt/commit/?id=db2c91ae86c7); install a newer
+    `passt` package to get the error at once.
 - `XSIM_GPUD_BIN` and `XSIM_SERVE_BIN` override executable paths. The
   [launcher](../crates/xsim-simctl/src/session.rs) looks for `xsim-gpud` and
   `xsim-serve` beside the current executable, then on `PATH`.
