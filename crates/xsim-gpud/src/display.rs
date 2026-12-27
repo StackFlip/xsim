@@ -174,7 +174,8 @@ struct GpuCanvas {
     height: u32,
     pixel_format: PixelFormat,
     wire_pixel_format: u32,
-    surface: Option<Surface>,
+    /// Only kept alive: the shared memory behind `texture` is its.
+    _surface: Option<Surface>,
     texture: Texture,
     export_fd: Option<Arc<OwnedFd>>,
     export_offset: u64,
@@ -182,7 +183,6 @@ struct GpuCanvas {
     export_size: u64,
     export_memory_type: u32,
     drm_modifier: u64,
-    released_to_external: bool,
     seeded: bool,
 }
 
@@ -560,14 +560,6 @@ impl DisplayPresenter {
         if self.fault == Some(PresentFault::Encode) {
             return Err("injected blit encoding failure".to_owned());
         }
-        if canvas.released_to_external
-            && let Some(surface) = &canvas.surface
-        {
-            surface
-                .external_writes_done()
-                .map_err(|e| format!("external_writes_done failed: {e}"))?;
-            canvas.released_to_external = false;
-        }
         let cb = self
             .queue
             .command_buffer()
@@ -586,10 +578,6 @@ impl DisplayPresenter {
                 slot,
             )?;
         }
-        if let Some(surface) = &canvas.surface {
-            blit.release_surface_to_external(surface)
-                .map_err(|e| format!("display release_surface_to_external failed: {e}"))?;
-        }
         blit.end_encoding();
         PresentedDmaBuf::snapshot(canvas, req).publish_on_completion(&cb, &self.latest_dmabuf)?;
         #[cfg(test)]
@@ -598,7 +586,6 @@ impl DisplayPresenter {
         }
         cb.commit()
             .map_err(|e| format!("display cb.commit failed: {e}"))?;
-        canvas.released_to_external = canvas.surface.is_some();
         canvas.seeded = true;
         Ok(cb)
     }
@@ -661,16 +648,14 @@ impl DisplayPresenter {
         req: &PresentIosurfaceReq,
         desc: &TextureDescriptor,
     ) -> Result<GpuCanvas, String> {
-        let spec = SurfaceSpec {
-            handle: ExportHandle::DmaBuf,
-            pitch_multiple: 256,
-            start_multiple: 256,
-            planes: &[PlaneSpec {
-                descriptor: *desc,
-                index: None,
-                rows_below: 0,
-            }],
-        };
+        let planes = [PlaneSpec {
+            descriptor: *desc,
+            index: None,
+            rows_below: 0,
+        }];
+        let mut spec = SurfaceSpec::new(ExportHandle::DmaBuf, &planes);
+        spec.pitch_multiple = 256;
+        spec.start_multiple = 256;
         let exported = self.device.new_exported_surface(&spec).ok();
         #[cfg(test)]
         let exported = exported.filter(|_| self.fault != Some(PresentFault::Export));
@@ -701,7 +686,7 @@ impl DisplayPresenter {
             height: req.height,
             pixel_format: desc.pixel_format,
             wire_pixel_format: req.pixel_format,
-            surface: None,
+            _surface: None,
             texture: tex,
             export_fd: None,
             export_offset: 0,
@@ -709,7 +694,6 @@ impl DisplayPresenter {
             export_size: 0,
             export_memory_type: 0,
             drm_modifier: DRM_FORMAT_MOD_INVALID,
-            released_to_external: false,
             seeded: false,
         })
     }
@@ -1177,7 +1161,7 @@ fn build_exported_canvas(
         height,
         pixel_format,
         wire_pixel_format,
-        surface: Some(surface),
+        _surface: Some(surface),
         texture: tex,
         export_fd: Some(Arc::new(export.export.handle)),
         export_offset: plane.offset,
@@ -1185,7 +1169,6 @@ fn build_exported_canvas(
         export_size: export.export.size,
         export_memory_type: export.export.memory_type,
         drm_modifier,
-        released_to_external: false,
         seeded: false,
     })
 }

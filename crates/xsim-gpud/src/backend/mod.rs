@@ -1271,7 +1271,10 @@ impl VulkanHost {
             ));
         }
         let import_len = mapped_len.max(length);
-        match prep.device.import_dma_buf(fd, import_len, None) {
+        match prep
+            .device
+            .import_dma_buf((fd, import_len), import_len, None)
+        {
             Ok((block, _mem_type)) => {
                 prep.import_metrics
                     .dmabuf_direct_imports
@@ -1325,7 +1328,10 @@ impl VulkanHost {
         else {
             return Ok(None);
         };
-        match prep.device.import_dma_buf(dmabuf_fd, import_len, None) {
+        match prep
+            .device
+            .import_dma_buf((dmabuf_fd, import_len), import_len, None)
+        {
             Ok((block, _mem_type)) => {
                 prep.import_metrics
                     .udmabuf_promoted_imports
