@@ -4388,6 +4388,14 @@ static int is_event_request(xpc_object_t event)
     return cmd && cmd_len >= 12u && read_u32_le(cmd) == 29u;
 }
 
+/* An app that misses an answer fails later and elsewhere, so name each unknown message once. */
+static int first_unknown_message(uint64_t msg_type)
+{
+    static uint64_t seen;
+    uint64_t bit = 1ULL << (msg_type & 63u);
+    return !(__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit);
+}
+
 static void handle_peer_event(struct Peer *peer, xpc_object_t event)
 {
     uint64_t seq = __atomic_add_fetch(&next_message_seq, 1ULL, __ATOMIC_RELAXED);
@@ -4475,7 +4483,7 @@ static void handle_peer_event(struct Peer *peer, xpc_object_t event)
             xpc_dictionary_set_string(reply, "error", "Unsupported in Step 3b Vulkan host");
             printf("metal-sim-server reply seq=%llu messageType=%llu unsupported_error_set=1\n",
                    (unsigned long long)seq, (unsigned long long)msg_type);
-        } else if (!g_fast_mode) {
+        } else if (!g_fast_mode || first_unknown_message(msg_type)) {
             printf("metal-sim-server reply seq=%llu messageType=%llu minimal_empty_reply=1\n",
                    (unsigned long long)seq, (unsigned long long)msg_type);
         }
