@@ -470,6 +470,7 @@ void* __bsd_syscall_table[600] = {
                 "com.apple.healthd",
                 "com.apple.linkd",
                 "com.apple.mediaanalysisd",
+                "com.apple.medialibraryd",
                 "com.apple.mediaremoted",
                 "com.apple.midiserver.sim",
                 "com.apple.mobiletimerd",

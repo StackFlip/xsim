@@ -73,6 +73,7 @@ APP_SERVICE_JOBS = (
     "com.apple.healthd",
     "com.apple.linkd",
     "com.apple.mediaanalysisd",
+    "com.apple.medialibraryd",  # Settings reads the media counts when opening General > About.
     "com.apple.mediaremoted",
     "com.apple.midiserver.sim",
     "com.apple.mobiletimerd",
