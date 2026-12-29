@@ -1,0 +1,47 @@
+#!/bin/bash
+# Throwaway native controls trial. Run once before opening the xsim device in T3.
+set -eu
+cd "$(dirname "$(realpath "$0")")"
+mode=${1:-on}
+if [[ $mode == on ]]; then
+  if ! systemctl --user is-active --quiet xsim-native-trial.service; then
+    systemd-run --user --collect --unit=xsim-native-trial --property=Type=exec \
+      --property=KillMode=process --setenv="PATH=$PATH" \
+      --setenv="XTOOLBOX_XSIM_BIN=$PWD/target/release/xsim" --setenv="XSIM_CONTROLS_TRIAL=$PWD" \
+      --setenv="XSIM_SERVE_BIN=$HOME/.cache/xsim-target/release/xsim-serve" \
+      --setenv="XSIM_GPUD_BIN=$HOME/.cache/xsim-target/release/xsim-gpud" \
+      "$HOME/.local/share/xtoolbox/bin/xtoolbox" xsim gateway --listen 127.0.0.1:4711
+  fi
+elif [[ $mode == off ]]; then
+  if ! systemctl --user is-active --quiet xsim-t3-gateway.service; then
+    systemd-run --user --collect --unit=xsim-t3-gateway --property=Type=exec \
+      --setenv="PATH=$PATH" --setenv="XTOOLBOX_XSIM_BIN=$PWD/original/xsim" \
+      --setenv="XSIM_SERVE_BIN=$HOME/.cache/xsim-target/release/xsim-serve" \
+      --setenv="XSIM_GPUD_BIN=$HOME/.cache/xsim-target/release/xsim-gpud" \
+      "$HOME/.local/share/xtoolbox/bin/xtoolbox" xsim gateway
+  fi
+else exit 2; fi
+python3 - "$mode" <<'PY'
+from pathlib import Path
+import json,sys,tempfile,os,socket,subprocess
+p=Path.home()/'.t3/userdata/settings.json'
+src,dst,unit=(4710,4711,'xsim-native-trial') if sys.argv[1]=='on' else (4711,4710,'xsim-t3-gateway')
+subprocess.run(['systemctl','--user','is-active','--quiet',unit],check=True)
+with socket.create_connection(('127.0.0.1',dst),timeout=2): pass
+raw=p.read_bytes()
+h=next(x for x in json.loads(raw)['simlockDeviceHosts'] if x['id']=='xsim-local')
+def address(port):return f'http://127.0.0.1:{port}'
+if h['gatewayUrl'].rstrip('/')==address(dst):sys.exit(0)
+if h['gatewayUrl'].rstrip('/')!=address(src) or raw.count(address(src).encode())!=1:sys.exit("Host changed, leaving settings alone")
+with tempfile.NamedTemporaryFile(dir=p.parent,delete=False) as tmp:
+    tmp.write(raw.replace(address(src).encode(),address(dst).encode()))
+try:
+    if raw!=p.read_bytes():sys.exit("Settings changed, try again")
+    os.replace(tmp.name,p)
+finally:
+    Path(tmp.name).unlink(missing_ok=True)
+print("xsim-local now uses",address(dst))
+PY
+if [[ $mode == off ]] && systemctl --user is-active --quiet xsim-native-trial.service; then
+  systemctl --user stop xsim-native-trial.service
+fi

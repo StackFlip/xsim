@@ -164,12 +164,16 @@ impl Simulators for FakeHost {
             "/a11y/snapshot" => screen_json(&self.0.nodes.lock().unwrap()),
             "/screenshot.png" => PNG.to_vec(),
             "/clipboard" => b"copied".to_vec(),
+            "/foreground" => br#"{"bundleId":"com.x"}"#.to_vec(),
             "/control/keyboard" => br#"{"ok":true,"keyboard":"shown"}"#.to_vec(),
             "/health" => br#"{"width":1206,"height":2622,"orientation":"landscape-left"}"#.to_vec(),
             _ => b"{}".to_vec(),
         })
     }
 
+    fn frames(&self, _udid: &str) -> Option<PathBuf> {
+        std::env::var_os("XSIM_MOCK_RING").map(PathBuf::from)
+    }
     fn video(&self, _udid: &str) -> Result<UnixStream, String> {
         self.0
             .video
@@ -1274,4 +1278,162 @@ fn the_token_is_private_and_stays_the_same() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&path, "short").unwrap();
     assert!(load_or_create_token(&path).is_err());
+}
+
+#[test]
+fn trial_shared_video_and_input_on_idle_fake_phone() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(root) = std::env::var_os("XSIM_CONTROLS_TRIAL") else {
+        return Ok(());
+    };
+    let unit = fs::read(PathBuf::from(root).join("unit.avcc"))?;
+    let client = leased();
+    let mut viewers = Vec::new();
+    let mut sources = Vec::new();
+    let req = format!("GET /v1/leases/{}", "1".repeat(32));
+    let read_tag = |v: &mut BufReader<TcpStream>| -> io::Result<u8> {
+        let mut len = [0; 4];
+        v.read_exact(&mut len)?;
+        let mut packet = vec![0; u32::from_be_bytes(len) as usize];
+        v.read_exact(&mut packet)?;
+        packet
+            .first()
+            .copied()
+            .ok_or_else(|| io::Error::other("empty"))
+    };
+    for _ in 0..2 {
+        let (mut source, relayed) = UnixStream::pair()?;
+        *client.host.video.lock().map_err(|_| "lock")? = Some(relayed);
+        let header = FrameHeader {
+            codec: VideoCodec::AvccH264,
+            width: 1206,
+            height: 2622,
+            seq: 1,
+            payload_len: u32::try_from(unit.len())?,
+        };
+        source.write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
+        source.write_all(&header.encode()?)?;
+        source.write_all(&unit)?;
+        let mut viewer = client.connect(&format!("{req}/stream"), &client.headers(), "");
+        skip_head(&mut viewer, "200");
+        assert_eq!(read_tag(&mut viewer)?, 1);
+        assert_eq!(read_tag(&mut viewer)?, 2);
+        viewers.push(viewer);
+        sources.push(source);
+    }
+    let headers = format!(
+        "{}Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        client.headers()
+    );
+    let mut input = client.connect(&format!("{req}/input"), &headers, "");
+    skip_head(&mut input, "101");
+    for _ in 0..2 {
+        drop(read_ws_frame(&mut input, 1024)?);
+    }
+    // Landscape left. Move the button to the left edge, open, choose Portrait.
+    for events in [
+        vec![("begin", 0.705, 0.029), ("move", 0.2, 0.5)],
+        vec![("end", 0.05, 0.5)],
+        vec![("begin", 0.058, 0.5), ("end", 0.058, 0.5)],
+        vec![("begin", 0.31, 0.5), ("end", 0.31, 0.5)],
+    ] {
+        for (phase, x, y) in events {
+            let mut touch = vec![3];
+            touch.extend(json!({"type":phase,"x":x,"y":y}).to_string().bytes());
+            let mut frame = vec![0x82, 0x80 | u8::try_from(touch.len())?, 0, 0, 0, 0];
+            frame.extend(touch);
+            input.get_mut().write_all(&frame)?;
+        }
+        for viewer in &mut viewers {
+            assert_eq!(read_tag(viewer)?, 3);
+        }
+    }
+    assert_eq!(client.host.take(), ["/control/orientation portrait"]);
+    drop(client.run("close", &[]));
+    for viewer in &mut viewers {
+        viewer.read_to_end(&mut Vec::new())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pool_catalog_only_loses_models_after_last_free_phone_and_restores_on_release() {
+    let client = leased();
+    let choices = || client.call("GET /v1/catalog").1["platforms"][0]["modelRuntimes"].clone();
+    assert_eq!(choices()["iPhone 17"], json!(["26.5", "26.10"]));
+    client.allocate('2', "iPhone 17").unwrap();
+    assert_eq!(choices()["iPhone 17"], json!(["26.5"]));
+    client.allocate('3', "iPhone 17").unwrap();
+    assert!(choices().get("iPhone 17").is_none());
+    assert!(choices().get("iPad mini").is_some());
+    client.allocate('4', "iPad mini").unwrap();
+    assert_eq!(choices(), json!({}));
+    assert_eq!(
+        client
+            .call(&format!("DELETE /v1/leases/{}", "1".repeat(32)))
+            .0,
+        200
+    );
+    assert_eq!(choices()["iPhone 17"], json!(["26.10"]));
+}
+
+#[test]
+fn tools_are_scoped_to_the_selected_simulator() {
+    let host = FakeHost(Arc::new(Recorded::default()));
+    for (name, input) in [
+        ("dark", ""),
+        ("url", "demo://home"),
+        ("launch", "com.x"),
+        ("small", ""),
+    ] {
+        assert!(toolbox::perform(&host, "TEST", name, input).is_ok());
+    }
+    assert!(toolbox::perform(&host, "TEST", "url", "missing scheme").is_err());
+    assert!(toolbox::perform(&host, "TEST", "unknown", "").is_err());
+    assert_eq!(
+        host.0.take(),
+        [
+            "simctl ui TEST appearance dark",
+            "url demo://home",
+            "launch com.x false",
+            "simctl ui TEST content_size small"
+        ]
+    );
+}
+
+#[test]
+fn secondary_tools_select_only_known_targets() {
+    let host = FakeHost(Arc::new(Recorded::default()));
+    for (name, input) in [
+        ("location", "-33.5, 120"),
+        ("reset-location", ""),
+        ("grant", "camera"),
+        ("face-fail", ""),
+        ("push", "Hello"),
+        ("relaunch", ""),
+        ("terminate-now", ""),
+        ("disabled", ""),
+        ("clipboard", "A"),
+    ] {
+        assert!(
+            toolbox::perform(&host, "TEST", name, input).is_ok(),
+            "{name}"
+        );
+    }
+    for value in ["91,0", "NaN,1", "1,189", "1,2,3", ""] {
+        assert!(toolbox::perform(&host, "TEST", "location", value).is_err());
+    }
+    assert_eq!(
+        host.0.take(),
+        [
+            "simctl location TEST set -33.5,120",
+            "simctl location TEST clear",
+            "simctl privacy TEST grant camera com.x",
+            "simctl biometric TEST nonmatch --type face",
+            r#"simctl push TEST com.x - < {"aps":{"alert":"Hello"}}"#,
+            "launch com.x true",
+            "terminate com.x",
+            "simctl ui TEST increase_contrast disabled",
+            "/clipboard A"
+        ]
+    );
 }

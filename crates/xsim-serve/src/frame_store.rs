@@ -1885,3 +1885,16 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+impl ShmFrameReader {
+    /// Paint only the private, validated slot copy before the one video encode.
+    pub fn painted_slot(
+        &mut self,
+        meta: &ShmSlotMeta,
+        paint: impl FnOnce(&mut [u8]),
+    ) -> Option<FrameView<'_>> {
+        self.fill(meta)?;
+        paint(&mut self.scratch);
+        Some(meta.view(&self.scratch))
+    }
+}

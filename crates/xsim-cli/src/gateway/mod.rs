@@ -5,6 +5,9 @@
 //! needs the token of this host, and controls a simulator only while it holds its lease.
 
 mod agent;
+mod controls;
+mod toolbox;
+mod native;
 mod alert;
 mod device;
 mod gesture;
@@ -313,7 +316,10 @@ impl Gateway {
         match (request.method.as_str(), route.as_slice()) {
             ("GET", ["v1", "identity"]) => Reply::ok(&json!({"name": "xsim", "role": "agent"})),
             ("GET", ["v1", "catalog"]) => match self.host.list() {
-                Ok(simulators) => Reply::ok(&catalog(&simulators)),
+                Ok(mut simulators) => {
+    self.leases.retain_free(&mut simulators);
+    Reply::ok(&catalog(&simulators))
+},
                 Err(e) => Reply::error("500 Internal Server Error", &e),
             },
             // Enrolled phones would be here. Simulators are in the catalog.

@@ -1,0 +1,27 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$(realpath "$0")")"
+g=src/crates/xsim-cli/src/gateway
+.venv/bin/python busy.py
+{
+ echo '#![forbid(unsafe_code)]'
+ echo 'mod stream { use serde::Deserialize; use std::io::{self,ErrorKind};'
+ sed -n '/^const TAG_DESCRIPTION:/,/^\/\/\/ Take one whole frame/{ /^\/\/\/ Take one whole frame/!p; }' "$g/stream.rs"
+ sed -n '/^pub(super) struct Touch {/,/^pub(super) enum Phase {/p' "$g/stream.rs" |sed '1i#[derive(Deserialize)]'
+ sed -n '/^pub(super) enum Phase {/,/^}/{ /^pub(super) enum Phase {/!p; }' "$g/stream.rs"
+ echo '}'
+ echo 'mod toolbox {'
+ sed -n '3,/^fn foreground(/{ /^fn foreground(/!p; }' "$g/toolbox.rs"
+ echo '}'
+ for mod in controls; do echo "#[path=\"$g/$mod.rs\"] mod $mod;"; done
+ echo 'mod native {'
+ sed '/let packet = packager.packets/i\        if sent.is_none() { eprintln!("encoder {:?}", encoder.active_backend()); }' "$g/native.rs"
+ echo '}'
+ cat display.rs
+} > display-probe.rs
+args=()
+for dep in target/release/build/*/*/out; do args+=(-L "dependency=$dep"); done
+for name in xsim_serve serde serde_json; do
+ for rlib in target/release/build/*/*/out/lib"$name"-*.rlib; do args+=(--extern "$name=$rlib"); done
+done
+rustc -C panic=abort -C opt-level=3 -C overflow-checks=on -A dead_code -A unused_imports --edition=2024 "${args[@]}" display-probe.rs -o target/release/display-latency

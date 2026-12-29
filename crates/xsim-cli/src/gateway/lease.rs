@@ -73,6 +73,7 @@ struct Control {
 /// One reserved simulator.
 #[derive(Debug)]
 pub(super) struct Lease {
+    pub(super) menu: Mutex<super::controls::Menu>,
     pub owner: Owner,
     pub simulator: Simulator,
     ttl: Duration,
@@ -229,6 +230,7 @@ impl LeasePool {
             .filter(|c| leases.iter().all(|l| l.simulator.udid != c.udid));
         let (simulator, control) = self.take_control(free, &owner.session, ttl)?;
         let lease = Arc::new(Lease {
+            menu: Mutex::default(),
             owner,
             simulator,
             ttl,
@@ -250,6 +252,22 @@ impl LeasePool {
             .cloned()
     }
 
+    pub(super) fn retain_free(&self, devices: &mut Vec<Simulator>) {
+        let active = self.all(Instant::now());
+        let others = self
+            .controls
+            .as_ref()
+            .and_then(|controls| {
+                Agent::new("catalog")
+                    .ok()
+                    .map(|reader| controls.all(&reader))
+            })
+            .unwrap_or_default();
+        devices.retain(|d| {
+            !active.iter().any(|l| l.simulator.udid == d.udid)
+                && !others.iter().any(|(udid, _, _)| *udid == d.udid)
+        });
+    }
     pub(super) fn all(&self, now: Instant) -> Vec<Arc<Lease>> {
         self.active_leases(now).clone()
     }
