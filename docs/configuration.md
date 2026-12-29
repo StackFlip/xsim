@@ -49,8 +49,9 @@ absolute directory overrides. The defaults below use shell notation.
     `--network=host` for `host`). Both engines also accept `host-raw` for
     `--network=host`; with `host-raw` on Podman, the Home screen can take
     much longer to appear.
-  - On Podman, an isolated simulator has IPv6 only when the computer has an IPv6
-    route to other networks at boot. `::1` always works.
+  - On Podman, an isolated simulator has IPv6 only when the computer has both an
+    IPv6 route to other networks and an IPv6 address for it at boot. A
+    link-local address isn't enough. `::1` always works.
   - When Podman's `pasta` refuses to start because the computer has no network,
     the simulator starts with `slirp4netns` instead, and apps are online as soon
     as the network returns. Without `slirp4netns` it starts with a loopback

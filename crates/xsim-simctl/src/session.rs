@@ -1492,19 +1492,40 @@ fn retry_offline(
 
 const PASTA_OPTION: &str = "--network=pasta:";
 
-/// Start an isolated simulator without IPv6 when the computer has no route for it. The network
+/// Start an isolated simulator without IPv6 when the computer cannot use it. The network
 /// that forwards the computer's loopback ports keeps it: servers may listen on `::1` only.
 fn match_ipv6_of_computer(network: ContainerNetworkMode, argv: &mut [String]) {
-    if network == ContainerNetworkMode::PastaIsolated
-        && fs::read_to_string("/proc/net/ipv6_route").is_ok_and(|routes| !routes_ipv6(&routes))
-    {
+    if network != ContainerNetworkMode::PastaIsolated {
+        return;
+    }
+    let (Ok(routes), Ok(addresses)) = (
+        fs::read_to_string("/proc/net/ipv6_route"),
+        fs::read_to_string("/proc/net/if_inet6"),
+    ) else {
+        return;
+    };
+    if !uses_ipv6(&routes, &addresses) {
         leave_out_ipv6(argv);
     }
 }
 
-/// Whether the computer has an IPv6 route to other networks, from the text of
-/// `/proc/net/ipv6_route`. Link-local routes and those of the loopback interface do not count.
-fn routes_ipv6(routes: &str) -> bool {
+/// Whether an interface of the computer has both an IPv6 route to other networks and an address to
+/// use it with, from the texts of `/proc/net/ipv6_route` and `/proc/net/if_inet6`. Some routers
+/// announce a route and never give out an address: only the link-local one is there then.
+fn uses_ipv6(routes: &str, addresses: &str) -> bool {
+    const GLOBAL_SCOPE: &str = "00";
+    addresses.lines().any(|line| {
+        let mut fields = line.split_ascii_whitespace().skip(3);
+        fields.next() == Some(GLOBAL_SCOPE)
+            && fields
+                .last()
+                .is_some_and(|interface| routes_ipv6(routes, interface))
+    })
+}
+
+/// Whether the interface has an IPv6 route to other networks. Link-local routes and those of the
+/// loopback interface do not count.
+fn routes_ipv6(routes: &str, interface: &str) -> bool {
     routes.lines().any(|line| {
         let mut fields = line.split_ascii_whitespace();
         let (Some(to), Some(length)) = (fields.next(), fields.next()) else {
@@ -1512,15 +1533,12 @@ fn routes_ipv6(routes: &str) -> bool {
         };
         let default_route = length == "00";
         let global = to.starts_with(['2', '3']);
-        (default_route || global)
-            && fields
-                .next_back()
-                .is_some_and(|interface| interface != "lo")
+        (default_route || global) && interface != "lo" && fields.next_back() == Some(interface)
     })
 }
 
 /// `pasta` gives the container an IPv6 default route even when the computer has none. Apps then
-/// believe in an IPv6 address that reaches nobody: Safari offers it to `WebRTC` connections in
+/// believe in a link-local address that reaches nobody: Safari offers it to `WebRTC` connections in
 /// place of the IPv4 one. The loopback address `::1` stays.
 fn leave_out_ipv6(argv: &mut [String]) {
     if let Some(option) = argv.iter_mut().find(|arg| arg.starts_with(PASTA_OPTION)) {
@@ -4763,7 +4781,7 @@ esac
     }
 
     #[test]
-    fn ipv6_is_left_out_without_a_route_to_other_networks() {
+    fn ipv6_is_left_out_without_a_route_and_an_address() {
         let line = |to: &str, length: &str, interface: &str| {
             let none = "0".repeat(32);
             format!("{to:0<32} {length} {none} 00 {none} 00000400 1 0 00000003 {interface}\n")
@@ -4775,11 +4793,23 @@ esac
             line("20010db8", "80", "lo"),
         ]
         .concat();
-        assert!(!routes_ipv6(""));
-        assert!(!routes_ipv6("damaged\n\n00"));
-        assert!(!routes_ipv6(&local));
+        let address = |start: &str, scope: &str, interface: &str| {
+            format!("{start:0<32} 03 40 {scope} 80 {interface:>8}\n")
+        };
+        let link_local = address("fe80", "20", "wlo1") + &address("", "10", "lo");
+        let global = link_local.clone() + &address("20010db8", "00", "wlo1");
+        for routes in ["", "damaged\n\n00", &local] {
+            assert!(!uses_ipv6(routes, &global));
+        }
         for (to, length) in [("", "00"), ("2", "03"), ("20010db8", "40")] {
-            assert!(routes_ipv6(&(local.clone() + &line(to, length, "wlo1"))));
+            let routes = local.clone() + &line(to, length, "wlo1");
+            assert!(uses_ipv6(&routes, &global));
+            // The router announced a route but gave out no address, or another interface has one.
+            for addresses in ["", "damaged\n\n00", &link_local] {
+                assert!(!uses_ipv6(&routes, addresses));
+            }
+            let bridge = link_local.clone() + &address("fd00", "00", "docker0");
+            assert!(!uses_ipv6(&routes, &bridge));
         }
 
         let mut argv = ["run", "--network=pasta:-T,none", "image"].map(String::from);
