@@ -21,7 +21,7 @@
 //! - `hold_first_session` keeps the process's first session open, because the driver's worker
 //!   thread goes on using its memory after it closes.
 
-use std::ffi::{c_int, c_uint, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -55,6 +55,25 @@ const NVENC_MIN_HEIGHT: u32 = 64;
 const NVENC_ABI_MAJOR: u32 = 13;
 const NVENC_ABI_MINOR: u32 = 0;
 const NVENC_FN_TABLE_WORDS: usize = 512;
+
+/// `NVENCAPI_STRUCT_VERSION(ver)` without the API version, which the loaded driver supplies.
+const fn struct_version(ver: u32) -> u32 {
+    (ver << 16) | (0x7 << 28)
+}
+/// Bit that API 13.0 sets in the version word of the structures it extended in place.
+/// The driver reads the older layout, or refuses the call, when the bit is missing.
+const EXTENDED_STRUCT: u32 = 1 << 31;
+const VER_OPEN_SESSION: u32 = struct_version(1);
+const VER_PRESET_CONFIG: u32 = struct_version(5) | EXTENDED_STRUCT;
+const VER_CONFIG: u32 = struct_version(9) | EXTENDED_STRUCT;
+const VER_INITIALIZE_PARAMS: u32 = struct_version(7) | EXTENDED_STRUCT;
+const VER_CREATE_INPUT_BUFFER: u32 = struct_version(2);
+const VER_CREATE_BITSTREAM_BUFFER: u32 = struct_version(1);
+const VER_LOCK_INPUT_BUFFER: u32 = struct_version(1);
+const VER_PIC_PARAMS: u32 = struct_version(7) | EXTENDED_STRUCT;
+const VER_LOCK_BITSTREAM: u32 = struct_version(2) | EXTENDED_STRUCT;
+/// `NV_ENC_INITIALIZE_PARAMS.tuningInfo`, after `maxEncodeWidth/Height` and the motion hint counts.
+const INIT_TUNING_INFO: usize = 136;
 const MAX_BITSTREAM_BYTES: usize = 32 * 1024 * 1024;
 const NVENC_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many directories above this program may hold the probe program. Cargo runs unit tests from
@@ -102,6 +121,8 @@ const FN_LOCK_INPUT_BUF: usize = 20;
 const FN_UNLOCK_INPUT_BUF: usize = 21;
 const FN_DESTROY_ENCODER: usize = 28;
 const FN_OPEN_SESSION_EX: usize = 30;
+/// `nvEncGetLastErrorString`. Optional: only used to explain a refused call.
+const FN_GET_LAST_ERROR: usize = 38;
 const FN_GET_PRESET_CFG_EX: usize = 40;
 
 type CuInitFn = unsafe extern "C" fn(c_uint) -> c_int;
@@ -119,6 +140,7 @@ type NvGetPresetsFn = unsafe extern "C" fn(*mut c_void, Guid, *mut u8, u32, *mut
 type NvGetPresetCfgExFn = unsafe extern "C" fn(*mut c_void, Guid, Guid, u32, *mut u8) -> c_int;
 type NvEncPtrParamFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> c_int;
 type NvEncHandleParamFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+type NvLastErrorFn = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type NvEncDestroyFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 #[repr(C, align(8))]
@@ -598,8 +620,8 @@ impl NvencH264Encoder {
     fn query_preset_config_locked(&self) -> Result<(AlignedBuf<16384>, Guid), String> {
         let preset_guid = select_h264_preset(&self.runtime.fn_table, self.encoder)?;
         let mut preset_cfg = AlignedBuf::<16384>::zeroed();
-        write_u32_le(&mut preset_cfg, 0, self.sv(5))?;
-        write_u32_le(&mut preset_cfg, PRESET_CFG_BASE, self.sv(9))?;
+        write_u32_le(&mut preset_cfg, 0, self.sv(VER_PRESET_CONFIG))?;
+        write_u32_le(&mut preset_cfg, PRESET_CFG_BASE, self.sv(VER_CONFIG))?;
         let preset_fn: NvGetPresetCfgExFn = table_fn(&self.runtime.fn_table, FN_GET_PRESET_CFG_EX)?;
         // SAFETY: `preset_cfg` matches `NV_ENC_PRESET_CONFIG` v5 / `NV_ENC_CONFIG` v9 ABI.
         let rc = unsafe {
@@ -612,14 +634,14 @@ impl NvencH264Encoder {
             )
         };
         if rc != 0 {
-            return Err(format!("NvEncGetEncodePresetConfigEx failed ({rc})"));
+            return Err(self.refused("NvEncGetEncodePresetConfigEx", rc));
         }
         Ok((preset_cfg, preset_guid))
     }
 
     fn init_encoder(&mut self, preset_cfg: &[u8], preset_guid: Guid) -> Result<(), String> {
         let mut init_buf = AlignedBuf::<4096>::zeroed();
-        write_u32_le(&mut init_buf, 0, self.sv(7))?;
+        write_u32_le(&mut init_buf, 0, self.sv(VER_INITIALIZE_PARAMS))?;
         write_bytes(&mut init_buf, 4, &H264_CODEC_GUID.bytes)?;
         write_bytes(&mut init_buf, 20, &preset_guid.bytes)?;
         write_u32_le(&mut init_buf, 36, self.width)?;
@@ -633,15 +655,15 @@ impl NvencH264Encoder {
         write_u64_le(&mut init_buf, 88, u64::try_from(cfg_addr).unwrap_or(0))?;
         write_u32_le(&mut init_buf, 96, self.width)?;
         write_u32_le(&mut init_buf, 100, self.height)?;
-        write_u32_le(&mut init_buf, 112, NV_ENC_TUNING_LOW_LATENCY)?;
+        write_u32_le(&mut init_buf, INIT_TUNING_INFO, NV_ENC_TUNING_LOW_LATENCY)?;
 
         let init_fn: NvEncPtrParamFn = table_fn(&self.runtime.fn_table, FN_INITIALIZE_ENCODER)?;
         // SAFETY: `init_buf` stays pinned until `NvEncInitializeEncoder` completes; caller holds `session_lock`.
         let rc = unsafe { init_fn(self.encoder, init_buf.as_mut_ptr()) };
         if rc != 0 {
-            return Err(format!(
-                "NvEncInitializeEncoder({}x{}) failed ({rc})",
-                self.width, self.height
+            return Err(self.refused(
+                &format!("NvEncInitializeEncoder({}x{})", self.width, self.height),
+                rc,
             ));
         }
         Ok(())
@@ -649,16 +671,16 @@ impl NvencH264Encoder {
 
     fn allocate_io_buffers(&mut self) -> Result<(), String> {
         let mut in_buf = AlignedBuf::<4096>::zeroed();
-        write_u32_le(&mut in_buf, 0, self.sv(1))?;
+        write_u32_le(&mut in_buf, 0, self.sv(VER_CREATE_INPUT_BUFFER))?;
         write_u32_le(&mut in_buf, 4, self.width)?;
         write_u32_le(&mut in_buf, 8, self.height)?;
         write_u32_le(&mut in_buf, 12, NV_ENC_MEMORY_HEAP_SYSMEM_CACHED)?;
         write_u32_le(&mut in_buf, 16, self.buf_fmt)?;
         let create_in: NvEncPtrParamFn = table_fn(&self.runtime.fn_table, FN_CREATE_INPUT_BUF)?;
-        // SAFETY: `in_buf` matches `NV_ENC_CREATE_INPUT_BUFFER` v1.
+        // SAFETY: `in_buf` matches `NV_ENC_CREATE_INPUT_BUFFER` v2.
         let rc_in = unsafe { create_in(self.encoder, in_buf.as_mut_ptr()) };
         if rc_in != 0 {
-            return Err(format!("NvEncCreateInputBuffer failed ({rc_in})"));
+            return Err(self.refused("NvEncCreateInputBuffer", rc_in));
         }
         let in_ptr_raw = read_u64_le(&in_buf, 24)?;
         self.input_buf = ptr::with_exposed_provenance_mut(usize::try_from(in_ptr_raw).unwrap_or(0));
@@ -667,12 +689,12 @@ impl NvencH264Encoder {
             return Err("NVENC returned null input buffer".to_owned());
         }
         let mut bs_buf = AlignedBuf::<4096>::zeroed();
-        write_u32_le(&mut bs_buf, 0, self.sv(1))?;
+        write_u32_le(&mut bs_buf, 0, self.sv(VER_CREATE_BITSTREAM_BUFFER))?;
         let create_bs: NvEncPtrParamFn = table_fn(&self.runtime.fn_table, FN_CREATE_BS_BUF)?;
         // SAFETY: `bs_buf` matches `NV_ENC_CREATE_BITSTREAM_BUFFER` v1.
         let rc_bs = unsafe { create_bs(self.encoder, bs_buf.as_mut_ptr()) };
         if rc_bs != 0 {
-            return Err(format!("NvEncCreateBitstreamBuffer failed ({rc_bs})"));
+            return Err(self.refused("NvEncCreateBitstreamBuffer", rc_bs));
         }
         let bs_ptr_raw = read_u64_le(&bs_buf, 16)?;
         self.bs_buf = ptr::with_exposed_provenance_mut(usize::try_from(bs_ptr_raw).unwrap_or(0));
@@ -717,7 +739,7 @@ impl NvencH264Encoder {
         let pitch = self.upload_frame_to_input(frame)?;
         let is_idr = force_idr || self.frame_idx == 0;
         let mut pic = AlignedBuf::<4096>::zeroed();
-        write_u32_le(&mut pic, 0, self.sv(7))?;
+        write_u32_le(&mut pic, 0, self.sv(VER_PIC_PARAMS))?;
         write_u32_le(&mut pic, 4, self.width)?;
         write_u32_le(&mut pic, 8, self.height)?;
         write_u32_le(&mut pic, 12, pitch)?;
@@ -749,7 +771,7 @@ impl NvencH264Encoder {
         // SAFETY: Input and bitstream buffers remain allocated and unlocked for `NvEncEncodePicture`.
         let rc = unsafe { enc_fn(self.encoder, pic.as_mut_ptr()) };
         if rc != 0 {
-            return Err(format!("NvEncEncodePicture failed ({rc})"));
+            return Err(self.refused("NvEncEncodePicture", rc));
         }
         self.frame_idx = self.frame_idx.wrapping_add(1);
         self.read_locked_bitstream()
@@ -757,7 +779,7 @@ impl NvencH264Encoder {
 
     fn upload_frame_to_input(&mut self, frame: FrameView<'_>) -> Result<u32, String> {
         let mut req_buf = AlignedBuf::<4096>::zeroed();
-        write_u32_le(&mut req_buf, 0, self.sv(1))?;
+        write_u32_le(&mut req_buf, 0, self.sv(VER_LOCK_INPUT_BUFFER))?;
         write_u64_le(
             &mut req_buf,
             8,
@@ -767,7 +789,7 @@ impl NvencH264Encoder {
         // SAFETY: `self.input_buf` is valid and currently unlocked.
         let rc = unsafe { lock_fn(self.encoder, req_buf.as_mut_ptr()) };
         if rc != 0 {
-            return Err(format!("NvEncLockInputBuffer failed ({rc})"));
+            return Err(self.refused("NvEncLockInputBuffer", rc));
         }
         let data_addr = usize::try_from(read_u64_le(&req_buf, 16)?).unwrap_or(0);
         let pitch = read_u32_le(&req_buf, 24)?;
@@ -784,13 +806,13 @@ impl NvencH264Encoder {
 
     fn read_locked_bitstream(&mut self) -> Result<Vec<u8>, String> {
         let mut lb = AlignedBuf::<4096>::zeroed();
-        write_u32_le(&mut lb, 0, self.sv(2))?;
+        write_u32_le(&mut lb, 0, self.sv(VER_LOCK_BITSTREAM))?;
         write_u64_le(&mut lb, 8, u64::try_from(self.bs_buf.addr()).unwrap_or(0))?;
         let lock_fn: NvEncPtrParamFn = table_fn(&self.runtime.fn_table, FN_LOCK_BITSTREAM)?;
         // SAFETY: `self.bs_buf` holds encoded output after synchronous `NvEncEncodePicture`.
         let rc = unsafe { lock_fn(self.encoder, lb.as_mut_ptr()) };
         if rc != 0 {
-            return Err(format!("NvEncLockBitstream failed ({rc})"));
+            return Err(self.refused("NvEncLockBitstream", rc));
         }
         let size = usize::try_from(read_u32_le(&lb, 36)?).unwrap_or(0);
         let ptr_addr = usize::try_from(read_u64_le(&lb, 56)?).unwrap_or(0);
@@ -815,8 +837,31 @@ impl NvencH264Encoder {
         Ok(out)
     }
 
-    const fn sv(&self, struct_ver: u32) -> u32 {
-        self.runtime.api_maj | (self.runtime.api_min << 24) | (struct_ver << 16) | (0x7 << 28)
+    /// The version word for a structure: one of the `VER_` constants plus the driver's API version.
+    const fn sv(&self, version: u32) -> u32 {
+        self.runtime.api_maj | (self.runtime.api_min << 24) | version
+    }
+
+    /// Describe a refused call with the driver's own explanation when it gives one.
+    fn refused(&self, call: &str, rc: c_int) -> String {
+        let text = table_fn::<NvLastErrorFn>(&self.runtime.fn_table, FN_GET_LAST_ERROR)
+            .ok()
+            .filter(|_| !self.encoder.is_null())
+            .and_then(|last_error| {
+                // SAFETY: `self.encoder` is an open session and the driver owns the string.
+                let text = unsafe { last_error(self.encoder) };
+                if text.is_null() {
+                    return None;
+                }
+                // SAFETY: Non-null, NUL-terminated and valid until the next call on this session.
+                let text = unsafe { CStr::from_ptr(text) };
+                Some(text.to_string_lossy().into_owned())
+            })
+            .filter(|text| !text.trim().is_empty());
+        match text {
+            Some(text) => format!("{call} failed ({rc}): {}", text.trim()),
+            None => format!("{call} failed ({rc})"),
+        }
     }
 
     fn flush_eos(&self) {
@@ -828,7 +873,7 @@ impl NvencH264Encoder {
             return;
         };
         let mut eos = AlignedBuf::<4096>::zeroed();
-        if write_u32_le(&mut eos, 0, self.sv(7)).is_err()
+        if write_u32_le(&mut eos, 0, self.sv(VER_PIC_PARAMS)).is_err()
             || write_u32_le(&mut eos, 16, NV_ENC_PIC_FLAG_EOS).is_err()
         {
             return;
@@ -1108,7 +1153,7 @@ fn open_nvenc_session(
 ) -> Result<*mut c_void, String> {
     let open_fn: NvOpenSessionExFn = table_fn(table, FN_OPEN_SESSION_EX)?;
     let mut params = AlignedBuf::<4096>::zeroed();
-    let ver = api_maj | (api_min << 24) | (1 << 16) | (0x7 << 28);
+    let ver = api_maj | (api_min << 24) | VER_OPEN_SESSION;
     write_u32_le(&mut params, 0, ver)?;
     write_u32_le(&mut params, 4, NV_ENC_DEVICE_TYPE_CUDA)?;
     write_u64_le(&mut params, 8, u64::try_from(cu_ctx.addr()).unwrap_or(0))?;
@@ -1237,6 +1282,30 @@ pub(crate) fn test_nvenc_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Open an encoder for a test, or `None` where NVIDIA's encoder is absent or busy.
+///
+/// A driver that opens a session and then refuses our parameters is a defect, so that panics:
+/// skipping there once hid an encoder that had stopped working entirely.
+#[cfg(test)]
+pub(crate) fn test_encoder(width: u32, height: u32, fps: u32) -> Option<NvencH264Encoder> {
+    match NvencH264Encoder::try_new_with_fps(width, height, fps) {
+        Ok(encoder) => Some(encoder),
+        Err(err) => {
+            let refused = [
+                "NvEncGetEncodePresetConfigEx",
+                "NvEncInitializeEncoder",
+                "NvEncCreateInputBuffer",
+                "NvEncCreateBitstreamBuffer",
+            ];
+            assert!(
+                !refused.iter().any(|call| err.contains(call)),
+                "the NVIDIA driver refused our encoder parameters: {err}"
+            );
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -1309,7 +1378,7 @@ mod tests {
     fn solid_colors_round_trip_for_bgra_and_rgba() {
         let _nvenc_test = test_nvenc_guard();
         let (w, h) = (320_u32, 256_u32);
-        let Ok(mut enc) = NvencH264Encoder::try_new(w, h) else {
+        let Some(mut enc) = test_encoder(w, h, DEFAULT_H264_FPS) else {
             return;
         };
         if !ffmpeg_available() {
@@ -1340,7 +1409,7 @@ mod tests {
     fn iphone_geometry_at_120_and_60_hz_opens_and_encodes() {
         let _nvenc_test = test_nvenc_guard();
         for fps in [120_u32, 60] {
-            let Ok(mut enc) = NvencH264Encoder::try_new_with_fps(1170, 2532, fps) else {
+            let Some(mut enc) = test_encoder(1170, 2532, fps) else {
                 return;
             };
             assert!(enc.fps() == fps || enc.fps() == NVENC_FALLBACK_FPS);
@@ -1353,7 +1422,7 @@ mod tests {
     #[test]
     fn concurrent_nvenc_sessions_encode_safely_across_threads() {
         let _nvenc_test = test_nvenc_guard();
-        if NvencH264Encoder::try_new(320, 256).is_err() {
+        if test_encoder(320, 256, DEFAULT_H264_FPS).is_none() {
             return;
         }
         let handles: Vec<_> = (0..2)
@@ -1449,14 +1518,36 @@ mod tests {
         assert!(apply_low_latency_config(&mut foreign, &plan).is_err());
     }
 
+    /// Values printed from NVIDIA's public `nvEncodeAPI.h` for API 13.0.
+    #[test]
+    fn structure_versions_match_the_public_header() {
+        let api = NVENC_ABI_MAJOR | (NVENC_ABI_MINOR << 24);
+        for (ours, header) in [
+            (VER_OPEN_SESSION, 0x7001_000d_u32),
+            (VER_PRESET_CONFIG, 0xf005_000d),
+            (VER_CONFIG, 0xf009_000d),
+            (VER_INITIALIZE_PARAMS, 0xf007_000d),
+            (VER_CREATE_INPUT_BUFFER, 0x7002_000d),
+            (VER_CREATE_BITSTREAM_BUFFER, 0x7001_000d),
+            (VER_LOCK_INPUT_BUFFER, 0x7001_000d),
+            (VER_PIC_PARAMS, 0xf007_000d),
+            (VER_LOCK_BITSTREAM, 0xf002_000d),
+        ] {
+            assert_eq!(ours | api, header, "{ours:#x}");
+        }
+    }
+
     #[test]
     fn live_preset_config_matches_verified_v9_layout() {
         let _nvenc_test = test_nvenc_guard();
-        let Ok(enc) = NvencH264Encoder::try_new(320, 256) else {
+        let Some(enc) = test_encoder(320, 256, DEFAULT_H264_FPS) else {
             return;
         };
         let (cfg, _guid) = enc.query_preset_config().unwrap();
-        assert_eq!(read_u32_le(&cfg, PRESET_CFG_BASE).unwrap(), enc.sv(9));
+        assert_eq!(
+            read_u32_le(&cfg, PRESET_CFG_BASE).unwrap(),
+            enc.sv(VER_CONFIG)
+        );
         let gop = read_u32_le(&cfg, CFG_GOP_LENGTH).unwrap();
         assert!(gop >= 1);
         assert_eq!(read_u32_le(&cfg, H264_IDR_PERIOD).unwrap(), gop);
@@ -1472,7 +1563,7 @@ mod tests {
     fn periodic_idr_repeats_sps_pps_and_forced_idr_is_honoured() {
         let _nvenc_test = test_nvenc_guard();
         let (w, h) = (320_u32, 256_u32);
-        let Ok(mut enc) = NvencH264Encoder::try_new_with_fps(w, h, 4) else {
+        let Some(mut enc) = test_encoder(w, h, 4) else {
             return;
         };
         if enc.fps() != 4 {
@@ -1541,7 +1632,7 @@ mod tests {
     #[test]
     fn closing_the_oldest_session_leaves_the_others_running() {
         let _nvenc_test = test_nvenc_guard();
-        if NvencH264Encoder::try_new(320, 256).is_err() {
+        if test_encoder(320, 256, DEFAULT_H264_FPS).is_none() {
             return;
         }
         let output = Command::new(std::env::current_exe().expect("test binary"))
@@ -1564,7 +1655,7 @@ mod tests {
     fn two_parallel_sessions_encode_without_global_lock_contention() {
         let _nvenc_test = test_nvenc_guard();
         let (w, h) = (640_u32, 360_u32);
-        if NvencH264Encoder::try_new(w, h).is_err() {
+        if test_encoder(w, h, DEFAULT_H264_FPS).is_none() {
             return;
         }
         let encoders = [
