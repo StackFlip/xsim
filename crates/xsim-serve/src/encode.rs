@@ -629,7 +629,7 @@ mod tests {
         assert!(auto.backend_kind().is_some());
         let auto_kind = auto.backend_kind();
         drop(auto);
-        if crate::codec_ffi::nvenc::NvencH264Encoder::try_new(256, 256).is_ok() {
+        if crate::codec_ffi::nvenc::test_encoder(256, 256, 60).is_some() {
             assert_eq!(auto_kind, Some(H264BackendKind::Nvenc));
         }
 
