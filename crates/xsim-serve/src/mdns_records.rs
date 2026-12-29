@@ -28,7 +28,8 @@ impl AddressRecord {
         };
         let name = canonical(fullname)?;
         let label = name.strip_suffix(".local")?;
-        let usable = !label.contains('.') && !address.is_unspecified() && !address.is_multicast();
+        // WebRTC also registers a name for "any address" (0.0.0.0) and gives up on names after an error.
+        let usable = !label.contains('.') && !address.is_multicast();
         usable.then_some(Self { name, address })
     }
 }
@@ -53,22 +54,21 @@ pub(crate) struct GuestRecords(Arc<Mutex<Vec<AddressRecord>>>);
 impl GuestRecords {
     /// Announce an address to the guest and to the network until the result is dropped.
     pub(crate) fn announce(&self, record: &AddressRecord) -> GuestAddress {
+        // Other computers can't use "any address".
+        let useful = !record.address.is_unspecified();
         self.add(
             record,
-            Box::new(AvahiPublication::start_address(
-                &record.name,
-                record.address,
-            )),
+            useful.then(|| AvahiPublication::start_address(&record.name, record.address)),
         )
     }
 
-    fn add(&self, record: &AddressRecord, publication: Box<dyn Publication>) -> GuestAddress {
+    fn add(&self, record: &AddressRecord, publication: Option<AvahiPublication>) -> GuestAddress {
         let mut records = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         records.push(record.clone());
         GuestAddress {
             records: self.clone(),
             record: record.clone(),
-            publication,
+            _publication: publication,
         }
     }
 
@@ -135,12 +135,14 @@ impl GuestRecords {
 pub(crate) struct GuestAddress {
     records: GuestRecords,
     record: AddressRecord,
-    publication: Box<dyn Publication>,
+    /// The announcement to other computers.
+    _publication: Option<AvahiPublication>,
 }
 
 impl Publication for GuestAddress {
+    /// The guest can use the name at once, also when nothing announces it to the network.
     fn name(&mut self) -> Option<String> {
-        self.publication.name()
+        Some(self.record.name.clone())
     }
 }
 
@@ -187,14 +189,6 @@ fn parse_resolved(stdout: &str, v6: bool) -> Option<IpAddr> {
 mod tests {
     use super::*;
 
-    struct Silent;
-
-    impl Publication for Silent {
-        fn name(&mut self) -> Option<String> {
-            None
-        }
-    }
-
     const PEER: &str = "2b1e38ae-57c5-4803-b5d9-b43f94cf80ae.local";
 
     fn nobody(_: &str, _: bool) -> Option<IpAddr> {
@@ -208,6 +202,8 @@ mod tests {
         assert_eq!(record.address, IpAddr::from([10, 0, 0, 7]));
         let v6 = AddressRecord::new(PEER, &Ipv6Addr::LOCALHOST.octets()).unwrap();
         assert!(v6.address.is_ipv6());
+        let any = AddressRecord::new(PEER, &[0, 0, 0, 0]).unwrap();
+        assert!(any.address.is_unspecified());
         for (name, rdata) in [
             ("", &[10, 0, 0, 7][..]),
             (".local", &[10, 0, 0, 7]),
@@ -218,7 +214,6 @@ mod tests {
             ("a b.local", &[10, 0, 0, 7]),
             ("a\n.local", &[10, 0, 0, 7]),
             ("a.local", &[10, 0, 0]),
-            ("a.local", &[0, 0, 0, 0]),
             ("a.local", &[224, 0, 0, 251]),
         ] {
             assert_eq!(AddressRecord::new(name, rdata), None, "{name:?} {rdata:?}");
@@ -231,8 +226,9 @@ mod tests {
     fn an_announced_name_has_its_address_until_it_is_withdrawn() {
         let records = GuestRecords::default();
         let record = AddressRecord::new(PEER, &[10, 0, 0, 7]).unwrap();
-        let first = records.add(&record, Box::new(Silent));
-        let second = records.add(&record, Box::new(Silent));
+        let mut first = records.add(&record, None);
+        let second = records.add(&record, None);
+        assert_eq!(first.name().as_deref(), Some(PEER));
         let find = |v4, v6| {
             records.resolve_with(&format!("{}.", PEER.to_uppercase()), v4, v6, "pc", nobody)
         };
