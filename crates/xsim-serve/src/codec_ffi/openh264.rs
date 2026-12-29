@@ -1,6 +1,9 @@
-//! Runtime `dlopen` `OpenH264` (`libopenh264.so.7`) encoder bindings.
+//! Runtime `dlopen` `OpenH264` (`libopenh264.so.8` or `libopenh264.so.7`) encoder bindings.
+//!
+//! Version 8 (`OpenH264` 2.6) made two structures longer: each layer of an encoded frame and the
+//! source picture. The encoder writes an array of layers, so the layout must be the library's own.
 
-use std::ffi::{c_float, c_int, c_longlong, c_void};
+use std::ffi::{c_float, c_int, c_longlong, c_uint, c_void};
 use std::ptr;
 
 use libloading::Library;
@@ -29,11 +32,12 @@ const WELS_LOG_ERROR: c_int = 1;
 
 type WelsCreateFn = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
 type WelsDestroyFn = unsafe extern "C" fn(*mut c_void);
+/// Fills in major, minor, revision and a reserved number.
+type WelsVersionFn = unsafe extern "C" fn(*mut [c_uint; 4]);
 type InitBaseFn = unsafe extern "C" fn(*mut c_void, *const SEncParamBase) -> c_int;
 type SetOptionFn = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void) -> c_int;
 type UninitFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type EncodeFrameFn =
-    unsafe extern "C" fn(*mut c_void, *const SSourcePicture, *mut SFrameBSInfo) -> c_int;
+type EncodeFrameFn = unsafe extern "C" fn(*mut c_void, *const SSourcePicture, *mut c_void) -> c_int;
 type ForceIntraFn = unsafe extern "C" fn(*mut c_void, u8, c_int) -> c_int;
 
 #[repr(C)]
@@ -54,6 +58,8 @@ struct SSourcePicture {
     pic_width: c_int,
     pic_height: c_int,
     timestamp: c_longlong,
+    /// Which planes to measure (`bPsnrY`, `bPsnrU`, `bPsnrV`). Version 7 ends before this field.
+    psnr: [u8; 3],
 }
 
 #[repr(C)]
@@ -73,20 +79,107 @@ struct SLayerBSInfo {
     p_bs_buf: *mut u8,
 }
 
+/// `SLayerBSInfo` of version 8.
 #[repr(C)]
-struct SFrameBSInfo {
+#[derive(Clone, Copy)]
+struct SLayerBSInfoV8 {
+    base: SLayerBSInfo,
+    psnr: [c_float; 3],
+}
+
+#[repr(C)]
+struct SFrameBSInfo<L> {
     i_layer_num: c_int,
     pad0: c_int,
-    s_layer_info: [SLayerBSInfo; MAX_LAYER_NUM_OF_FRAME],
+    s_layer_info: [L; MAX_LAYER_NUM_OF_FRAME],
     e_frame_type: c_int,
     i_frame_size_in_bytes: c_int,
     ui_time_stamp: c_longlong,
 }
 
-// SAFETY: `SFrameBSInfo` pointers are read synchronously inside `&mut self` right after `EncodeFrame`.
-unsafe impl Send for SFrameBSInfo {}
+/// The structure layouts of the supported library versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Abi {
+    V7,
+    V8,
+}
 
-/// Live in-process `OpenH264` encoder instance loaded from `libopenh264.so.7`.
+impl Abi {
+    /// The layout of a library whose file name does not tell its version.
+    fn of_release(major: c_uint, minor: c_uint) -> Result<Self, String> {
+        match (major, minor) {
+            (2, 0..=5) => Ok(Self::V7),
+            (2, 6) => Ok(Self::V8),
+            _ => Err(format!("OpenH264 {major}.{minor} is not supported")),
+        }
+    }
+}
+
+/// What `EncodeFrame` fills in, in the layout of the loaded library.
+enum FrameInfo {
+    V7(Box<SFrameBSInfo<SLayerBSInfo>>),
+    V8(Box<SFrameBSInfo<SLayerBSInfoV8>>),
+}
+
+impl FrameInfo {
+    fn zeroed(abi: Abi) -> Self {
+        let base = SLayerBSInfo {
+            ui_temporal_id: 0,
+            ui_spatial_id: 0,
+            ui_quality_id: 0,
+            pad0: 0,
+            e_frame_type: 0,
+            ui_layer_type: 0,
+            pad1: [0; 3],
+            sub_seq_id: 0,
+            i_nal_count: 0,
+            pad2: 0,
+            p_nal_length_in_byte: ptr::null_mut(),
+            p_bs_buf: ptr::null_mut(),
+        };
+        match abi {
+            Abi::V7 => Self::V7(Box::new(SFrameBSInfo::of(base))),
+            Abi::V8 => Self::V8(Box::new(SFrameBSInfo::of(SLayerBSInfoV8 {
+                base,
+                psnr: [0.0; 3],
+            }))),
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut c_void {
+        match self {
+            Self::V7(info) => (&raw mut **info).cast(),
+            Self::V8(info) => (&raw mut **info).cast(),
+        }
+    }
+
+    fn annexb(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::V7(info) => extract_annexb_layers(info, |layer| layer),
+            Self::V8(info) => extract_annexb_layers(info, |layer| &layer.base),
+        }
+    }
+}
+
+impl<L: Copy> SFrameBSInfo<L> {
+    const fn of(layer: L) -> Self {
+        Self {
+            i_layer_num: 0,
+            pad0: 0,
+            s_layer_info: [layer; MAX_LAYER_NUM_OF_FRAME],
+            e_frame_type: 0,
+            i_frame_size_in_bytes: 0,
+            ui_time_stamp: 0,
+        }
+    }
+}
+
+// SAFETY: Its pointers are read synchronously inside `&mut self` right after `EncodeFrame`.
+unsafe impl Send for SFrameBSInfo<SLayerBSInfo> {}
+// SAFETY: As above.
+unsafe impl Send for SFrameBSInfo<SLayerBSInfoV8> {}
+
+/// Live in-process `OpenH264` encoder instance.
 pub struct OpenH264Encoder {
     _lib: Library,
     destroy_fn: WelsDestroyFn,
@@ -98,7 +191,7 @@ pub struct OpenH264Encoder {
     remainder: u32,
     fps: u32,
     planes: I420Frame,
-    bs_info: Box<SFrameBSInfo>,
+    bs_info: FrameInfo,
 }
 
 impl std::fmt::Debug for OpenH264Encoder {
@@ -115,10 +208,10 @@ impl std::fmt::Debug for OpenH264Encoder {
 unsafe impl Send for OpenH264Encoder {}
 
 impl OpenH264Encoder {
-    /// Load `libopenh264.so.7` and initialize an H.264 encoder sized for `width x height`.
+    /// Load `OpenH264` and initialize an H.264 encoder sized for `width x height`.
     ///
     /// # Errors
-    /// Returns an error if `libopenh264.so.7` is missing or initialization fails.
+    /// Returns an error if the library is missing or initialization fails.
     pub fn try_new(width: u32, height: u32) -> Result<Self, String> {
         Self::try_new_with_fps(width, height, DEFAULT_H264_FPS)
     }
@@ -126,15 +219,15 @@ impl OpenH264Encoder {
     /// Like [`Self::try_new`] with an explicit target `fps` (`max_frame_rate`).
     ///
     /// # Errors
-    /// Returns an error if `libopenh264.so.7` is missing or initialization fails.
+    /// Returns an error if the library is missing or initialization fails.
     pub fn try_new_with_fps(width: u32, height: u32, fps: u32) -> Result<Self, String> {
-        let lib = load_openh264_library()?;
+        let (lib, abi) = load_openh264_library()?;
         // SAFETY: Both Wels signatures match the C exports. The encoder retains lib.
         let create_fn: WelsCreateFn = unsafe { load_sym(&lib, b"WelsCreateSVCEncoder\0") }?;
         // SAFETY: WelsDestroyFn matches this export and runs before lib is dropped.
         let destroy_fn: WelsDestroyFn = unsafe { load_sym(&lib, b"WelsDestroySVCEncoder\0") }?;
         let mut encoder: *mut c_void = ptr::null_mut();
-        // SAFETY: `create_fn` was resolved from `libopenh264.so.7` and writes into `&mut encoder`.
+        // SAFETY: `create_fn` was resolved from the library and writes into `&mut encoder`.
         let rc = unsafe { create_fn(&raw mut encoder) };
         if rc != 0 || encoder.is_null() {
             return Err(format!("WelsCreateSVCEncoder failed ({rc})"));
@@ -160,7 +253,7 @@ impl OpenH264Encoder {
             remainder: 0,
             fps: fps.clamp(1, 240),
             planes: I420Frame::default(),
-            bs_info: zeroed_bs_info(),
+            bs_info: FrameInfo::zeroed(abi),
         };
         inst.set_error_logging()?;
         inst.initialize(enc_w, enc_h)?;
@@ -276,17 +369,19 @@ impl OpenH264Encoder {
             pic_width: w_i,
             pic_height: h_i,
             timestamp: self.timestamp_ms,
+            psnr: [0; 3],
         };
         advance_timestamp(&mut self.timestamp_ms, &mut self.remainder, self.fps);
         // SAFETY: EncodeFrameFn matches the ISVCEncoder method at VTABLE_ENCODE_FRAME.
         let encode_fn: EncodeFrameFn = unsafe { self.vtable_fn(VTABLE_ENCODE_FRAME) }?;
-        let bs_ptr: *mut SFrameBSInfo = &raw mut *self.bs_info;
-        // SAFETY: `pic` plane pointers remain valid across synchronous `EncodeFrame` invocation.
+        let bs_ptr = self.bs_info.as_mut_ptr();
+        // SAFETY: `pic` plane pointers remain valid across synchronous `EncodeFrame` invocation, and
+        // `bs_ptr` has the layout of the loaded library.
         let rc = unsafe { encode_fn(self.encoder, &raw const pic, bs_ptr) };
         if rc != 0 {
             return Err(format!("OpenH264 EncodeFrame failed ({rc})"));
         }
-        extract_annexb_layers(&self.bs_info)
+        self.bs_info.annexb()
     }
 
     /// # Safety
@@ -331,17 +426,41 @@ pub(crate) fn target_bitrate(width: u32, height: u32) -> u64 {
         .clamp(500_000, 12_000_000)
 }
 
-fn load_openh264_library() -> Result<Library, String> {
-    for candidate in ["libopenh264.so.7", "libopenh264.so"] {
+fn load_openh264_library() -> Result<(Library, Abi), String> {
+    for (name, abi) in [
+        ("libopenh264.so.8", Some(Abi::V8)),
+        ("libopenh264.so.7", Some(Abi::V7)),
+        ("libopenh264.so", None),
+    ] {
         // SAFETY: Standard system shared library `dlopen` lookup by SONAME.
-        if let Ok(lib) = unsafe { Library::new(candidate) } {
-            return Ok(lib);
-        }
+        let Ok(lib) = (unsafe { Library::new(name) }) else {
+            continue;
+        };
+        let abi = match abi {
+            Some(abi) => abi,
+            None => {
+                library_release(&lib).and_then(|(major, minor)| Abi::of_release(major, minor))?
+            }
+        };
+        return Ok((lib, abi));
     }
-    Err("libopenh264.so.7 not found".to_owned())
+    Err("libopenh264.so.8 or libopenh264.so.7 not found".to_owned())
 }
 
-fn extract_annexb_layers(info: &SFrameBSInfo) -> Result<Vec<u8>, String> {
+fn library_release(lib: &Library) -> Result<(c_uint, c_uint), String> {
+    // SAFETY: WelsVersionFn matches this export.
+    let version_fn: WelsVersionFn = unsafe { load_sym(lib, b"WelsGetCodecVersionEx\0") }?;
+    let mut version = [0; 4];
+    // SAFETY: The function writes four numbers.
+    unsafe { version_fn(&raw mut version) };
+    let [major, minor, ..] = version;
+    Ok((major, minor))
+}
+
+fn extract_annexb_layers<L>(
+    info: &SFrameBSInfo<L>,
+    base: impl Fn(&L) -> &SLayerBSInfo,
+) -> Result<Vec<u8>, String> {
     if info.e_frame_type == VIDEO_FRAME_TYPE_SKIP {
         return Ok(Vec::new());
     }
@@ -350,7 +469,7 @@ fn extract_annexb_layers(info: &SFrameBSInfo) -> Result<Vec<u8>, String> {
         .min(MAX_LAYER_NUM_OF_FRAME);
     let mut out =
         Vec::with_capacity(usize::try_from(info.i_frame_size_in_bytes.max(0)).unwrap_or(4096));
-    for layer in info.s_layer_info.iter().take(layer_num) {
+    for layer in info.s_layer_info.iter().take(layer_num).map(base) {
         let nal_cnt = usize::try_from(layer.i_nal_count.max(0)).unwrap_or(0);
         if nal_cnt == 0 || layer.p_nal_length_in_byte.is_null() || layer.p_bs_buf.is_null() {
             continue;
@@ -372,31 +491,6 @@ fn extract_annexb_layers(info: &SFrameBSInfo) -> Result<Vec<u8>, String> {
         return Err("OpenH264 emitted zero bitstream bytes".to_owned());
     }
     Ok(out)
-}
-
-fn zeroed_bs_info() -> Box<SFrameBSInfo> {
-    let empty_layer = SLayerBSInfo {
-        ui_temporal_id: 0,
-        ui_spatial_id: 0,
-        ui_quality_id: 0,
-        pad0: 0,
-        e_frame_type: 0,
-        ui_layer_type: 0,
-        pad1: [0; 3],
-        sub_seq_id: 0,
-        i_nal_count: 0,
-        pad2: 0,
-        p_nal_length_in_byte: ptr::null_mut(),
-        p_bs_buf: ptr::null_mut(),
-    };
-    Box::new(SFrameBSInfo {
-        i_layer_num: 0,
-        pad0: 0,
-        s_layer_info: [empty_layer; MAX_LAYER_NUM_OF_FRAME],
-        e_frame_type: 0,
-        i_frame_size_in_bytes: 0,
-        ui_time_stamp: 0,
-    })
 }
 
 const fn align_even(v: u32) -> u32 {
@@ -480,10 +574,70 @@ mod tests {
 
     #[test]
     fn only_explicit_skips_allow_empty_output() {
-        let mut info = super::zeroed_bs_info();
-        assert!(super::extract_annexb_layers(&info).is_err());
-        info.e_frame_type = super::VIDEO_FRAME_TYPE_SKIP;
-        assert_eq!(super::extract_annexb_layers(&info).unwrap(), [0_u8; 0]);
+        for abi in [super::Abi::V7, super::Abi::V8] {
+            let mut info = super::FrameInfo::zeroed(abi);
+            assert!(info.annexb().is_err());
+            match &mut info {
+                super::FrameInfo::V7(info) => info.e_frame_type = super::VIDEO_FRAME_TYPE_SKIP,
+                super::FrameInfo::V8(info) => info.e_frame_type = super::VIDEO_FRAME_TYPE_SKIP,
+            }
+            assert_eq!(info.annexb().unwrap(), [0_u8; 0]);
+        }
+    }
+
+    // The sizes come from a C program built with the headers of 2.4.1 and 2.6.0.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn structures_have_the_layouts_of_their_library_versions() {
+        use super::{SFrameBSInfo, SLayerBSInfo, SLayerBSInfoV8, SSourcePicture};
+        assert_eq!(size_of::<SLayerBSInfo>(), 40);
+        assert_eq!(size_of::<SLayerBSInfoV8>(), 56);
+        assert_eq!(std::mem::offset_of!(SLayerBSInfoV8, psnr), 40);
+        assert_eq!(size_of::<SFrameBSInfo<SLayerBSInfo>>(), 5144);
+        assert_eq!(size_of::<SFrameBSInfo<SLayerBSInfoV8>>(), 7192);
+        assert_eq!(std::mem::offset_of!(SSourcePicture, psnr), 72);
+        assert_eq!(size_of::<SSourcePicture>(), 80);
+    }
+
+    #[test]
+    fn both_layouts_return_the_bytes_of_every_layer() {
+        let (mut first, mut second) = (*b"abc", *b"de");
+        let (mut first_lengths, mut second_lengths) = ([1, 2], [2]);
+        for abi in [super::Abi::V7, super::Abi::V8] {
+            let mut info = super::FrameInfo::zeroed(abi);
+            let mut fill = |index: usize, count, lengths: *mut i32, bytes: *mut u8| {
+                let layer = match &mut info {
+                    super::FrameInfo::V7(info) => {
+                        info.i_layer_num = 2;
+                        &mut info.s_layer_info[index]
+                    }
+                    super::FrameInfo::V8(info) => {
+                        info.i_layer_num = 2;
+                        &mut info.s_layer_info[index].base
+                    }
+                };
+                (layer.i_nal_count, layer.p_nal_length_in_byte) = (count, lengths);
+                layer.p_bs_buf = bytes;
+            };
+            fill(0, 2, first_lengths.as_mut_ptr(), first.as_mut_ptr());
+            fill(1, 1, second_lengths.as_mut_ptr(), second.as_mut_ptr());
+            assert_eq!(info.annexb().unwrap(), b"abcde", "{abi:?}");
+        }
+    }
+
+    #[test]
+    fn a_library_without_a_version_in_its_name_is_used_only_if_its_layout_is_known() {
+        use super::Abi;
+        assert_eq!(Abi::of_release(2, 4), Ok(Abi::V7));
+        assert_eq!(Abi::of_release(2, 5), Ok(Abi::V7));
+        assert_eq!(Abi::of_release(2, 6), Ok(Abi::V8));
+        for (major, minor) in [(1, 6), (2, 7), (3, 0)] {
+            assert!(Abi::of_release(major, minor).is_err(), "{major}.{minor}");
+        }
+        if let Ok((lib, abi)) = super::load_openh264_library() {
+            let (major, minor) = super::library_release(&lib).unwrap();
+            assert_eq!(Abi::of_release(major, minor), Ok(abi));
+        }
     }
 
     #[test]
