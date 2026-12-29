@@ -1,4 +1,4 @@
-//! Throwaway Device panel prototype. Only in this local copy of the gateway.
+//! Keep gesture ownership per connection and the displayed controls per lease.
 #[cfg(test)]
 mod tests {
     #[test]
@@ -167,8 +167,8 @@ mod tests {
             (3, 0.5 - 14.0 / 360.0, 0.5),
         ] {
             let mut menu = Menu {
-                screen: (360, 780, turn),
                 open: true,
+                screen: (360, 780, turn),
                 ..Menu::default()
             };
             let mut finger = Finger::default();
@@ -203,18 +203,20 @@ pub(super) struct Menu {
     open: bool,
     screen: (u32, u32, u8),
     revision: u64,
+    viewers: usize,
     signal: std::sync::Arc<std::sync::Condvar>,
 }
 impl Default for Menu {
     fn default() -> Self {
         Self {
-            open: false,
             tools: super::toolbox::Tools::default(),
             dock: Dock::Status,
             dragging: None,
+            open: false,
             screen: (360, 780, 0),
             revision: 0,
-            signal: Default::default(),
+            viewers: 0,
+            signal: std::sync::Arc::default(),
         }
     }
 }
@@ -323,10 +325,21 @@ impl Menu {
         self.changed();
     }
 
-    pub fn draw(&self) -> Value {
+    pub fn draw(&self) -> Drawing {
         let (w, h) = self.size();
         let (x, y) = self.center();
-        json!({"opened":self.open,"turn":self.screen.2,"drag":self.dragging.is_some(),"x":x/w,"y":y/h,"tools":self.tools.drawing()})
+        Drawing {
+            opened: self.open,
+            turn: self.screen.2,
+            drag: self.dragging.is_some(),
+            x: x / w,
+            y: y / h,
+            tools: self.tools.clone(),
+        }
+    }
+
+    pub fn visible(&self) -> bool {
+        self.viewers != 0
     }
     pub fn version(&self) -> u64 {
         self.revision
@@ -340,14 +353,9 @@ impl Menu {
                 return;
             }
             self.tools.change("tools");
-            self.tools.notice = if name == "capture" {
-                "Saved in ~/Pictures/xsim"
-            } else {
-                "Done"
-            }
-            .into();
+            self.tools.notice.push_str("Saved in ~/Pictures/xsim");
         } else {
-            self.tools.notice = match name {
+            match name {
                 "url" => "Check the URL and scheme",
                 "location" => "Use latitude, longitude",
                 "launch" => "Check the bundle ID",
@@ -356,7 +364,7 @@ impl Menu {
                 }
                 _ => "Action unavailable",
             }
-            .to_owned();
+            .clone_into(&mut self.tools.notice);
         }
     }
     fn point(&self, x: f64, y: f64) -> Point {
@@ -389,47 +397,19 @@ impl Menu {
             });
         }
         if self.tools.editing() {
-            if (-48.0..96.0).contains(&dy) && (-145.0..145.0).contains(&dx) {
-                const KEYS: [&str; 40] = [
-                    "key0", "key1", "key2", "key3", "key4", "key5", "key6", "key7", "key8", "key9",
-                    "key10", "key11", "key12", "key13", "key14", "key15", "key16", "key17",
-                    "key18", "key19", "key20", "key21", "key22", "key23", "key24", "key25",
-                    "key26", "key27", "key28", "key29", "key30", "key31", "key32", "key33",
-                    "key34", "key35", "key36", "key37", "key38", "key39",
-                ];
-                for (index, key) in KEYS.iter().enumerate() {
-                    let x = f64::from(u32::try_from(index % 10).ok()?) * 29.0 - 145.0;
-                    let y = f64::from(u32::try_from(index / 10).ok()?) * 36.0 - 48.0;
-                    if (x..x + 29.0).contains(&dx) && (y..y + 36.0).contains(&dy) {
-                        return Some(key);
-                    }
-                }
-            }
-            if (97.0..144.0).contains(&dy) {
-                return Some(if dx < -96.0 {
-                    "shift"
-                } else if dx < -46.0 {
-                    "symbols"
-                } else if dx < 6.0 {
-                    "space"
-                } else if dx < 58.0 {
-                    "delete"
-                } else {
-                    "submit"
-                });
-            }
-            return Some("gap");
+            return Self::keyboard_hit(dx, dy);
         }
         let buttons = self.tools.buttons();
         for (center, row) in [-68.0, 16.0, 100.0]
             .into_iter()
-            .zip(buttons.chunks_exact(3))
+            .zip(buttons.as_chunks::<3>().0)
         {
-            if (dy - center).abs() <= 40.0 {
-                for (cx, action) in [-96.0, 0.0, 96.0].into_iter().zip(row) {
-                    if (dx - cx).abs() <= 46.0 {
-                        return Some(*action);
-                    }
+            if (dy - center).abs() > 40.0 {
+                continue;
+            }
+            for (cx, action) in [-96.0, 0.0, 96.0].into_iter().zip(row) {
+                if (dx - cx).abs() <= 46.0 {
+                    return Some(*action);
                 }
             }
         }
@@ -524,5 +504,72 @@ impl Finger {
         let mut out = vec![tag];
         out.extend(body.to_string().bytes());
         Some(out)
+    }
+}
+
+/// Take a snapshot under the menu lock, then rasterize without blocking input.
+pub(super) struct Drawing {
+    pub opened: bool,
+    pub turn: u8,
+    pub drag: bool,
+    pub x: f64,
+    pub y: f64,
+    pub tools: super::toolbox::Tools,
+}
+
+/// Input must never intercept taps for an invisible overlay on the ordinary relay.
+pub(super) struct Viewer<'a>(&'a Lease);
+
+impl<'a> Viewer<'a> {
+    pub(super) fn start(lease: &'a Lease) -> Self {
+        menu(lease).viewers += 1;
+        Self(lease)
+    }
+}
+impl Drop for Viewer<'_> {
+    fn drop(&mut self) {
+        let mut m = menu(self.0);
+        m.viewers -= 1;
+        if !m.visible() {
+            m.open = false;
+            m.dragging = None;
+            m.tools.change("");
+            m.changed();
+        }
+    }
+}
+
+impl Menu {
+    fn keyboard_hit(dx: f64, dy: f64) -> Option<&'static str> {
+        if (-48.0..96.0).contains(&dy) && (-145.0..145.0).contains(&dx) {
+            const KEYS: [&str; 40] = [
+                "key0", "key1", "key2", "key3", "key4", "key5", "key6", "key7", "key8", "key9",
+                "key10", "key11", "key12", "key13", "key14", "key15", "key16", "key17", "key18",
+                "key19", "key20", "key21", "key22", "key23", "key24", "key25", "key26", "key27",
+                "key28", "key29", "key30", "key31", "key32", "key33", "key34", "key35", "key36",
+                "key37", "key38", "key39",
+            ];
+            for (index, key) in KEYS.iter().enumerate() {
+                let x = f64::from(u32::try_from(index % 10).ok()?) * 29.0 - 145.0;
+                let y = f64::from(u32::try_from(index / 10).ok()?) * 36.0 - 48.0;
+                if (x..x + 29.0).contains(&dx) && (y..y + 36.0).contains(&dy) {
+                    return Some(key);
+                }
+            }
+        }
+        if (97.0..144.0).contains(&dy) {
+            return Some(if dx < -96.0 {
+                "shift"
+            } else if dx < -46.0 {
+                "symbols"
+            } else if dx < 6.0 {
+                "space"
+            } else if dx < 58.0 {
+                "delete"
+            } else {
+                "submit"
+            });
+        }
+        Some("gap")
     }
 }

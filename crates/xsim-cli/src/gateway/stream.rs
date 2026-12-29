@@ -166,13 +166,12 @@ pub(super) fn relay_video(
     host: &dyn Simulators,
     lease: &Lease,
     viewer: &mut dyn Write,
+    controls: bool,
 ) -> io::Result<()> {
-    if let Some(root) = std::env::var_os("XSIM_CONTROLS_TRIAL")
-        && let Some(path) = host.frames(&lease.simulator.udid)
-    {
+    if controls && let Some(path) = host.frames(&lease.simulator.udid) {
         let screen = screen_packet(host, &lease.simulator.udid).map_err(io::Error::other)?;
         menu(lease).update(&screen);
-        if super::native::stream(&path, std::path::Path::new(&root), lease, viewer)? {
+        if super::native::stream(&path, lease, viewer)? {
             return Ok(());
         }
     }
@@ -182,55 +181,15 @@ pub(super) fn relay_video(
     source.set_read_timeout(Some(KEEP_ALIVE))?;
     let mut source = BufReader::new(source);
     expect_video(&mut source)?;
-    if let Some(root) = std::env::var_os("XSIM_CONTROLS_TRIAL") {
-        let screen = screen_packet(host, &lease.simulator.udid).map_err(io::Error::other)?;
-        menu(lease).update(&screen);
-        source
-            .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(32)))?;
-        return filtered(lease, viewer, source, std::path::Path::new(&root));
-    }
     source.get_ref().set_read_timeout(Some(TICK))?;
-    feed(lease, viewer, source, false)
-}
-
-fn filtered(
-    lease: &Lease,
-    viewer: &mut dyn Write,
-    source: BufReader<std::os::unix::net::UnixStream>,
-    root: &std::path::Path,
-) -> io::Result<()> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(root.join(".venv/bin/python"))
-        .arg(root.join("fallback.py"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or_else(|| invalid("no filter input"))?;
-    let mut output = child
-        .stdout
-        .take()
-        .ok_or_else(|| invalid("no filter output"))?;
-    std::thread::scope(|scope| {
-        let pump = scope.spawn(move || feed(lease, &mut input, source, true));
-        let result = io::copy(&mut output, viewer);
-        drop(child.kill());
-        drop(child.wait());
-        result?;
-        pump.join().map_err(|_| invalid("video reader stopped"))?
-    })
+    feed(lease, viewer, source)
 }
 
 fn feed(
     lease: &Lease,
     viewer: &mut dyn Write,
     mut source: BufReader<std::os::unix::net::UnixStream>,
-    trial: bool,
 ) -> io::Result<()> {
-    let mut last = None;
     viewer.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
     )?;
@@ -238,15 +197,6 @@ fn feed(
     let mut chunk = vec![0_u8; READ_CHUNK];
     let mut last_sent = Instant::now();
     while lease.active(Instant::now()) {
-        if trial {
-            let state = menu(lease).version();
-            if last != Some(state) {
-                let mut packet = Vec::new();
-                push_packet(&mut packet, 4, &serde_json::to_vec(&menu(lease).draw())?)?;
-                viewer.write_all(&packet)?;
-                last = Some(state);
-            }
-        }
         match source.read(&mut chunk) {
             Ok(0) => return Ok(()),
             Ok(count) => buffer.extend_from_slice(chunk.get(..count).unwrap_or_default()),
@@ -496,6 +446,30 @@ pub(super) fn relay_input(
     result
 }
 
+fn route_input(
+    host: &dyn Simulators,
+    lease: &Lease,
+    finger: &mut Finger,
+    payload: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let (packet, job) = {
+        let mut m = menu(lease);
+        if !m.visible() {
+            return Some(payload);
+        }
+        let packet = finger.route(&mut m, &payload);
+        (packet, m.tools.pending.take())
+    };
+    if let Some((name, arg)) = job {
+        let _guard = lease.agent();
+        if lease.active(Instant::now()) {
+            let result = super::toolbox::perform(host, &lease.simulator.udid, name, &arg);
+            menu(lease).finish(name, result.is_ok());
+        }
+    }
+    packet
+}
+
 fn forward_input(
     host: &dyn Simulators,
     lease: &Lease,
@@ -507,7 +481,7 @@ fn forward_input(
     let udid = &lease.simulator.udid;
     let mut checked = Instant::now();
     let mut finger = Finger::default();
-    let trial = std::env::var_os("XSIM_CONTROLS_TRIAL").is_some();
+
     menu(lease).update(screen);
     let result = (|| {
         while lease.active(Instant::now()) {
@@ -517,32 +491,7 @@ fn forward_input(
                     payload,
                     ..
                 }) if lease.active(Instant::now()) => {
-                    let packet = if trial {
-                        let (packet, job) = {
-                            let mut m = menu(lease);
-                            let packet = finger.route(&mut m, &payload);
-                            (packet, m.tools.pending.take())
-                        };
-                        if let Some((name, arg)) = job {
-                            let _guard = lease.agent();
-                            if lease.active(Instant::now()) {
-                                let result = super::toolbox::perform(host, udid, name, &arg);
-                                menu(lease).finish(name, result.is_ok());
-                            }
-                        }
-                        packet
-                    } else {
-                        Some(payload)
-                    };
-                    if let Some(packet) = packet
-                        && let Some(action) = action(&packet)
-                    {
-                        if let Action::Event(event) = action {
-                            held.note(event);
-                        }
-                        // One refused event must not end the session: the simulator may be rebooting.
-                        drop(send(host, udid, &action));
-                    }
+                    dispatch_input(host, lease, &mut finger, held, payload);
                 }
                 Ok(frame) if frame.opcode == WsOpcode::Close => break,
                 Ok(frame) if frame.opcode == WsOpcode::Ping => {
@@ -567,6 +516,26 @@ fn forward_input(
     })();
     finger.cancel(&mut menu(lease));
     result
+}
+
+fn dispatch_input(
+    host: &dyn Simulators,
+    lease: &Lease,
+    finger: &mut Finger,
+    held: &mut Held,
+    payload: Vec<u8>,
+) {
+    let Some(packet) = route_input(host, lease, finger, payload) else {
+        return;
+    };
+    let Some(action) = action(&packet) else {
+        return;
+    };
+    if let Action::Event(event) = action {
+        held.note(event);
+    }
+    // A refused event during a reboot must not end the session.
+    drop(send(host, &lease.simulator.udid, &action));
 }
 
 #[cfg(test)]

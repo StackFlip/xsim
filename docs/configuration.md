@@ -362,6 +362,21 @@ stops renewing it. The simulator keeps running and keeps its data.
 | `--listen ADDRESS:PORT` | Listen elsewhere. The gateway speaks plain HTTP, so keep it on the loopback address and put an HTTPS proxy or an SSH tunnel in front of it for other computers. |
 | `--allow-host NAME` | Accept another host name, such as the name of that proxy. Requests for unknown host names and requests from other web pages are refused. Can be repeated. |
 | `--show-token` | Print the token and exit. |
+| `--controls` | Add floating controls to this gateway's shared-memory H.264 streams. Requires a local sans-serif font such as DejaVu Sans. |
+
+Run `xsim gateway --controls` to use the floating controls. Tap the four squares
+near the status bar to open the menu. Drag the button to dock it on an edge.
+Tap **Tools** for appearance, text size, URLs, app launch, screenshots, shake
+and location. **More** includes permissions, biometrics, notifications, clipboard,
+contrast and app controls. Actions depend on support in the simulator runtime.
+Use the on-screen keyboard to enter values. Tap **×** to cancel.
+
+Viewers of one lease share the menu and can see text as you type. Avoid entering
+secrets. The gateway draws on a private copy of each frame. Agent screenshots
+and the PNG saved by **Screenshot** in `~/Pictures/xsim` on the host omit the
+controls. If the gateway cannot start the overlay, it relays the ordinary stream
+and passes touches through. With controls enabled, the pool advertises only free
+simulators. A second simulator of the same model stays available for another lease.
 
 Agents can open apps and URLs, read the screen (`snapshot`, `screenshot`, `get`,
 `is`, `find`, `wait`), and touch it (`press`, `longpress`, `fill`, `type`,

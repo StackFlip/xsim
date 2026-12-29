@@ -3,7 +3,7 @@ use super::simulators::Simulators;
 use serde_json::{Value, json};
 use std::{fs, io::Write as _, os::unix::fs::OpenOptionsExt as _, time::SystemTime};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Tools {
     pub page: &'static str,
     pub value: String,
@@ -11,7 +11,7 @@ pub(super) struct Tools {
     pub symbols: bool,
     pub notice: String,
     pub pending: Option<(&'static str, String)>,
-    permission: &'static str,
+    pub(super) permission: &'static str,
 }
 
 impl Tools {
@@ -20,6 +20,11 @@ impl Tools {
             self.page,
             "url" | "launch" | "location" | "push" | "clipboard"
         )
+    }
+    fn choices([first, second, third]: [&'static str; 3]) -> [&'static str; 9] {
+        [
+            first, second, third, "gap", "gap", "gap", "gap", "gap", "gap",
+        ]
     }
     pub fn buttons(&self) -> [&'static str; 9] {
         match self.page {
@@ -59,9 +64,7 @@ impl Tools {
                 "reminders",
                 "siri",
             ],
-            "decision" => [
-                "grant", "revoke", "reset", "gap", "gap", "gap", "gap", "gap", "gap",
-            ],
+            "decision" => Self::choices(["grant", "revoke", "reset"]),
             "biometric" => [
                 "face-match",
                 "face-fail",
@@ -73,20 +76,8 @@ impl Tools {
                 "touch-remove",
                 "more",
             ],
-            "contrast" => [
-                "enabled", "disabled", "more", "gap", "gap", "gap", "gap", "gap", "gap",
-            ],
-            "confirm" => [
-                "terminate-now",
-                "back",
-                "gap",
-                "gap",
-                "gap",
-                "gap",
-                "gap",
-                "gap",
-                "gap",
-            ],
+            "contrast" => Self::choices(["enabled", "disabled", "more"]),
+            "confirm" => Self::choices(["terminate-now", "back", "gap"]),
             _ => [
                 "landscape_left",
                 "portrait",
@@ -108,10 +99,6 @@ impl Tools {
         } else {
             ["1234567890", "qwertyuiop", "asdfghjkl:", "zxcvbnm./-"]
         }
-    }
-    pub fn drawing(&self) -> Value {
-        json!({"page":self.page,"text":self.value,"notice":self.notice,"buttons":self.buttons(),
-            "rows":self.rows(),"editing":self.editing(),"permission":self.permission,"symbols":self.symbols})
     }
     pub fn change(&mut self, page: &'static str) {
         self.page = page;
@@ -157,11 +144,10 @@ impl Tools {
             return;
         };
         if tag == 8 {
-            if let Some(text) = v.get("text").and_then(Value::as_str) {
-                for ch in text.chars().filter(|c| !c.is_control()) {
-                    if self.value.len() + ch.len_utf8() <= 1024 {
-                        self.value.push(ch);
-                    }
+            let text = v.get("text").and_then(Value::as_str).unwrap_or_default();
+            for ch in text.chars().filter(|c| !c.is_control()) {
+                if self.value.len() + ch.len_utf8() <= 1024 {
+                    self.value.push(ch);
                 }
             }
             return;
@@ -239,6 +225,10 @@ fn foreground(host: &dyn Simulators, id: &str) -> Result<String, String> {
         .ok_or("Open an app first")?;
     Ok(bundle.to_owned())
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The screenshot destination belongs to the gateway process owner."
+)]
 fn capture(host: &dyn Simulators, id: &str) -> Result<(), String> {
     let bytes = host.request(id, "/screenshot.png", None)?;
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -352,6 +342,6 @@ mod tests {
         t.act("submit");
         assert_eq!(t.pending.take(), Some(("url", "azk://op".to_owned())));
         t.act("back");
-        assert!(t.value.is_empty());
+        assert_eq!(t.value, "");
     }
 }

@@ -321,6 +321,29 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn controls_disappear_with_the_last_viewer_and_never_cross_leases() {
+        use crate::gateway::controls::{Viewer, menu};
+        let pool = LeasePool::default();
+        let (first, _) = pool
+            .allocate(owner('1'), None, pair(), Instant::now())
+            .unwrap();
+        let (second, _) = pool
+            .allocate(owner('2'), None, pair(), Instant::now())
+            .unwrap();
+        assert!(!menu(&first).visible());
+        let a = Viewer::start(&first);
+        let b = Viewer::start(&first);
+        assert!(!menu(&second).visible());
+        menu(&first).tools.change("url");
+        menu(&first).tools.value.push_str("private input");
+        drop(a);
+        assert!(menu(&first).visible());
+        drop(b);
+        assert!(!menu(&first).visible());
+        assert_eq!(menu(&first).tools.value, "");
+    }
+
+    #[test]
     fn each_simulator_has_one_owner_at_a_time() {
         let (pool, now) = (LeasePool::default(), Instant::now());
         let (first, _) = pool.allocate(owner('1'), None, pair(), now).unwrap();

@@ -5,14 +5,13 @@
 //! needs the token of this host, and controls a simulator only while it holds its lease.
 
 mod agent;
-mod controls;
-mod toolbox;
-mod native;
 mod alert;
+mod controls;
 mod device;
 mod gesture;
 mod lease;
 mod logs;
+mod native;
 mod query;
 mod rpc;
 mod screen;
@@ -20,6 +19,7 @@ mod simulators;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod toolbox;
 mod touch;
 mod upload;
 
@@ -51,7 +51,7 @@ use upload::Upload;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:4710";
 const USAGE: &str =
-    "usage: xsim gateway [--listen <address:port>] [--allow-host <name>]... [--show-token]
+    "usage: xsim gateway [--listen <address:port>] [--allow-host <name>]... [--controls] [--show-token]
 
 Lends the simulators of this computer to T3 Code and other clients of the Simlock
 gateway protocol. Runs until it is stopped. Simulators keep running and keep their
@@ -60,6 +60,7 @@ data when a client is done with them.
   --listen <address:port>  Where to listen (default 127.0.0.1:4710)
   --allow-host <name>      Another host name that clients use, such as one of an
                            HTTPS proxy in front of the gateway
+  --controls               Show floating controls on shared-memory video streams
   --show-token             Print the token that clients need, and exit
 ";
 const TOKEN_FILE: &str = "gateway-token";
@@ -76,6 +77,7 @@ struct Options {
     listen: SocketAddr,
     allowed_hosts: BTreeSet<String>,
     show_token: bool,
+    controls: bool,
 }
 
 fn parse_options(args: &[String]) -> Result<Options, String> {
@@ -84,6 +86,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
         listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         allowed_hosts: BTreeSet::new(),
         show_token: false,
+        controls: false,
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -97,6 +100,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
             "--allow-host" => {
                 options.allowed_hosts.insert(value()?.to_ascii_lowercase());
             }
+            "--controls" => options.controls = true,
             "--show-token" => options.show_token = true,
             other => return Err(format!("unknown option {other}")),
         }
@@ -145,6 +149,10 @@ pub(crate) fn handle_gateway(
         let leases = LeasePool::new(Some(Controls::new(&host.0.paths)));
         let mut gateway = Gateway::new(Box::new(host), token, address, options.allowed_hosts);
         gateway.leases = leases;
+        if options.controls {
+            native::font()?;
+            gateway.controls = true;
+        }
         Err(serve(&listener, &Arc::new(gateway)))
     };
     match start() {
@@ -222,6 +230,7 @@ struct Gateway {
     token: String,
     address: SocketAddr,
     allowed_hosts: BTreeSet<String>,
+    controls: bool,
     connections: AtomicUsize,
 }
 
@@ -267,6 +276,7 @@ impl Gateway {
             token,
             address,
             allowed_hosts,
+            controls: false,
             connections: AtomicUsize::new(0),
         }
     }
@@ -317,9 +327,11 @@ impl Gateway {
             ("GET", ["v1", "identity"]) => Reply::ok(&json!({"name": "xsim", "role": "agent"})),
             ("GET", ["v1", "catalog"]) => match self.host.list() {
                 Ok(mut simulators) => {
-    self.leases.retain_free(&mut simulators);
-    Reply::ok(&catalog(&simulators))
-},
+                    if self.controls {
+                        self.leases.retain_free(&mut simulators);
+                    }
+                    Reply::ok(&catalog(&simulators))
+                }
                 Err(e) => Reply::error("500 Internal Server Error", &e),
             },
             // Enrolled phones would be here. Simulators are in the catalog.
@@ -409,7 +421,7 @@ impl Gateway {
         let lease = self.leases.by_id(id, Instant::now())?;
         let host = self.host.as_ref();
         let result = if *kind == "stream" {
-            stream::relay_video(host, &lease, writer)
+            stream::relay_video(host, &lease, writer, self.controls)
         } else {
             let key = stream::websocket_key(request)?;
             reader.get_mut().deadline = None;

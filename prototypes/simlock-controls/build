@@ -1,6 +1,0 @@
-#!/bin/bash
-set -eu
-cd "$(dirname "$(realpath "$0")")"
-export CARGO_TARGET_DIR=$PWD/target CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-cd src
-cargo build --release --offline -j4 -p xsim-cli

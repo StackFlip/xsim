@@ -171,9 +171,6 @@ impl Simulators for FakeHost {
         })
     }
 
-    fn frames(&self, _udid: &str) -> Option<PathBuf> {
-        std::env::var_os("XSIM_MOCK_RING").map(PathBuf::from)
-    }
     fn video(&self, _udid: &str) -> Result<UnixStream, String> {
         self.0
             .video
@@ -191,6 +188,9 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
+        Self::configured(false)
+    }
+    fn configured(controls: bool) -> Self {
         let id = xsim_simctl::store::generate_uuid_v4_upper().unwrap();
         let host = Arc::new(Recorded {
             folder: PathBuf::from(format!("/tmp/xsim-gateway-{id}")),
@@ -200,7 +200,9 @@ impl Client {
         let address = listener.local_addr().unwrap();
         let names = BTreeSet::from(["pool.example".to_owned()]);
         let fake = Box::new(FakeHost(Arc::clone(&host)));
-        let gateway = Arc::new(Gateway::new(fake, TOKEN.to_owned(), address, names));
+        let mut gateway = Gateway::new(fake, TOKEN.to_owned(), address, names);
+        gateway.controls = controls;
+        let gateway = Arc::new(gateway);
         thread::spawn(move || serve(&listener, &gateway));
         Self { address, host }
     }
@@ -1281,83 +1283,9 @@ fn the_token_is_private_and_stays_the_same() {
 }
 
 #[test]
-fn trial_shared_video_and_input_on_idle_fake_phone() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(root) = std::env::var_os("XSIM_CONTROLS_TRIAL") else {
-        return Ok(());
-    };
-    let unit = fs::read(PathBuf::from(root).join("unit.avcc"))?;
-    let client = leased();
-    let mut viewers = Vec::new();
-    let mut sources = Vec::new();
-    let req = format!("GET /v1/leases/{}", "1".repeat(32));
-    let read_tag = |v: &mut BufReader<TcpStream>| -> io::Result<u8> {
-        let mut len = [0; 4];
-        v.read_exact(&mut len)?;
-        let mut packet = vec![0; u32::from_be_bytes(len) as usize];
-        v.read_exact(&mut packet)?;
-        packet
-            .first()
-            .copied()
-            .ok_or_else(|| io::Error::other("empty"))
-    };
-    for _ in 0..2 {
-        let (mut source, relayed) = UnixStream::pair()?;
-        *client.host.video.lock().map_err(|_| "lock")? = Some(relayed);
-        let header = FrameHeader {
-            codec: VideoCodec::AvccH264,
-            width: 1206,
-            height: 2622,
-            seq: 1,
-            payload_len: u32::try_from(unit.len())?,
-        };
-        source.write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
-        source.write_all(&header.encode()?)?;
-        source.write_all(&unit)?;
-        let mut viewer = client.connect(&format!("{req}/stream"), &client.headers(), "");
-        skip_head(&mut viewer, "200");
-        assert_eq!(read_tag(&mut viewer)?, 1);
-        assert_eq!(read_tag(&mut viewer)?, 2);
-        viewers.push(viewer);
-        sources.push(source);
-    }
-    let headers = format!(
-        "{}Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
-        client.headers()
-    );
-    let mut input = client.connect(&format!("{req}/input"), &headers, "");
-    skip_head(&mut input, "101");
-    for _ in 0..2 {
-        drop(read_ws_frame(&mut input, 1024)?);
-    }
-    // Landscape left. Move the button to the left edge, open, choose Portrait.
-    for events in [
-        vec![("begin", 0.705, 0.029), ("move", 0.2, 0.5)],
-        vec![("end", 0.05, 0.5)],
-        vec![("begin", 0.058, 0.5), ("end", 0.058, 0.5)],
-        vec![("begin", 0.31, 0.5), ("end", 0.31, 0.5)],
-    ] {
-        for (phase, x, y) in events {
-            let mut touch = vec![3];
-            touch.extend(json!({"type":phase,"x":x,"y":y}).to_string().bytes());
-            let mut frame = vec![0x82, 0x80 | u8::try_from(touch.len())?, 0, 0, 0, 0];
-            frame.extend(touch);
-            input.get_mut().write_all(&frame)?;
-        }
-        for viewer in &mut viewers {
-            assert_eq!(read_tag(viewer)?, 3);
-        }
-    }
-    assert_eq!(client.host.take(), ["/control/orientation portrait"]);
-    drop(client.run("close", &[]));
-    for viewer in &mut viewers {
-        viewer.read_to_end(&mut Vec::new())?;
-    }
-    Ok(())
-}
-
-#[test]
 fn pool_catalog_only_loses_models_after_last_free_phone_and_restores_on_release() {
-    let client = leased();
+    let client = Client::configured(true);
+    client.allocate('1', "iPhone 17").unwrap();
     let choices = || client.call("GET /v1/catalog").1["platforms"][0]["modelRuntimes"].clone();
     assert_eq!(choices()["iPhone 17"], json!(["26.5", "26.10"]));
     client.allocate('2', "iPhone 17").unwrap();
@@ -1434,6 +1362,55 @@ fn secondary_tools_select_only_known_targets() {
             "terminate com.x",
             "simctl ui TEST increase_contrast disabled",
             "/clipboard A"
+        ]
+    );
+}
+
+#[test]
+fn controls_require_explicit_opt_in() {
+    assert!(!parse_options(&[]).unwrap().controls);
+    assert!(parse_options(&["--controls".into()]).unwrap().controls);
+    assert!(parse_options(&["--controls=no".into()]).is_err());
+    let client = leased();
+    client.allocate('2', "iPhone 17").unwrap();
+    assert_eq!(
+        client.call("GET /v1/catalog").1["platforms"][0]["modelRuntimes"]["iPhone 17"],
+        json!(["26.5", "26.10"])
+    );
+}
+
+#[test]
+fn an_unavailable_overlay_never_steals_a_tap() {
+    let client = Client::configured(true);
+    client.allocate('1', "iPhone 17").unwrap();
+    let request = format!("GET /v1/leases/{}/input", "1".repeat(32));
+    let headers = format!(
+        "{}Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        client.headers()
+    );
+    let mut viewer = client.connect(&request, &headers, "");
+    skip_head(&mut viewer, "101");
+    for _ in 0..2 {
+        drop(read_ws_frame(&mut viewer, 1024).unwrap());
+    }
+    // A tap where the launcher would be, with no usable shared display ring.
+    for phase in ["begin", "end"] {
+        let mut touch = vec![3];
+        touch.extend(json!({"type":phase,"x":0.7,"y":0.03}).to_string().bytes());
+        let mut frame = vec![0x82, 0x80 | u8::try_from(touch.len()).unwrap(), 0, 0, 0, 0];
+        frame.extend(touch);
+        viewer.get_mut().write_all(&frame).unwrap();
+    }
+    viewer
+        .get_mut()
+        .write_all(&[0x88, 0x80, 0, 0, 0, 0])
+        .unwrap();
+    viewer.read_to_end(&mut Vec::new()).unwrap();
+    assert_eq!(
+        client.host.take(),
+        [
+            "/input [1, 0, 27, 88, 1, 44]",
+            "/input [3, 0, 27, 88, 1, 44]"
         ]
     );
 }
