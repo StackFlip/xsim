@@ -66,6 +66,8 @@ pub(crate) struct ArgumentLayout {
 struct Description<'a> {
     bytes: &'a [u8],
     at: usize,
+    /// The structs so far. They are numbered from 1 in the order they begin.
+    structs: u32,
 }
 
 /// The arguments in a member or a struct, from its start. Ordinary data has none.
@@ -148,6 +150,18 @@ impl Description<'_> {
         self.skip(length + 1)
     }
 
+    /// A struct that has not been described before: its number and its members.
+    fn structure(&mut self, depth: u32) -> Result<Contents, String> {
+        let number = self.word()?;
+        if number != self.structs + 1 {
+            return Err(format!(
+                "argument description: struct {number} is out of order"
+            ));
+        }
+        self.structs = number;
+        self.members(depth)
+    }
+
     /// The members of a struct.
     fn members(&mut self, depth: u32) -> Result<Contents, String> {
         if depth > MAX_DEPTH {
@@ -180,10 +194,7 @@ impl Description<'_> {
     fn contents(&mut self, kind: u32, id: u32, depth: u32) -> Result<Contents, String> {
         match kind {
             MEMBER_IS_ARGUMENT => self.argument(id, depth),
-            MEMBER_IS_STRUCT => {
-                self.skip_words(1)?;
-                self.members(depth + 1)
-            }
+            MEMBER_IS_STRUCT => self.structure(depth + 1),
             MEMBER_IS_ARRAY => {
                 if depth > MAX_DEPTH {
                     return Err("argument description: too many nested types".to_owned());
@@ -247,14 +258,16 @@ impl Description<'_> {
         })
     }
 
-    /// Size and alignment of a constant, or of what a pointer points at. The members of a struct
-    /// follow; they are not arguments of this encoder.
+    /// Size and alignment of a constant, or of what a pointer points at. Then comes 0, the number of
+    /// a known struct, or a new struct. Its members are not arguments of this encoder.
     fn value_type(&mut self, depth: u32) -> Result<(u64, u64), String> {
         self.skip_words(3)?;
         let alignment = u64::from(self.word()?);
         let size = u64::from(self.word()?);
-        if self.word()? != 0 {
-            self.members(depth + 1)?;
+        let start = self.at;
+        if self.word()? > self.structs {
+            self.at = start;
+            self.structure(depth + 1)?;
         }
         Ok((size, alignment))
     }
@@ -263,7 +276,11 @@ impl Description<'_> {
 impl ArgumentLayout {
     /// Read the description that the app's driver sends for a new argument encoder.
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
-        let mut description = Description { bytes, at: 0 };
+        let mut description = Description {
+            bytes,
+            at: 0,
+            structs: 0,
+        };
         if bytes.get(..MAGIC.len()) != Some(MAGIC) {
             return Err("argument description: unknown format".to_owned());
         }
@@ -272,8 +289,7 @@ impl ArgumentLayout {
         if version != VERSION {
             return Err(format!("argument description: unknown version {version}"));
         }
-        description.skip_words(1)?;
-        let contents = description.members(0)?;
+        let contents = description.structure(0)?;
         Ok(Self {
             length: contents.end.next_multiple_of(contents.alignment),
             alignment: contents.alignment,
@@ -588,9 +604,9 @@ mod tests {
     }
 
     /// `struct S { float2 a; int b; }` as arguments, as recorded.
-    fn struct_arguments() -> Vec<u8> {
+    fn struct_arguments(number: u32) -> Vec<u8> {
         [
-            words(&[3, 2]),
+            words(&[number, 2]),
             member("a", [0, 0], [0x208, 1], &[4, 0, 0, 8, 8, 0]),
             member("b", [8, 1], [0x208, 1], &[29, 0, 0, 4, 4, 0]),
         ]
@@ -681,22 +697,24 @@ mod tests {
     /// the members `S s` and `float c[2]`. Uniform blocks of WebGL 2 look like this.
     #[test]
     fn data_behind_a_pointer_takes_no_place() {
-        let inner = [
-            words(&[4, 2]),
-            data("a", 0, 0, 4, &[]),
-            data("b", 8, 0, 29, &[]),
-        ]
-        .concat();
-        let nested = [
-            words(&[3, 2]),
-            data("s", 0, 0, 1, &inner),
-            data("c", 16, 0, 2, &words(&[2, 3, 4, 0, 0, 0])),
-        ]
-        .concat();
-        let repeated = [words(&[3, 1, 24, 0, 0, 0]), nested.clone()].concat();
+        let nested = |number: u32| {
+            let inner = [
+                words(&[number + 1, 2]),
+                data("a", 0, 0, 4, &[]),
+                data("b", 8, 0, 29, &[]),
+            ]
+            .concat();
+            [
+                words(&[number, 2]),
+                data("s", 0, 0, 1, &inner),
+                data("c", 16, 0, 2, &words(&[2, 3, 4, 0, 0, 0])),
+            ]
+            .concat()
+        };
+        let repeated = [words(&[3, 1, 24, 0, 0, 0]), nested(5)].concat();
         let block = [
             data("x", 0, 0, 2, &words(&[4, 6, 16, 0, 0, 0])),
-            data("n", 64, 0, 1, &nested),
+            data("n", 64, 0, 1, &nested(3)),
             data("m", 88, 0, 2, &repeated),
             data("tail", 160, 0, 3, &[]),
         ];
@@ -729,7 +747,7 @@ mod tests {
     fn a_struct_inside_counts_its_arguments_from_its_own_index() {
         let layout = ArgumentLayout::parse(&description(&[
             member("before", [0, 0], [0x222, 1], &[3, 0, 0, 4, 4, 0]),
-            data("x", 8, 1, 1, &struct_arguments()),
+            data("x", 8, 1, 1, &struct_arguments(2)),
             member("tail", [24, 3], [0x208, 1], &[3, 0, 0, 4, 4, 0]),
             member("after", [32, 4], [0x222, 1], &[3, 0, 0, 4, 4, 0]),
         ]))
@@ -752,7 +770,7 @@ mod tests {
         .concat();
         let nested = [
             words(&[3, 1, 24, 4, 0, 0, 2, 2]),
-            data("s", 0, 0, 1, &struct_arguments()),
+            data("s", 0, 0, 1, &struct_arguments(3)),
             data("c", 16, 2, 2, &constants),
         ]
         .concat();
@@ -771,10 +789,49 @@ mod tests {
         );
     }
 
+    /// Recorded: `struct A { constant L *x; constant L *y; float tail; }` with
+    /// `struct L { constant L *next; int v; }`.
+    #[test]
+    fn a_pointer_to_a_known_struct_has_only_its_number() {
+        let pointer = |name: &str, [offset, id]: [u32; 2], structure: &[u8]| {
+            [
+                named(name),
+                words(&[offset, id, 57, 0, 0, 1]),
+                named(name),
+                words(&[0x201, id, 1, 1, 0, 0, 256, 16]),
+                structure.to_vec(),
+                end(),
+            ]
+            .concat()
+        };
+        let list = |number: u32| {
+            [
+                words(&[number, 2]),
+                pointer("next", [0, 0], &words(&[2])),
+                member("v", [8, 1], [0x208, 1], &[29, 0, 0, 4, 4, 0]),
+            ]
+            .concat()
+        };
+        let parse = |x: &[u8], y: &[u8]| {
+            ArgumentLayout::parse(&description(&[
+                pointer("x", [0, 0], x),
+                pointer("y", [8, 1], y),
+                member("tail", [16, 2], [0x208, 1], &[3, 0, 0, 4, 4, 0]),
+            ]))
+        };
+        let layout = parse(&list(2), &words(&[2])).expect("layout");
+        assert_eq!((layout.length, layout.alignment), (24, 8));
+        assert_eq!(offsets(&layout, 3), [Some(0), Some(8), Some(16), None]);
+        assert!(parse(&list(4), &words(&[2])).is_err());
+        assert!(parse(&list(2), &words(&[3])).is_err());
+        let inside = data("x", 0, 0, 1, &words(&[1, 0]));
+        assert!(ArgumentLayout::parse(&description(&[inside])).is_err());
+    }
+
     #[test]
     fn sizes_and_indexes_that_are_too_large_are_refused() {
         let array = |words_: &[u32], id| {
-            let contents = [words(words_), struct_arguments()].concat();
+            let contents = [words(words_), struct_arguments(2)].concat();
             ArgumentLayout::parse(&description(&[data("x", 8, id, 2, &contents)]))
         };
         assert!(array(&[2, 1, 16, 2, 0, 0], 1).is_ok());
@@ -821,13 +878,13 @@ mod tests {
         assert!(ArgumentLayout::parse(&version).is_err());
         assert!(ArgumentLayout::parse(b"").is_err());
         let mut deep = words(&[0]);
-        for _ in 0..40 {
+        for number in (2..42).rev() {
             deep = [
                 words(&[1]),
                 named("p"),
                 words(&[0, 0, 57, 0, 0, 1]),
                 named("p"),
-                words(&[0x201, 0, 1, 1, 0, 0, 256, 8, 1]),
+                words(&[0x201, 0, 1, 1, 0, 0, 256, 8, number]),
                 deep,
                 end(),
             ]
