@@ -485,23 +485,24 @@ fn forward_input(
     menu(lease).update(screen);
     let result = (|| {
         while lease.active(Instant::now()) {
-            match read_ws_frame(reader, MAX_INPUT_BYTES) {
+            let rotated = match read_ws_frame(reader, MAX_INPUT_BYTES) {
                 Ok(WsFrame {
                     opcode: WsOpcode::Binary,
                     payload,
                     ..
                 }) if lease.active(Instant::now()) => {
-                    dispatch_input(host, lease, &mut finger, held, payload);
+                    dispatch_input(host, lease, &mut finger, held, payload)
                 }
                 Ok(frame) if frame.opcode == WsOpcode::Close => break,
                 Ok(frame) if frame.opcode == WsOpcode::Ping => {
                     write_ws_frame(writer, WsOpcode::Pong, &frame.payload)?;
+                    false
                 }
-                Ok(_) => {}
-                Err(e) if is_idle(&e) => {}
+                Ok(_) => false,
+                Err(e) if is_idle(&e) => false,
                 Err(e) => return Err(e),
-            }
-            if checked.elapsed() >= TICK {
+            };
+            if rotated || checked.elapsed() >= TICK {
                 checked = Instant::now();
                 if let Ok(now) = screen_packet(host, udid)
                     && now != *screen
@@ -518,24 +519,27 @@ fn forward_input(
     result
 }
 
+/// A successful rotation updates the display server synchronously. Read its
+/// new geometry before forwarding another touch, without waiting for the idle poll.
 fn dispatch_input(
     host: &dyn Simulators,
     lease: &Lease,
     finger: &mut Finger,
     held: &mut Held,
     payload: Vec<u8>,
-) {
+) -> bool {
     let Some(packet) = route_input(host, lease, finger, payload) else {
-        return;
+        return false;
     };
     let Some(action) = action(&packet) else {
-        return;
+        return false;
     };
     if let Action::Event(event) = action {
         held.note(event);
     }
     // A refused event during a reboot must not end the session.
-    drop(send(host, &lease.simulator.udid, &action));
+    send(host, &lease.simulator.udid, &action).is_ok()
+        && matches!(action, Action::Post("/control/orientation", _))
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@ struct Recorded {
     nodes: Mutex<Vec<Value>>,
     /// What the next tap changes the screen to.
     after_tap: Mutex<Option<Vec<Value>>>,
+    orientation: Mutex<Option<String>>,
     video: Mutex<Option<UnixStream>>,
     log: Mutex<Option<Wanted>>,
     folder: PathBuf,
@@ -154,6 +155,9 @@ impl Simulators for FakeHost {
                 .ok()
                 .filter(|text| !text.contains(char::is_control))
                 .map_or_else(|| format!("{body:?}"), str::to_owned);
+            if path == "/control/orientation" {
+                *self.0.orientation.lock().unwrap() = Some(shown.clone());
+            }
             self.0.note(format!("{path} {shown}"));
             let after_tap = self.0.after_tap.lock().unwrap().take();
             if let Some(nodes) = after_tap {
@@ -166,7 +170,15 @@ impl Simulators for FakeHost {
             "/clipboard" => b"copied".to_vec(),
             "/foreground" => br#"{"bundleId":"com.x"}"#.to_vec(),
             "/control/keyboard" => br#"{"ok":true,"keyboard":"shown"}"#.to_vec(),
-            "/health" => br#"{"width":1206,"height":2622,"orientation":"landscape-left"}"#.to_vec(),
+            "/health" => {
+                let orientation = self.0.orientation.lock().unwrap();
+                json!({
+                    "width": 1206, "height": 2622,
+                    "orientation": orientation.as_deref().unwrap_or("landscape-left"),
+                })
+                .to_string()
+                .into_bytes()
+            }
             _ => b"{}".to_vec(),
         })
     }
@@ -1180,6 +1192,35 @@ fn video_starts_at_a_key_frame_and_ends_with_the_lease() {
     assert_eq!(packet[4], 1);
     client.run("close", &[]).unwrap();
     viewer.read_to_end(&mut Vec::new()).unwrap();
+}
+
+#[test]
+fn rotation_reports_the_new_screen_before_the_next_input() {
+    let client = leased();
+    let request = format!("GET /v1/leases/{}/input", "1".repeat(32));
+    let upgrade = "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let headers = format!("{}{upgrade}", client.headers());
+    let mut viewer = client.connect(&request, &headers, "");
+    skip_head(&mut viewer, "101");
+    assert_eq!(read_ws_frame(&mut viewer, 1024).unwrap().payload, [0x83]);
+    assert_eq!(read_ws_frame(&mut viewer, 1024).unwrap().payload[0], 0x82);
+
+    // Queue a ping behind the rotation so a periodic poll cannot hide a missed update.
+    let rotate = b"\x07{\"orientation\":\"portrait\"}";
+    let mut frames = vec![0x82, 0x80 | u8::try_from(rotate.len()).unwrap(), 0, 0, 0, 0];
+    frames.extend_from_slice(rotate);
+    frames.extend_from_slice(&[0x89, 0x80, 0, 0, 0, 0]);
+    viewer.get_mut().write_all(&frames).unwrap();
+    let screen = read_ws_frame(&mut viewer, 1024).unwrap();
+    assert_eq!(screen.opcode, WsOpcode::Binary);
+    assert_eq!(screen.payload[0], 0x82);
+    let config: Value = serde_json::from_slice(&screen.payload[1..]).unwrap();
+    assert_eq!(config["orientation"], "portrait");
+    assert_eq!(
+        read_ws_frame(&mut viewer, 1024).unwrap().opcode,
+        WsOpcode::Pong
+    );
+    assert_eq!(client.host.take(), ["/control/orientation portrait"]);
 }
 
 #[test]
