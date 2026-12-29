@@ -14,19 +14,45 @@ const HANDLE_BYTES: u64 = 8;
 const MAX_DEPTH: u32 = 16;
 /// More than any argument buffer can hold, and small enough to calculate with.
 const MAX_LENGTH: u64 = 1 << 31;
-const MEMBER_IS_ARGUMENT: u32 = 57;
+const MEMBER_IS_STRUCT: u32 = 1;
 const MEMBER_IS_ARRAY: u32 = 2;
-/// The marks that end the description of an argument.
+const MEMBER_IS_ARGUMENT: u32 = 57;
+/// The marks that end the description of a member.
 const END_BYTES: usize = 8;
 
-/// What one argument, or an array of them, takes in an argument buffer.
+/// An array around an argument: how many elements it has, and what lies between two of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Repeat {
+    pub(crate) count: u32,
+    pub(crate) id_stride: u32,
+    pub(crate) stride: u64,
+}
+
+/// Where one argument, or an array of them, goes in an argument buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ArgumentPlace {
     /// The `[[id(n)]]` of the first element.
     pub(crate) id: u32,
-    pub(crate) count: u32,
     pub(crate) offset: u64,
-    pub(crate) stride: u64,
+    /// The arrays it is in, from the outermost to its own.
+    pub(crate) repeats: Vec<Repeat>,
+}
+
+impl ArgumentPlace {
+    fn offset_of(&self, index: u64) -> Option<u64> {
+        let mut rest = index.checked_sub(u64::from(self.id))?;
+        let mut offset = self.offset;
+        for repeat in &self.repeats {
+            let step = u64::from(repeat.id_stride);
+            let element = rest.checked_div(step)?;
+            if element >= u64::from(repeat.count) {
+                return None;
+            }
+            rest %= step;
+            offset = offset.checked_add(element.checked_mul(repeat.stride)?)?;
+        }
+        (rest == 0).then_some(offset)
+    }
 }
 
 /// `encodedLength` and `alignment` of an argument encoder, and where its arguments go.
@@ -42,9 +68,57 @@ struct Description<'a> {
     at: usize,
 }
 
-struct ArgumentType {
-    size: u64,
+/// The arguments in a member or a struct, from its start. Ordinary data has none.
+struct Contents {
+    places: Vec<ArgumentPlace>,
+    end: u64,
     alignment: u64,
+}
+
+impl Contents {
+    const fn without_arguments() -> Self {
+        Self {
+            places: Vec::new(),
+            end: 0,
+            alignment: 1,
+        }
+    }
+
+    /// The same contents as member `id` of a struct, `offset` bytes from its start.
+    fn moved(mut self, id: u32, offset: u64) -> Result<Self, String> {
+        if self.places.is_empty() {
+            return Ok(self);
+        }
+        for place in &mut self.places {
+            place.id = place
+                .id
+                .checked_add(id)
+                .ok_or("argument description: an index is too large")?;
+            place.offset += offset;
+        }
+        self.end += offset;
+        self.checked()
+    }
+
+    /// The same contents as the elements of an array.
+    fn repeated(mut self, repeat: Repeat) -> Result<Self, String> {
+        if self.places.is_empty() {
+            return Ok(self);
+        }
+        for place in &mut self.places {
+            place.repeats.insert(0, repeat);
+        }
+        self.end = u64::from(repeat.count) * repeat.stride;
+        self.checked()
+    }
+
+    /// Keeps every sum of two lengths, and every product with a count, small enough to calculate.
+    fn checked(self) -> Result<Self, String> {
+        if self.end > MAX_LENGTH {
+            return Err("argument description: an argument ends too far away".to_owned());
+        }
+        Ok(self)
+    }
 }
 
 impl Description<'_> {
@@ -74,92 +148,115 @@ impl Description<'_> {
         self.skip(length + 1)
     }
 
-    /// The members of a struct. A pointer to a struct describes that struct in its place.
-    fn members(&mut self, depth: u32) -> Result<Vec<(ArgumentPlace, u64)>, String> {
+    /// The members of a struct.
+    fn members(&mut self, depth: u32) -> Result<Contents, String> {
         if depth > MAX_DEPTH {
-            return Err("argument description: too many nested structs".to_owned());
+            return Err("argument description: too many nested types".to_owned());
         }
         let count = self.word()?;
-        let mut members = Vec::new();
+        let mut contents = Contents::without_arguments();
         for _ in 0..count {
-            members.push(self.member(depth)?);
+            let member = self.member(depth)?;
+            contents.places.extend(member.places);
+            contents.end = contents.end.max(member.end);
+            contents.alignment = contents.alignment.max(member.alignment);
         }
-        Ok(members)
+        Ok(contents)
     }
 
-    /// One member, and the alignment of its elements.
-    fn member(&mut self, depth: u32) -> Result<(ArgumentPlace, u64), String> {
+    /// One member, at its place in the struct.
+    fn member(&mut self, depth: u32) -> Result<Contents, String> {
         self.skip_name()?;
         let offset = u64::from(self.word()?);
         let id = self.word()?;
         let kind = self.word()?;
         self.skip_words(2)?;
-        let array = match kind {
-            MEMBER_IS_ARGUMENT => None,
+        let contents = self.contents(kind, id, depth)?;
+        self.skip(END_BYTES)?;
+        contents.moved(id, offset)
+    }
+
+    /// What follows a data type. Numbers, vectors and matrices have nothing.
+    fn contents(&mut self, kind: u32, id: u32, depth: u32) -> Result<Contents, String> {
+        match kind {
+            MEMBER_IS_ARGUMENT => self.argument(id, depth),
+            MEMBER_IS_STRUCT => {
+                self.skip_words(1)?;
+                self.members(depth + 1)
+            }
             MEMBER_IS_ARRAY => {
+                if depth > MAX_DEPTH {
+                    return Err("argument description: too many nested types".to_owned());
+                }
                 let count = self.word()?;
                 let element = self.word()?;
                 let stride = u64::from(self.word()?);
-                if element != MEMBER_IS_ARGUMENT {
-                    return Err(format!(
-                        "argument {id} is an array of elements of type {element}"
-                    ));
-                }
-                self.skip_words(3)?;
-                Some((count, stride))
+                let id_stride = self.word()?.max(1);
+                self.skip_words(2)?;
+                let repeat = Repeat {
+                    count,
+                    id_stride,
+                    stride,
+                };
+                self.contents(element, id, depth + 1)?.repeated(repeat)
             }
-            other => return Err(format!("argument {id} has the member type {other}")),
-        };
+            _ => Ok(Contents::without_arguments()),
+        }
+    }
+
+    /// One argument, or an array of textures or samplers.
+    fn argument(&mut self, id: u32, depth: u32) -> Result<Contents, String> {
         self.skip_words(1)?;
         self.skip_name()?;
         let binding = self.word()?;
         self.skip_words(1)?;
-        let length = self.word()?;
-        let ty = self.argument_type(id, binding, depth)?;
-        self.skip(END_BYTES)?;
-        let stride = ty.size.next_multiple_of(ty.alignment);
-        let (count, stride) = array.unwrap_or((length, stride));
-        let place = ArgumentPlace {
-            id,
-            count,
-            offset,
-            stride,
-        };
-        Ok((place, ty.alignment))
-    }
-
-    fn argument_type(&mut self, id: u32, binding: u32, depth: u32) -> Result<ArgumentType, String> {
-        const HANDLE: ArgumentType = ArgumentType {
-            size: HANDLE_BYTES,
-            alignment: HANDLE_BYTES,
-        };
-        match binding & 0xf {
+        let count = self.word()?;
+        let (size, alignment) = match binding & 0xf {
             1 | 2 => {
-                self.skip_words(5)?;
-                if self.word()? != 0 {
-                    self.members(depth + 1)?;
-                }
-                Ok(HANDLE)
+                self.value_type(depth)?;
+                (HANDLE_BYTES, HANDLE_BYTES)
             }
             4 => {
                 self.skip_words(3)?;
-                Ok(HANDLE)
+                (HANDLE_BYTES, HANDLE_BYTES)
             }
             5 => {
                 self.skip_words(1)?;
-                Ok(HANDLE)
+                (HANDLE_BYTES, HANDLE_BYTES)
             }
-            8 => {
-                self.skip_words(3)?;
-                let alignment = u64::from(self.word()?);
-                let size = u64::from(self.word()?);
-                if !alignment.is_power_of_two() || self.word()? != 0 {
-                    return Err(format!("argument {id} is a constant of an unknown type"));
-                }
-                Ok(ArgumentType { size, alignment })
-            }
-            _ => Err(format!("argument {id} has the unknown kind {binding:#x}")),
+            8 => self.value_type(depth)?,
+            _ => return Err(format!("argument {id} has the unknown kind {binding:#x}")),
+        };
+        if !alignment.is_power_of_two() {
+            return Err(format!("argument {id} is a constant of an unknown type"));
         }
+        let place = ArgumentPlace {
+            id: 0,
+            offset: 0,
+            repeats: Vec::new(),
+        };
+        let contents = Contents {
+            places: vec![place],
+            end: size,
+            alignment,
+        };
+        contents.repeated(Repeat {
+            count,
+            id_stride: 1,
+            stride: size.next_multiple_of(alignment),
+        })
+    }
+
+    /// Size and alignment of a constant, or of what a pointer points at. The members of a struct
+    /// follow; they are not arguments of this encoder.
+    fn value_type(&mut self, depth: u32) -> Result<(u64, u64), String> {
+        self.skip_words(3)?;
+        let alignment = u64::from(self.word()?);
+        let size = u64::from(self.word()?);
+        if self.word()? != 0 {
+            self.members(depth + 1)?;
+        }
+        Ok((size, alignment))
     }
 }
 
@@ -176,33 +273,20 @@ impl ArgumentLayout {
             return Err(format!("argument description: unknown version {version}"));
         }
         description.skip_words(1)?;
-        let members = description.members(0)?;
-        let mut end = 0u64;
-        let mut alignment = 1u64;
-        for (place, member_alignment) in &members {
-            let past = u64::from(place.count)
-                .checked_mul(place.stride)
-                .and_then(|bytes| bytes.checked_add(place.offset))
-                .filter(|past| *past <= MAX_LENGTH)
-                .ok_or_else(|| format!("argument {} ends too far away", place.id))?;
-            end = end.max(past);
-            alignment = alignment.max(*member_alignment);
-        }
+        let contents = description.members(0)?;
         Ok(Self {
-            length: end.next_multiple_of(alignment),
-            alignment,
-            places: members.into_iter().map(|(place, _)| place).collect(),
+            length: contents.end.next_multiple_of(contents.alignment),
+            alignment: contents.alignment,
+            places: contents.places,
         })
     }
-}
 
-impl ArgumentLayout {
     /// Where the argument with this index goes. The last one wins, as in Metal.
     fn offset_of(&self, index: u64) -> Option<u64> {
-        self.places.iter().rev().find_map(|place| {
-            let element = index.checked_sub(u64::from(place.id))?;
-            (element < u64::from(place.count)).then(|| place.offset + element * place.stride)
-        })
+        self.places
+            .iter()
+            .rev()
+            .find_map(|place| place.offset_of(index))
     }
 }
 
@@ -445,7 +529,7 @@ impl VulkanHost {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArgumentLayout, ArgumentPlace};
+    use super::{ArgumentLayout, ArgumentPlace, Repeat};
 
     fn words(values: &[u32]) -> Vec<u8> {
         values
@@ -488,10 +572,34 @@ mod tests {
     fn place(id: u32, count: u32, offset: u64, stride: u64) -> ArgumentPlace {
         ArgumentPlace {
             id,
-            count,
             offset,
-            stride,
+            repeats: vec![Repeat {
+                count,
+                id_stride: 1,
+                stride,
+            }],
         }
+    }
+
+    /// A member of ordinary data, or the struct or array that `contents` describes.
+    fn data(name: &str, offset: u32, id: u32, kind: u32, contents: &[u8]) -> Vec<u8> {
+        let head = words(&[offset, id, kind, 0, 0]);
+        [named(name), head, contents.to_vec(), end()].concat()
+    }
+
+    /// `struct S { float2 a; int b; }` as arguments, as recorded.
+    fn struct_arguments() -> Vec<u8> {
+        [
+            words(&[3, 2]),
+            member("a", [0, 0], [0x208, 1], &[4, 0, 0, 8, 8, 0]),
+            member("b", [8, 1], [0x208, 1], &[29, 0, 0, 4, 4, 0]),
+        ]
+        .concat()
+    }
+
+    /// The offsets of the arguments with the indexes 0, 1, ... up to `last`.
+    fn offsets(layout: &ArgumentLayout, last: u64) -> Vec<Option<u64>> {
+        (0..=last).map(|index| layout.offset_of(index)).collect()
     }
 
     #[test]
@@ -561,7 +669,131 @@ mod tests {
             offsets,
             [None, Some(0), None, Some(8), Some(24), None, Some(64), None]
         );
-        assert_eq!(layout.places[1], place(5, 3, 8, 8));
+        for length in 0..bytes.len() {
+            assert!(
+                ArgumentLayout::parse(&bytes[..length]).is_err(),
+                "cut at {length}"
+            );
+        }
+    }
+
+    /// Recorded: `struct B { float4 x[4]; N n; N m[3]; float tail; }` behind a pointer, where N has
+    /// the members `S s` and `float c[2]`. Uniform blocks of WebGL 2 look like this.
+    #[test]
+    fn data_behind_a_pointer_takes_no_place() {
+        let inner = [
+            words(&[4, 2]),
+            data("a", 0, 0, 4, &[]),
+            data("b", 8, 0, 29, &[]),
+        ]
+        .concat();
+        let nested = [
+            words(&[3, 2]),
+            data("s", 0, 0, 1, &inner),
+            data("c", 16, 0, 2, &words(&[2, 3, 4, 0, 0, 0])),
+        ]
+        .concat();
+        let repeated = [words(&[3, 1, 24, 0, 0, 0]), nested.clone()].concat();
+        let block = [
+            data("x", 0, 0, 2, &words(&[4, 6, 16, 0, 0, 0])),
+            data("n", 64, 0, 1, &nested),
+            data("m", 88, 0, 2, &repeated),
+            data("tail", 160, 0, 3, &[]),
+        ];
+        let pointer = [
+            named("p"),
+            words(&[0, 0, 57, 0, 0, 1]),
+            named("p"),
+            words(&[0x201, 0, 1, 1, 0, 0, 256, 176, 2, 4]),
+            block.concat(),
+            end(),
+        ]
+        .concat();
+        let bytes = description(&[
+            pointer,
+            member("after", [8, 1], [0x222, 1], &[3, 0, 0, 4, 4, 0]),
+        ]);
+        let layout = ArgumentLayout::parse(&bytes).expect("layout");
+        assert_eq!((layout.length, layout.alignment), (16, 8));
+        assert_eq!(layout.places, [place(0, 1, 0, 8), place(1, 1, 8, 8)]);
+        for length in 0..bytes.len() {
+            assert!(
+                ArgumentLayout::parse(&bytes[..length]).is_err(),
+                "cut at {length}"
+            );
+        }
+    }
+
+    /// Recorded: `struct A { device float *before; S x; float tail; device float *after; }`.
+    #[test]
+    fn a_struct_inside_counts_its_arguments_from_its_own_index() {
+        let layout = ArgumentLayout::parse(&description(&[
+            member("before", [0, 0], [0x222, 1], &[3, 0, 0, 4, 4, 0]),
+            data("x", 8, 1, 1, &struct_arguments()),
+            member("tail", [24, 3], [0x208, 1], &[3, 0, 0, 4, 4, 0]),
+            member("after", [32, 4], [0x222, 1], &[3, 0, 0, 4, 4, 0]),
+        ]))
+        .expect("layout");
+        assert_eq!((layout.length, layout.alignment), (40, 8));
+        assert_eq!(
+            offsets(&layout, 5),
+            [Some(0), Some(8), Some(16), Some(24), Some(32), None]
+        );
+    }
+
+    /// Recorded: the same with `N x[3]`, so arrays of structs that hold a struct and an array.
+    #[test]
+    fn an_array_of_structs_repeats_all_their_arguments() {
+        let constants = [
+            words(&[2, 57, 4, 1, 0, 0, 1]),
+            named("c"),
+            words(&[0x208, 2, 1, 3, 0, 0, 4, 4, 0]),
+        ]
+        .concat();
+        let nested = [
+            words(&[3, 1, 24, 4, 0, 0, 2, 2]),
+            data("s", 0, 0, 1, &struct_arguments()),
+            data("c", 16, 2, 2, &constants),
+        ]
+        .concat();
+        let bytes = description(&[
+            member("before", [0, 0], [0x222, 1], &[3, 0, 0, 4, 4, 0]),
+            data("x", 8, 1, 2, &nested),
+            member("tail", [80, 13], [0x208, 1], &[3, 0, 0, 4, 4, 0]),
+            member("after", [88, 14], [0x222, 1], &[3, 0, 0, 4, 4, 0]),
+        ]);
+        let layout = ArgumentLayout::parse(&bytes).expect("layout");
+        assert_eq!((layout.length, layout.alignment), (96, 8));
+        let expected = [0, 8, 16, 24, 28, 32, 40, 48, 52, 56, 64, 72, 76, 80, 88];
+        assert_eq!(
+            offsets(&layout, 15),
+            [expected.map(Some).to_vec(), vec![None]].concat()
+        );
+    }
+
+    #[test]
+    fn sizes_and_indexes_that_are_too_large_are_refused() {
+        let array = |words_: &[u32], id| {
+            let contents = [words(words_), struct_arguments()].concat();
+            ArgumentLayout::parse(&description(&[data("x", 8, id, 2, &contents)]))
+        };
+        assert!(array(&[2, 1, 16, 2, 0, 0], 1).is_ok());
+        assert!(array(&[u32::MAX, 1, u32::MAX, 2, 0, 0], 1).is_err());
+        assert!(array(&[2, 1, 16, 2, 0, 0], u32::MAX).is_err());
+        let empty = array(&[0, 1, 16, 2, 0, 0], 1).expect("no elements");
+        assert_eq!(offsets(&empty, 3), [None; 4]);
+    }
+
+    #[test]
+    fn ordinary_data_has_no_arguments() {
+        let plain = [
+            data("before", 0, 0, 3, &[]),
+            data("x", 16, 0, 6, &[]),
+            data("tail", 32, 0, 3, &[]),
+        ];
+        let layout = ArgumentLayout::parse(&description(&plain)).expect("layout");
+        assert_eq!((layout.length, layout.alignment), (0, 1));
+        assert_eq!(layout.places, []);
     }
 
     #[test]
