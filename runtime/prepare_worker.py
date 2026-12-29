@@ -20,6 +20,8 @@ CACHE = Path(prep.CONTAINER_DYLD_CACHE_MOUNT)
 UNPACK_FREE_GIB = 25
 # A finished iOS 26.5 cache needs 4.4 GiB. Leave room for the rest of the preparation.
 CACHE_FREE_GIB = 10
+# The files take about 0.7 GiB, and twice as much while they are written.
+TRANSLATIONS_FREE_GIB = 3
 DARLING = Path("/usr/libexec/darling")
 
 
@@ -101,9 +103,18 @@ def build_shared_cache(runtime: Path, cache: Path) -> None:
     prep.verify_dyld_cache_matches_runtime(cache, runtime, arch)
 
 
+def translate_shared_cache(cache: Path) -> None:
+    """Translate the recorded parts of an ARM64 cache with the loader of this image."""
+    prep.check_disk_floor(cache, TRANSLATIONS_FREE_GIB)
+    loader = DARLING / "usr/libexec/darling/mldr"
+    run = subprocess.run([str(loader), "--translate-arm64-shared-cache", str(cache)], stdout=sys.stderr, check=False)
+    if run.returncode != 0:
+        raise SystemExit(f"The loader failed with exit code {run.returncode}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=["unpack", "host-libraries", "dyld-cache", "prepare"])
+    parser.add_argument("phase", choices=["unpack", "host-libraries", "dyld-cache", "translate-cache", "prepare"])
     parser.add_argument("engine", choices=["podman", "docker"])
     parser.add_argument("image")
     parser.add_argument("image_id")
@@ -119,6 +130,9 @@ def main() -> None:
         return
     if args.phase == "dyld-cache":
         build_shared_cache(RUNTIME, CACHE)
+        return
+    if args.phase == "translate-cache":
+        translate_shared_cache(CACHE)
         return
     catalog = None if args.generate_catalog else Path("/input/catalog")
     previous = Path("/input/previous") if os.environ.get("XSIM_REFRESH") == "1" else None

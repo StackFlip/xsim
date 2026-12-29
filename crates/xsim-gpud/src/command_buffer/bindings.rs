@@ -1,9 +1,9 @@
 //! Binding list iterators shared by render and compute command deserializers.
 
-use super::require_len;
+use super::{ExecutionReport, require_len, validate_u32_list};
 use crate::backend::ProcessState;
 use crate::wire::{f32_le, u32_le, u64_le};
-use metal2vulkan_runtime::SamplerState;
+use metal2vulkan_runtime::{Error, Resource, ResourceUsage, SamplerState};
 
 pub(super) fn lookup_opt_sampler(
     proc: &ProcessState,
@@ -116,6 +116,63 @@ pub(super) fn for_each_texture_binding(
             .checked_add(idx)
             .ok_or_else(|| format!("cmd {cmd_id}: texture slot overflow"))?;
         f(slot, tex_ref)?;
+    }
+    Ok(())
+}
+
+fn resource_usage(raw: u32) -> Option<ResourceUsage> {
+    [
+        (1, ResourceUsage::READ),
+        (2, ResourceUsage::WRITE),
+        (4, ResourceUsage::SAMPLE),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| raw & bit != 0)
+    .map(|(_, usage)| usage)
+    .reduce(|all, usage| all | usage)
+}
+
+/// `useResources:count:usage:` of either encoder: `declare` tells the encoder about each resource,
+/// which its shaders may reach through a pointer or an ID rather than a slot.
+pub(super) fn use_resources(
+    proc: &ProcessState,
+    cmd_id: u32,
+    pay: &[u8],
+    report: &mut ExecutionReport,
+    mut declare: impl FnMut(Resource<'_>, ResourceUsage) -> Result<(), Error>,
+) -> Result<(), String> {
+    let count = validate_u32_list(cmd_id, pay, 8, "resource list")?;
+    let raw_usage = u32_le(pay, 4)?;
+    let usage = resource_usage(raw_usage);
+    let writes = raw_usage & 2 != 0;
+    for i in 0..count {
+        let res_ref = u32_le(pay, 8 + i * 4)?;
+        if res_ref == 0 {
+            continue;
+        }
+        let (resource, touched, written) = if let Some(hosted) = proc.buffers.get(&res_ref) {
+            (
+                Resource::Buffer(&hosted.buffer),
+                &mut report.gpu_touched_buffers,
+                &mut report.gpu_written_buffers,
+            )
+        } else if let Some(hosted) = proc.textures.get(&res_ref) {
+            (
+                Resource::Texture(&hosted.texture),
+                &mut report.gpu_touched_textures,
+                &mut report.gpu_written_textures,
+            )
+        } else {
+            return Err(format!("cmd {cmd_id}: unknown resource ref {res_ref}"));
+        };
+        if let Some(usage) = usage {
+            declare(resource, usage)
+                .map_err(|e| format!("cmd {cmd_id} use_resource({res_ref}): {e}"))?;
+        }
+        touched.push(res_ref);
+        if writes {
+            written.push(res_ref);
+        }
     }
     Ok(())
 }

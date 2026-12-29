@@ -4,15 +4,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
-use super::ProcessHeaps;
 use super::events::ProcessEvents;
+use super::{ProcessArguments, ProcessHeaps};
 use crate::config::ClientQuotaConfig;
 
 use metal2vulkan::library::{Function, FunctionStage};
 use metal2vulkan_runtime::{
-    Block, Buffer, CommandBuffer, CommandBufferStatus, CommandQueue, ComputePipelineState,
-    DepthStencilState, Fence, IndexGrant, NumberedSampler, RenderPipelineState, SamplerState,
-    Texture, TextureDescriptor,
+    BindingAccess, Block, Buffer, CommandBuffer, CommandBufferStatus, CommandQueue,
+    ComputePipelineState, DepthStencilState, Fence, IndexGrant, NumberedSampler,
+    RenderPipelineState, SamplerState, Stage, Texture, TextureDescriptor,
 };
 
 use crate::protocol::{MmapReadOnly, MmapShared, WRITTEN_HOST_IMPORTED_BIT, WRITTEN_SHMEM_BUF_BIT};
@@ -184,6 +184,36 @@ impl HostedBuffer {
         Ok((len, contents))
     }
 
+    /// Write into the buffer as the app would: into the memory it shares, or else the buffer's own.
+    pub(crate) fn write_from_guest(&mut self, offset: u64, bytes: &[u8]) -> Result<(), String> {
+        let length = self.buffer.length();
+        let end = offset.checked_add(bytes.len() as u64);
+        if end.is_none_or(|end| end > length) {
+            return Err(format!(
+                "{} bytes at {offset} do not fit in a buffer of {length} bytes",
+                bytes.len()
+            ));
+        }
+        let start = usize::try_from(offset).map_err(|e| format!("buffer offset {offset}: {e}"))?;
+        if let Some(shmem) = self.guest_shmem.as_mut() {
+            return shmem
+                .as_mut_slice()
+                .get_mut(start..start + bytes.len())
+                .map(|place| place.copy_from_slice(bytes))
+                .ok_or_else(|| format!("offset {offset} lies outside the shared memory"));
+        }
+        let contents = self
+            .buffer
+            .contents()
+            .ok_or("the app cannot write into a private buffer")?;
+        // SAFETY: `contents` points to `length` mapped bytes, and `start` is at most that.
+        let place = unsafe { contents.as_ptr().add(start) };
+        // SAFETY: `start + bytes.len()` is at most `length`, as checked above, and `bytes` is
+        // the caller's own memory.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), place, bytes.len()) };
+        Ok(())
+    }
+
     pub(crate) fn sync_from_guest_shmem(&self) -> Result<usize, String> {
         let Some(shmem) = &self.guest_shmem else {
             return Ok(0);
@@ -267,8 +297,39 @@ enum RenderPipelineSlotState {
     Failed(String),
 }
 
+/// Slots of its bound resources that a pipeline's functions write, by function: vertex, fragment.
+#[derive(Default)]
+pub(crate) struct ShaderWrites {
+    pub(crate) buffers: [Vec<u32>; 2],
+    pub(crate) textures: [Vec<u32>; 2],
+}
+
+impl ShaderWrites {
+    const NONE: &Self = &Self {
+        buffers: [Vec::new(), Vec::new()],
+        textures: [Vec::new(), Vec::new()],
+    };
+
+    fn of(state: &RenderPipelineState) -> Self {
+        let stages = [Stage::Vertex, Stage::Fragment];
+        Self {
+            buffers: stages.map(|stage| written_slots(state.buffer_accesses(stage))),
+            textures: stages.map(|stage| written_slots(state.texture_accesses(stage))),
+        }
+    }
+}
+
+fn written_slots(accesses: Vec<(u32, BindingAccess)>) -> Vec<u32> {
+    let writes = |access| matches!(access, BindingAccess::WriteOnly | BindingAccess::ReadWrite);
+    accesses
+        .into_iter()
+        .filter_map(|(slot, access)| writes(access).then_some(slot))
+        .collect()
+}
+
 pub(crate) struct AsyncRenderPipeline {
     inner: Mutex<RenderPipelineSlotState>,
+    writes: OnceLock<ShaderWrites>,
     ready_state: OnceLock<RenderPipelineState>,
     ready: Condvar,
     pending_count: Option<Arc<AtomicUsize>>,
@@ -282,6 +343,7 @@ impl AsyncRenderPipeline {
         }
         Arc::new(Self {
             inner: Mutex::new(RenderPipelineSlotState::Pending { retire_to: None }),
+            writes: OnceLock::new(),
             ready_state: OnceLock::new(),
             ready: Condvar::new(),
             pending_count,
@@ -307,6 +369,7 @@ impl AsyncRenderPipeline {
                 {
                     release_sampler_indices(pool, std::mem::take(&mut constexpr_sampler_indices));
                 }
+                self.writes.get_or_init(|| ShaderWrites::of(&state));
                 self.ready_state.get_or_init(|| state.clone());
                 RenderPipelineSlotState::Ready {
                     state,
@@ -364,6 +427,11 @@ impl AsyncRenderPipeline {
                 RenderPipelineSlotState::Failed(msg) => return Err(msg.clone()),
             }
         }
+    }
+
+    /// What the pipeline's functions write, known once `wait_state` has answered.
+    pub(crate) fn shader_writes(&self) -> &ShaderWrites {
+        self.writes.get().unwrap_or(ShaderWrites::NONE)
     }
 
     /// Hand unresolved indices to the compiler so reaping never waits for compilation.
@@ -685,6 +753,7 @@ pub(crate) struct ProcessState {
     pub(crate) fences: BTreeMap<u32, Fence>,
     pub(crate) events: ProcessEvents,
     pub(crate) heaps: ProcessHeaps,
+    pub(crate) arguments: ProcessArguments,
     pub(crate) functions: BTreeMap<u32, HostedFunction>,
     pub(crate) render_pipelines: BTreeMap<u32, HostedRenderPipeline>,
     pub(crate) pending_render_pipelines: Arc<AtomicUsize>,
@@ -709,6 +778,7 @@ impl ProcessState {
             fences: BTreeMap::new(),
             events: ProcessEvents::default(),
             heaps: ProcessHeaps::default(),
+            arguments: ProcessArguments::default(),
             functions: BTreeMap::new(),
             render_pipelines: BTreeMap::new(),
             pending_render_pipelines: Arc::new(AtomicUsize::new(0)),

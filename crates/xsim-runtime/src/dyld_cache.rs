@@ -18,6 +18,7 @@ use crate::prepare::{
     DmgPreflightPlan, Preparation, RuntimeAddInput, apply_child_env, bind, remove_tree_forced,
     run_worker,
 };
+use crate::translations::TranslateInput;
 use crate::{CONTAINER_RUNTIME_MOUNT, ContainerEngine};
 
 /// Holds the finished cache inside a prepared runtime.
@@ -137,7 +138,23 @@ fn worker(
     let Preparation::Image { image_id, .. } = &plan.backend else {
         return Err("missing image worker".into());
     };
-    let mut cmd = Command::new(&plan.engine_bin);
+    let image = TranslateInput {
+        engine: input.engine,
+        image: input.pinned_image,
+        env_vars: input.env_vars,
+    };
+    worker_command(&plan.engine_bin, &image, phase, image_id, mounts)
+}
+
+/// Run one phase of the preparation script of `input.image` in a container without network.
+pub(crate) fn worker_command(
+    engine_bin: &Path,
+    input: &TranslateInput<'_>,
+    phase: &str,
+    image_id: &str,
+    mounts: &[(&Path, &str, &str)],
+) -> Result<Command, String> {
+    let mut cmd = Command::new(engine_bin);
     apply_child_env(&mut cmd, input.env_vars, None);
     cmd.args(["run", "--rm", "--pull=never", "--network=none"]);
     let mut flags = Vec::new();
@@ -149,14 +166,14 @@ fn worker(
         bind(&mut cmd, source, target, options)?;
     }
     cmd.args([
-        input.pinned_image,
+        input.image,
         "python3",
         "-I",
         "-B",
         "/opt/xsim/runtime/prepare_worker.py",
         phase,
         input.engine.as_str(),
-        input.pinned_image,
+        input.image,
         image_id,
     ]);
     Ok(cmd)

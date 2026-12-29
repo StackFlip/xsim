@@ -158,6 +158,9 @@ void* __bsd_syscall_table[600] = {
         self.assertIn(300, cmd_opcodes)
         self.assertIn(200, cmd_opcodes)
         self.assertIn(0, cmd_opcodes)
+        # after an arm that takes several lines, and up to the last one
+        self.assertIn(135, cmd_opcodes)
+        self.assertIn(215, cmd_opcodes)
 
         rust_compat = (REPO_ROOT / "crates/xsim-core/src/compat.rs").read_text(encoding="utf-8")
         rust_tier3 = {int(m.group(1)) for m in re.finditer(r"rule_bsd(?:_errno)?\(\s*(\d+),", rust_compat)}

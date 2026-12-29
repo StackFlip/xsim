@@ -23,6 +23,7 @@ extern uint32_t xpc_endpoint_copy_listener_port_4sim(xpc_object_t);
 extern xpc_object_t xpc_dictionary_create(const char *const *, const xpc_object_t *, size_t);
 extern xpc_object_t xpc_dictionary_create_reply(xpc_object_t);
 extern void xpc_dictionary_set_uint64(xpc_object_t, const char *, uint64_t);
+extern void xpc_dictionary_set_double(xpc_object_t, const char *, double);
 extern void xpc_dictionary_set_bool(xpc_object_t, const char *, _Bool);
 extern uint64_t xpc_dictionary_get_uint64(xpc_object_t, const char *);
 extern void xpc_dictionary_set_string(xpc_object_t, const char *, const char *);

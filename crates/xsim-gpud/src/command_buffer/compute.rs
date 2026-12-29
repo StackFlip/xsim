@@ -1,12 +1,10 @@
 //! Compute encoder deserialization for serialized Metal command segments.
 
-use metal2vulkan_runtime::{
-    BindingAccess, CommandBuffer, DispatchType, Region, Resource, ResourceUsage,
-};
+use metal2vulkan_runtime::{BindingAccess, CommandBuffer, DispatchType, Region};
 
 use super::bindings::{
     for_each_buffer_binding, for_each_sampler_binding, for_each_sampler_lod_binding,
-    for_each_texture_binding, lookup_opt_sampler,
+    for_each_texture_binding, lookup_opt_sampler, use_resources,
 };
 use super::{
     ActiveComputeEncoder, ActiveEncoder, ExecutionReport, lookup_buffer, lookup_fence,
@@ -102,68 +100,6 @@ fn record_compute_written_resources(
             report.gpu_written_textures.push(tex_ref);
         }
     }
-}
-
-fn parse_compute_resource_usage(raw: u32) -> Option<ResourceUsage> {
-    let mut usage: Option<ResourceUsage> = None;
-    let mut push = |flag: ResourceUsage| {
-        usage = Some(usage.map_or(flag, |u| u | flag));
-    };
-    if (raw & 1) != 0 {
-        push(ResourceUsage::READ);
-    }
-    if (raw & 2) != 0 {
-        push(ResourceUsage::WRITE);
-    }
-    if (raw & 4) != 0 {
-        push(ResourceUsage::SAMPLE);
-    }
-    usage
-}
-
-fn exec_use_resources(
-    state: &mut ActiveComputeEncoder,
-    proc: &ProcessState,
-    cmd_id: u32,
-    pay: &[u8],
-    report: &mut ExecutionReport,
-) -> Result<(), String> {
-    let count = validate_u32_list(cmd_id, pay, 8, "resource list")?;
-    let raw_usage = u32_le(pay, 4)?;
-    let usage = parse_compute_resource_usage(raw_usage);
-    let writes = (raw_usage & 2) != 0;
-    for i in 0..count {
-        let res_ref = u32_le(pay, 8 + i * 4)?;
-        if res_ref == 0 {
-            continue;
-        }
-        if let Some(hosted) = proc.buffers.get(&res_ref) {
-            if let Some(u) = usage {
-                state
-                    .enc
-                    .use_resource(Resource::Buffer(&hosted.buffer), u)
-                    .map_err(|e| format!("cmd 135 use_resource(buffer {res_ref}): {e}"))?;
-            }
-            report.gpu_touched_buffers.push(res_ref);
-            if writes {
-                report.gpu_written_buffers.push(res_ref);
-            }
-        } else if let Some(hosted) = proc.textures.get(&res_ref) {
-            if let Some(u) = usage {
-                state
-                    .enc
-                    .use_resource(Resource::Texture(&hosted.texture), u)
-                    .map_err(|e| format!("cmd 135 use_resource(texture {res_ref}): {e}"))?;
-            }
-            report.gpu_touched_textures.push(res_ref);
-            if writes {
-                report.gpu_written_textures.push(res_ref);
-            }
-        } else {
-            return Err(format!("cmd 135: unknown resource ref {res_ref}"));
-        }
-    }
-    Ok(())
 }
 
 fn exec_compute_dispatch(
@@ -283,7 +219,9 @@ fn execute_command(
 ) -> Result<(), String> {
     match cmd_id {
         134 => validate_u32_list(cmd_id, pay, 4, "heap list").map(|_| ()),
-        135 => exec_use_resources(state, proc, cmd_id, pay, report),
+        135 => use_resources(proc, cmd_id, pay, report, |resource, usage| {
+            state.enc.use_resource(resource, usage)
+        }),
         200..=202 => exec_compute_dispatch(state, proc, cmd_id, pay, report),
         203..=206 => exec_compute_bindings(state, proc, cmd_id, pay, report),
         207..=211 => exec_compute_state(state, proc, cmd_id, pay, report),
