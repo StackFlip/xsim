@@ -1,8 +1,9 @@
-//! Advertises Bonjour services of the guest on the local network through the host's `avahi-publish`.
+//! Advertises Bonjour services and addresses of the guest on the local network through the host's `avahi-publish`.
 
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::net::IpAddr;
 use std::os::unix::ffi::OsStringExt;
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -77,7 +78,7 @@ fn split_txt_rdata(mut rdata: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// An advertised service. Dropping it withdraws the service.
-pub(crate) trait Publication {
+pub(crate) trait Publication: Send {
     /// The name the service has on the network, once known. It differs from the requested name after a conflict.
     fn name(&mut self) -> Option<String>;
 }
@@ -99,6 +100,10 @@ impl AvahiPublication {
             registration.name.clone()
         };
         Self::run(publish_command(registration, &name), name)
+    }
+
+    pub(crate) fn start_address(name: &str, address: IpAddr) -> Self {
+        Self::run(address_command(name, address), name.to_owned())
     }
 
     fn run(mut command: Command, fallback: String) -> Self {
@@ -165,6 +170,14 @@ fn publish_command(registration: &Registration, name: &str) -> Command {
     command
 }
 
+fn address_command(name: &str, address: IpAddr) -> Command {
+    let mut command = Command::new("setpriv");
+    command.args(["--pdeathsig", "TERM", "avahi-publish", "-a", "-R", "--"]);
+    command.args([name, &address.to_string()]);
+    command.env("LC_ALL", "C.UTF-8");
+    command
+}
+
 fn forward_names(stderr: ChildStderr, sender: &Sender<String>) {
     let lines = BufReader::new(stderr).lines().map_while(Result::ok);
     for name in lines.filter_map(|line| established_name(&line)) {
@@ -182,7 +195,7 @@ fn established_name(line: &str) -> Option<String> {
     Some(name.to_owned())
 }
 
-fn host_name() -> String {
+pub(crate) fn host_name() -> String {
     let name = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     let label = name.trim().split('.').next().unwrap_or_default();
     if label.is_empty() {
@@ -221,6 +234,16 @@ mod tests {
             let made = Registration::new(name.to_owned(), regtype, 80, &[]);
             assert_eq!(made, None, "{name:?} {regtype:?}");
         }
+    }
+
+    #[test]
+    fn announces_an_address_without_its_reverse_name() {
+        let command = address_command("peer.local", IpAddr::from([10, 0, 0, 7]));
+        let words: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(
+            words.join(" "),
+            "--pdeathsig TERM avahi-publish -a -R -- peer.local 10.0.0.7"
+        );
     }
 
     #[test]

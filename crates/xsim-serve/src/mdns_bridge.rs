@@ -1,9 +1,9 @@
 //! Host-side mDNSResponder (`/var/run/mDNSResponder` / `mdns.sock`) IPC bridge (`#[forbid(unsafe_code)]`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::Command;
@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::mdns_publish::{AvahiPublication, Publication, Registration};
+use crate::mdns_records::{AddressRecord, GuestRecords};
 use crate::mdns_scm::{RecvExact, recv_exact_with_fd};
 
 const HEADER_LEN: usize = 28;
@@ -21,7 +22,7 @@ const DNSSD_DAEMON_VERSION: u32 = 288_112_000;
 const DNSSD_MAX_DATALEN: usize = 64 * 1024;
 const MAX_ADDR_ITEMS: usize = 64;
 const MAX_CANCEL_RING: usize = 256;
-/// Services that all programs of a device can advertise at the same time.
+/// Services and addresses that all programs of a device can advertise at the same time.
 const MAX_PUBLICATIONS: usize = 64;
 /// Limit retries under descriptor exhaustion without delaying ordinary accepts.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(20);
@@ -31,6 +32,8 @@ const PUBLISH_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const BROWSE_ACTIVE_INTERVAL: Duration = Duration::from_secs(3);
 
 const OP_CONNECTION_REQUEST: u32 = 1;
+const OP_REGISTER_RECORD_REQUEST: u32 = 2;
+const OP_REMOVE_RECORD_REQUEST: u32 = 3;
 const OP_REGISTER_REQUEST: u32 = 5;
 const OP_BROWSE_REQUEST: u32 = 6;
 const OP_RESOLVE_REQUEST: u32 = 7;
@@ -43,6 +46,7 @@ const OP_REGISTER_REPLY: u32 = 65;
 const OP_BROWSE_REPLY: u32 = 66;
 const OP_RESOLVE_REPLY: u32 = 67;
 const OP_QUERY_REPLY: u32 = 68;
+const OP_REGISTER_RECORD_REPLY: u32 = 69;
 const OP_ADDRINFO_REPLY: u32 = 72;
 
 const FLAG_MORE_COMING: u32 = 0x1;
@@ -51,6 +55,7 @@ const FLAG_ADD: u32 = 0x2;
 const ERR_NOERROR: i32 = 0;
 const ERR_NO_SUCH_NAME: i32 = -65_538;
 const ERR_BAD_PARAM: i32 = -65_540;
+const ERR_BAD_REFERENCE: i32 = -65_541;
 const ERR_UNSUPPORTED: i32 = -65_544;
 const ERR_REFUSED: i32 = -65_553;
 const ERR_NO_SUCH_RECORD: i32 = -65_554;
@@ -101,11 +106,14 @@ pub(crate) trait MdnsBackend: Send + Sync + 'static {
     fn lookup_addr(&self, host: &str, want_v4: bool, want_v6: bool) -> AddrLookupOutcome;
     fn query_record(&self, qname: &str, rrtype: u16, rrclass: u16) -> Vec<RecordItem>;
     fn publish(&self, registration: &Registration) -> Box<dyn Publication>;
+    fn publish_address(&self, record: &AddressRecord) -> Box<dyn Publication>;
 }
 
 /// Host-side mDNS backend using `avahi-browse`, `avahi-publish`, host `getaddrinfo`, and `/etc/resolv.conf` UDP DNS.
 #[derive(Debug, Default)]
-pub(crate) struct AvahiHostBackend;
+pub(crate) struct AvahiHostBackend {
+    records: GuestRecords,
+}
 
 impl MdnsBackend for AvahiHostBackend {
     fn browse(&self, regtype: &str, domain: &str, active: bool) -> Vec<DiscoveredService> {
@@ -128,7 +136,7 @@ impl MdnsBackend for AvahiHostBackend {
             return AddrLookupOutcome::NoSuchName;
         }
         if is_mdns_local_host(trimmed) {
-            return lookup_local_addr(want_v4, want_v6);
+            return address_outcome(&self.records.resolve(trimmed, want_v4, want_v6));
         }
         lookup_system_addr(trimmed, want_v4, want_v6)
     }
@@ -140,11 +148,17 @@ impl MdnsBackend for AvahiHostBackend {
     fn publish(&self, registration: &Registration) -> Box<dyn Publication> {
         Box::new(AvahiPublication::start(registration))
     }
+
+    fn publish_address(&self, record: &AddressRecord) -> Box<dyn Publication> {
+        Box::new(self.records.announce(record))
+    }
 }
 
 struct MdnsConn {
     writer: Mutex<UnixStream>,
     cancelled: Mutex<VecDeque<u64>>,
+    /// The request that registered each record, by the number that the client gave the record.
+    records: Mutex<HashMap<u32, [u8; 8]>>,
     state_mu: Mutex<bool>,
     state_cv: Condvar,
     shutdown: Arc<AtomicBool>,
@@ -155,6 +169,7 @@ impl MdnsConn {
         Arc::new(Self {
             writer: Mutex::new(stream),
             cancelled: Mutex::new(VecDeque::with_capacity(MAX_CANCEL_RING)),
+            records: Mutex::new(HashMap::new()),
             state_mu: Mutex::new(false),
             state_cv: Condvar::new(),
             shutdown,
@@ -179,6 +194,18 @@ impl MdnsConn {
             }
             self.state_cv.notify_all();
         }
+    }
+
+    fn add_record(&self, index: u32, ctx: [u8; 8]) {
+        if let Ok(mut records) = self.records.lock() {
+            records.insert(index, ctx);
+        }
+    }
+
+    /// Withdraw a record. Returns `false` when the client never registered it.
+    fn remove_record(&self, index: u32) -> bool {
+        let ctx = self.records.lock().ok().and_then(|mut r| r.remove(&index));
+        ctx.map(|ctx| self.cancel(ctx)).is_some()
     }
 
     fn is_cancelled_or_closed(&self, ctx: [u8; 8]) -> bool {
@@ -220,6 +247,7 @@ struct RequestHeader {
     datalen: u32,
     op: u32,
     ctx: [u8; 8],
+    reg_index: u32,
 }
 
 /// Spawn the `mdns.sock` mDNSResponder IPC listener loop using the host Avahi/DNS backend.
@@ -228,7 +256,7 @@ pub(crate) fn spawn_mdns_bridge(
     listener: UnixListener,
     shutdown: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
-    spawn_mdns_bridge_with_backend(listener, shutdown, Arc::new(AvahiHostBackend))
+    spawn_mdns_bridge_with_backend(listener, shutdown, Arc::new(AvahiHostBackend::default()))
 }
 
 /// Spawn the `mdns.sock` listener loop with a caller-supplied discovery backend (for tests).
@@ -347,11 +375,13 @@ fn parse_header(raw: &[u8; HEADER_LEN]) -> Option<RequestHeader> {
     let datalen = u32::from_be_bytes(raw.get(4..8)?.try_into().ok()?);
     let op = u32::from_be_bytes(raw.get(12..16)?.try_into().ok()?);
     let ctx: [u8; 8] = raw.get(16..24)?.try_into().ok()?;
+    let reg_index = u32::from_be_bytes(raw.get(24..28)?.try_into().ok()?);
     Some(RequestHeader {
         version,
         datalen,
         op,
         ctx,
+        reg_index,
     })
 }
 
@@ -376,6 +406,21 @@ fn dispatch_request(
         OP_GETPROPERTY_REQUEST => {
             drop(errsd);
             handle_getproperty(conn, payload)
+        }
+        OP_REGISTER_RECORD_REQUEST => {
+            handle_register_record_req(conn, backend, hdr, payload, errsd, sub_workers)
+        }
+        OP_REMOVE_RECORD_REQUEST => {
+            let known = conn.remove_record(hdr.reg_index);
+            send_ack(
+                conn,
+                errsd,
+                if known {
+                    ERR_NOERROR
+                } else {
+                    ERR_BAD_REFERENCE
+                },
+            )
         }
         OP_REGISTER_REQUEST => {
             handle_register_req(conn, backend, hdr.ctx, payload, errsd, sub_workers)
@@ -414,25 +459,94 @@ fn handle_register_req(
     errsd: Option<OwnedFd>,
     sub_workers: &mut Vec<JoinHandle<()>>,
 ) -> bool {
-    static LIVE: AtomicUsize = AtomicUsize::new(0);
     let Ok(Some(registration)) = parse_register_payload(payload, errsd.is_some()) else {
         return send_ack(conn, errsd, ERR_BAD_PARAM);
     };
-    if LIVE.fetch_add(1, Ordering::AcqRel) >= MAX_PUBLICATIONS {
-        LIVE.fetch_sub(1, Ordering::AcqRel);
+    let Some(slot) = PublicationSlot::take() else {
         return send_ack(conn, errsd, ERR_REFUSED);
-    }
+    };
     if !send_ack(conn, errsd, ERR_NOERROR) {
-        LIVE.fetch_sub(1, Ordering::AcqRel);
         return false;
     }
     let conn_c = Arc::clone(conn);
     let back_c = Arc::clone(backend);
     sub_workers.push(thread::spawn(move || {
         run_publication(&conn_c, &*back_c, ctx, &registration);
-        LIVE.fetch_sub(1, Ordering::AcqRel);
+        drop(slot);
     }));
     true
+}
+
+/// One of the `MAX_PUBLICATIONS` places. Dropping it frees the place.
+struct PublicationSlot;
+
+static LIVE_PUBLICATIONS: AtomicUsize = AtomicUsize::new(0);
+
+impl PublicationSlot {
+    fn take() -> Option<Self> {
+        let slot = Self;
+        let taken = LIVE_PUBLICATIONS.fetch_add(1, Ordering::AcqRel);
+        (taken < MAX_PUBLICATIONS).then_some(slot)
+    }
+}
+
+impl Drop for PublicationSlot {
+    fn drop(&mut self) {
+        LIVE_PUBLICATIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Announce the address of a name, as `WebKit` does for the peers of a WebRTC connection.
+fn handle_register_record_req(
+    conn: &Arc<MdnsConn>,
+    backend: &Arc<dyn MdnsBackend>,
+    hdr: &RequestHeader,
+    payload: &[u8],
+    errsd: Option<OwnedFd>,
+    sub_workers: &mut Vec<JoinHandle<()>>,
+) -> bool {
+    let Ok(record) = parse_register_record_payload(payload, errsd.is_some()) else {
+        return send_ack(conn, errsd, ERR_BAD_PARAM);
+    };
+    let Some(record) = record else {
+        return send_ack(conn, errsd, ERR_UNSUPPORTED);
+    };
+    let Some(slot) = PublicationSlot::take() else {
+        return send_ack(conn, errsd, ERR_REFUSED);
+    };
+    conn.add_record(hdr.reg_index, hdr.ctx);
+    // The name must have its address before the client learns that the request succeeded.
+    let publication = backend.publish_address(&record);
+    if !send_ack(conn, errsd, ERR_NOERROR) {
+        return false;
+    }
+    let conn_c = Arc::clone(conn);
+    let ctx = hdr.ctx;
+    sub_workers.push(thread::spawn(move || {
+        run_address_publication(&conn_c, publication, ctx);
+        drop(slot);
+    }));
+    true
+}
+
+/// Announce an address until the guest removes the record or closes the connection.
+fn run_address_publication(conn: &MdnsConn, mut publication: Box<dyn Publication>, ctx: [u8; 8]) {
+    let mut reported = false;
+    loop {
+        if !reported && publication.name().is_some() {
+            let mut body = Vec::new();
+            body.extend_from_slice(&FLAG_ADD.to_be_bytes());
+            body.extend_from_slice(&0_u32.to_be_bytes());
+            body.extend_from_slice(&ERR_NOERROR.to_be_bytes());
+            if !send_packet(conn, OP_REGISTER_RECORD_REPLY, ctx, &body) {
+                break;
+            }
+            reported = true;
+        }
+        if !conn.wait_slice(PUBLISH_POLL_INTERVAL, ctx) {
+            break;
+        }
+    }
 }
 
 /// Advertise a service until the guest cancels the request or closes the connection.
@@ -811,6 +925,29 @@ fn parse_register_payload(payload: &[u8], has_errsd: bool) -> Result<Option<Regi
     Ok(Registration::new(name, &regtype, port, txt))
 }
 
+/// Returns `Ok(None)` for a complete request for a record that cannot be announced.
+fn parse_register_record_payload(
+    payload: &[u8],
+    has_errsd: bool,
+) -> Result<Option<AddressRecord>, ()> {
+    let mut off = 0_usize;
+    if has_errsd {
+        let _ = parse_cstr(payload, &mut off)?;
+    }
+    skip_u32_pair(payload, &mut off)?;
+    let fullname = parse_cstr(payload, &mut off)?;
+    let rrtype = read_be_u16(payload, &mut off)?;
+    let rrclass = read_be_u16(payload, &mut off)?;
+    let rdlen = usize::from(read_be_u16(payload, &mut off)?);
+    let end = off.checked_add(rdlen).ok_or(())?;
+    let rdata = payload.get(off..end).ok_or(())?;
+    let is_address = matches!((rrtype, rdlen), (RRTYPE_A, 4) | (RRTYPE_AAAA, 16));
+    if !is_address || rrclass != RRCLASS_IN {
+        return Ok(None);
+    }
+    Ok(AddressRecord::new(&fullname, rdata))
+}
+
 fn parse_resolve_payload(payload: &[u8], has_errsd: bool) -> Result<(String, String, String), ()> {
     let mut off = 0_usize;
     if has_errsd {
@@ -1080,19 +1217,20 @@ fn split_instance(fullname: &str) -> Option<(String, &str)> {
     Some((unescape_label(name), rest.strip_prefix('.')?))
 }
 
-fn lookup_local_addr(want_v4: bool, want_v6: bool) -> AddrLookupOutcome {
-    let v4 = if want_v4 {
-        vec![Ipv4Addr::LOCALHOST.octets()]
+fn address_outcome(addresses: &[IpAddr]) -> AddrLookupOutcome {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for address in addresses {
+        match address {
+            IpAddr::V4(ip) => v4.push(ip.octets()),
+            IpAddr::V6(ip) => v6.push(ip.octets()),
+        }
+    }
+    if v4.is_empty() && v6.is_empty() {
+        AddrLookupOutcome::NoSuchRecord
     } else {
-        Vec::new()
-    };
-    // Keep dual-stack .local. queries IPv4-first so IPv4-only Metro listeners do not stall on ::1.
-    let v6 = if !want_v4 && want_v6 {
-        vec![Ipv6Addr::LOCALHOST.octets()]
-    } else {
-        Vec::new()
-    };
-    AddrLookupOutcome::Addresses { v4, v6 }
+        AddrLookupOutcome::Addresses { v4, v6 }
+    }
 }
 
 fn lookup_system_addr(host: &str, want_v4: bool, want_v6: bool) -> AddrLookupOutcome {
@@ -1329,13 +1467,13 @@ fn query_dns_record(
         return query_local_record(backend, trimmed, rrtype);
     }
     if rrtype == RRTYPE_A || rrtype == RRTYPE_AAAA {
-        return query_addr_via_host(trimmed, rrtype);
+        return query_addr(backend, trimmed, rrtype);
     }
     query_udp_dns_record(trimmed, rrtype, rrclass)
 }
 
-fn query_addr_via_host(trimmed: &str, rrtype: u16) -> Vec<RecordItem> {
-    match lookup_system_addr(trimmed, rrtype == RRTYPE_A, rrtype == RRTYPE_AAAA) {
+fn query_addr(backend: &dyn MdnsBackend, trimmed: &str, rrtype: u16) -> Vec<RecordItem> {
+    match backend.lookup_addr(trimmed, rrtype == RRTYPE_A, rrtype == RRTYPE_AAAA) {
         AddrLookupOutcome::Addresses { v4, v6 } => {
             let mut out = Vec::new();
             if rrtype == RRTYPE_A {
@@ -1359,22 +1497,7 @@ fn query_addr_via_host(trimmed: &str, rrtype: u16) -> Vec<RecordItem> {
 
 fn query_local_record(backend: &dyn MdnsBackend, trimmed: &str, rrtype: u16) -> Vec<RecordItem> {
     match rrtype {
-        RRTYPE_A => vec![RecordItem {
-            err: ERR_NOERROR,
-            rrtype: RRTYPE_A,
-            rrclass: RRCLASS_IN,
-            rdata: Ipv4Addr::LOCALHOST.octets().to_vec(),
-            ttl: LOCAL_TTL_SECS,
-            is_add: true,
-        }],
-        RRTYPE_AAAA => vec![RecordItem {
-            err: ERR_NOERROR,
-            rrtype: RRTYPE_AAAA,
-            rrclass: RRCLASS_IN,
-            rdata: Ipv6Addr::LOCALHOST.octets().to_vec(),
-            ttl: LOCAL_TTL_SECS,
-            is_add: true,
-        }],
+        RRTYPE_A | RRTYPE_AAAA => query_addr(backend, trimmed, rrtype),
         RRTYPE_PTR => query_local_ptr(backend, trimmed),
         RRTYPE_SRV | RRTYPE_TXT => query_local_srv_or_txt(backend, trimmed, rrtype),
         _ => vec![no_such_record_item(rrtype)],
@@ -1709,12 +1832,33 @@ mod tests {
     use super::*;
     use crate::mdns_scm::send_with_fd;
     use std::io::Read;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::os::fd::AsRawFd;
 
     #[derive(Default)]
     struct MockBackend {
         services: Mutex<Vec<DiscoveredService>>,
         published: Arc<Mutex<Vec<Registration>>>,
+        addresses: Arc<Mutex<Vec<AddressRecord>>>,
+    }
+
+    /// Leaves the list when it is dropped.
+    struct MockAddress {
+        addresses: Arc<Mutex<Vec<AddressRecord>>>,
+        record: AddressRecord,
+    }
+
+    impl Publication for MockAddress {
+        fn name(&mut self) -> Option<String> {
+            Some(self.record.name.clone())
+        }
+    }
+
+    impl Drop for MockAddress {
+        fn drop(&mut self) {
+            let mut addresses = self.addresses.lock().unwrap();
+            addresses.retain(|item| *item != self.record);
+        }
     }
 
     /// Reports a conflict name and leaves the list when it is dropped.
@@ -1764,7 +1908,16 @@ mod tests {
         fn lookup_addr(&self, host: &str, want_v4: bool, want_v6: bool) -> AddrLookupOutcome {
             let trimmed = trim_trailing_dot(host);
             if is_mdns_local_host(trimmed) {
-                return lookup_local_addr(want_v4, want_v6);
+                let addresses = self.addresses.lock().unwrap();
+                let own = addresses.iter().find(|record| record.name == trimmed);
+                return address_outcome(&[match own {
+                    Some(record) => record.address,
+                    None if want_v4 => Ipv4Addr::LOCALHOST.into(),
+                    None => {
+                        assert!(want_v6);
+                        Ipv6Addr::LOCALHOST.into()
+                    }
+                }]);
             }
             AddrLookupOutcome::NoSuchName
         }
@@ -1780,6 +1933,109 @@ mod tests {
                 registration: registration.clone(),
             })
         }
+
+        fn publish_address(&self, record: &AddressRecord) -> Box<dyn Publication> {
+            self.addresses.lock().unwrap().push(record.clone());
+            Box::new(MockAddress {
+                addresses: Arc::clone(&self.addresses),
+                record: record.clone(),
+            })
+        }
+    }
+
+    fn record_body(name: &str, rrtype: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut body = vec![0_u8; 8];
+        push_cstr(&mut body, name);
+        body.extend_from_slice(&rrtype.to_be_bytes());
+        body.extend_from_slice(&RRCLASS_IN.to_be_bytes());
+        body.extend_from_slice(&u16::try_from(rdata.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(rdata);
+        body.extend_from_slice(&0_u32.to_be_bytes());
+        body
+    }
+
+    /// A request about the record with the given number, and the answer to it.
+    fn record_request(client: &mut UnixStream, op: u32, index: u32, body: &[u8]) -> i32 {
+        let mut request = build_req(op, u64::from(index) + 0x50, body);
+        request[24..28].copy_from_slice(&index.to_be_bytes());
+        client.write_all(&request).unwrap();
+        read_ack(client)
+    }
+
+    fn wait_for_addresses(backend: &MockBackend, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while backend.addresses.lock().unwrap().len() != count {
+            assert!(Instant::now() < deadline, "expected {count} addresses");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn announces_addresses_until_they_are_removed_or_the_client_leaves() {
+        let (_dir, sock, shutdown, backend, handle) = spawn_test_bridge("record", vec![]);
+        let mut client = UnixStream::connect(&sock).unwrap();
+        for index in [0, 1] {
+            let body = record_body(&format!("peer-{index}.local."), RRTYPE_A, &[10, 0, 0, 7]);
+            let ack = record_request(&mut client, OP_REGISTER_RECORD_REQUEST, index, &body);
+            assert_eq!(ack, ERR_NOERROR);
+            let (op, ctx, reply) = read_reply(&mut client);
+            assert_eq!(
+                (op, ctx),
+                (OP_REGISTER_RECORD_REPLY, u64::from(index) + 0x50)
+            );
+            assert_eq!(reply, [0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        let query = |name| {
+            backend.query_record(name, RRTYPE_A, RRCLASS_IN)[0]
+                .rdata
+                .clone()
+        };
+        assert_eq!(query("peer-0.local"), [10, 0, 0, 7]);
+
+        let mut other = UnixStream::connect(&sock).unwrap();
+        let remove = |client: &mut UnixStream, index| {
+            record_request(client, OP_REMOVE_RECORD_REQUEST, index, &[0; 4])
+        };
+        assert_eq!(remove(&mut other, 0), ERR_BAD_REFERENCE);
+        assert_eq!(remove(&mut client, 0), ERR_NOERROR);
+        assert_eq!(remove(&mut client, 0), ERR_BAD_REFERENCE);
+        wait_for_addresses(&backend, 1);
+        assert_eq!(query("peer-1.local"), [10, 0, 0, 7]);
+        assert_eq!(query("peer-0.local"), [127, 0, 0, 1]);
+
+        drop(client);
+        wait_for_addresses(&backend, 0);
+        drop(other);
+        stop_test_bridge(&sock, &shutdown, handle);
+    }
+
+    #[test]
+    fn refuses_records_that_are_not_addresses() {
+        let (_dir, sock, shutdown, backend, handle) = spawn_test_bridge("no-record", vec![]);
+        let mut client = UnixStream::connect(&sock).unwrap();
+        let good = record_body("peer.local", RRTYPE_A, &[10, 0, 0, 7]);
+        for (body, expected) in [
+            (
+                record_body("peer.local", RRTYPE_TXT, b"\x03a=b"),
+                ERR_UNSUPPORTED,
+            ),
+            (
+                record_body("peer.local", RRTYPE_A, &[10, 0, 7]),
+                ERR_UNSUPPORTED,
+            ),
+            (
+                record_body("example.com", RRTYPE_A, &[10, 0, 0, 7]),
+                ERR_UNSUPPORTED,
+            ),
+            (good[..good.len() - 6].to_vec(), ERR_BAD_PARAM),
+            (Vec::new(), ERR_BAD_PARAM),
+        ] {
+            let ack = record_request(&mut client, OP_REGISTER_RECORD_REQUEST, 0, &body);
+            assert_eq!(ack, expected);
+        }
+        assert!(backend.addresses.lock().unwrap().is_empty());
+        drop(client);
+        stop_test_bridge(&sock, &shutdown, handle);
     }
 
     fn expo_service() -> DiscoveredService {

@@ -40,6 +40,7 @@ pub mod mcp;
 #[forbid(unsafe_code)]
 mod mdns_bridge;
 mod mdns_publish;
+mod mdns_records;
 mod mdns_scm;
 #[forbid(unsafe_code)]
 pub mod net_proxy;
