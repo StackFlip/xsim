@@ -13,6 +13,7 @@ use xsim_serve::http::{BidirStream, HttpRequest};
 use xsim_serve::websocket::{WsFrame, WsOpcode, compute_ws_accept, read_ws_frame, write_ws_frame};
 use xsim_serve::{FRAME_HEADER_LEN, FrameHeader, HardwareButton, InputEvent, VideoCodec};
 
+use super::controls::{Finger, menu};
 use super::lease::Lease;
 use super::simulators::Simulators;
 
@@ -46,7 +47,7 @@ fn invalid(message: &str) -> io::Error {
 
 /// Turns access units into packets that a decoder can start with at any key frame.
 #[derive(Debug, Default)]
-struct Packager {
+pub(super) struct Packager {
     sps: Vec<u8>,
     pps: Vec<u8>,
     /// The description that the viewer's decoder was set up with.
@@ -55,7 +56,7 @@ struct Packager {
 
 impl Packager {
     /// Packets for one access unit of length-prefixed NAL units. Empty until the first key frame.
-    fn packets(&mut self, mut unit: &[u8]) -> io::Result<Vec<u8>> {
+    pub(super) fn packets(&mut self, mut unit: &[u8]) -> io::Result<Vec<u8>> {
         let mut picture = Vec::with_capacity(unit.len());
         let mut key_frame = false;
         while !unit.is_empty() {
@@ -165,7 +166,15 @@ pub(super) fn relay_video(
     host: &dyn Simulators,
     lease: &Lease,
     viewer: &mut dyn Write,
+    controls: bool,
 ) -> io::Result<()> {
+    if controls && let Some(path) = host.frames(&lease.simulator.udid) {
+        let screen = screen_packet(host, &lease.simulator.udid).map_err(io::Error::other)?;
+        menu(lease).update(&screen);
+        if super::native::stream(&path, lease, viewer)? {
+            return Ok(());
+        }
+    }
     let source = host
         .video(&lease.simulator.udid)
         .map_err(io::Error::other)?;
@@ -173,6 +182,14 @@ pub(super) fn relay_video(
     let mut source = BufReader::new(source);
     expect_video(&mut source)?;
     source.get_ref().set_read_timeout(Some(TICK))?;
+    feed(lease, viewer, source)
+}
+
+fn feed(
+    lease: &Lease,
+    viewer: &mut dyn Write,
+    mut source: BufReader<std::os::unix::net::UnixStream>,
+) -> io::Result<()> {
     viewer.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
     )?;
@@ -212,16 +229,16 @@ fn is_idle(error: &io::Error) -> bool {
 }
 
 #[derive(Deserialize)]
-struct Touch {
+pub(super) struct Touch {
     #[serde(rename = "type")]
-    phase: Phase,
-    x: f64,
-    y: f64,
+    pub(super) phase: Phase,
+    pub(super) x: f64,
+    pub(super) y: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Phase {
+pub(super) enum Phase {
     Begin,
     Move,
     End,
@@ -429,6 +446,30 @@ pub(super) fn relay_input(
     result
 }
 
+fn route_input(
+    host: &dyn Simulators,
+    lease: &Lease,
+    finger: &mut Finger,
+    payload: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let (packet, job) = {
+        let mut m = menu(lease);
+        if !m.visible() {
+            return Some(payload);
+        }
+        let packet = finger.route(&mut m, &payload);
+        (packet, m.tools.pending.take())
+    };
+    if let Some((name, arg)) = job {
+        let _guard = lease.agent();
+        if lease.active(Instant::now()) {
+            let result = super::toolbox::perform(host, &lease.simulator.udid, name, &arg);
+            menu(lease).finish(name, result.is_ok());
+        }
+    }
+    packet
+}
+
 fn forward_input(
     host: &dyn Simulators,
     lease: &Lease,
@@ -439,40 +480,66 @@ fn forward_input(
 ) -> io::Result<()> {
     let udid = &lease.simulator.udid;
     let mut checked = Instant::now();
-    while lease.active(Instant::now()) {
-        match read_ws_frame(reader, MAX_INPUT_BYTES) {
-            Ok(WsFrame {
-                opcode: WsOpcode::Binary,
-                payload,
-                ..
-            }) if lease.active(Instant::now()) => {
-                if let Some(action) = action(&payload) {
-                    if let Action::Event(event) = action {
-                        held.note(event);
-                    }
-                    // One refused event must not end the session: the simulator may be rebooting.
-                    drop(send(host, udid, &action));
+    let mut finger = Finger::default();
+
+    menu(lease).update(screen);
+    let result = (|| {
+        while lease.active(Instant::now()) {
+            let rotated = match read_ws_frame(reader, MAX_INPUT_BYTES) {
+                Ok(WsFrame {
+                    opcode: WsOpcode::Binary,
+                    payload,
+                    ..
+                }) if lease.active(Instant::now()) => {
+                    dispatch_input(host, lease, &mut finger, held, payload)
+                }
+                Ok(frame) if frame.opcode == WsOpcode::Close => break,
+                Ok(frame) if frame.opcode == WsOpcode::Ping => {
+                    write_ws_frame(writer, WsOpcode::Pong, &frame.payload)?;
+                    false
+                }
+                Ok(_) => false,
+                Err(e) if is_idle(&e) => false,
+                Err(e) => return Err(e),
+            };
+            if rotated || checked.elapsed() >= TICK {
+                checked = Instant::now();
+                if let Ok(now) = screen_packet(host, udid)
+                    && now != *screen
+                {
+                    write_ws_frame(writer, WsOpcode::Binary, &now)?;
+                    *screen = now;
+                    menu(lease).update(screen);
                 }
             }
-            Ok(frame) if frame.opcode == WsOpcode::Close => break,
-            Ok(frame) if frame.opcode == WsOpcode::Ping => {
-                write_ws_frame(writer, WsOpcode::Pong, &frame.payload)?;
-            }
-            Ok(_) => {}
-            Err(e) if is_idle(&e) => {}
-            Err(e) => return Err(e),
         }
-        if checked.elapsed() >= TICK {
-            checked = Instant::now();
-            if let Ok(now) = screen_packet(host, udid)
-                && now != *screen
-            {
-                write_ws_frame(writer, WsOpcode::Binary, &now)?;
-                *screen = now;
-            }
-        }
+        write_ws_frame(writer, WsOpcode::Close, &[])
+    })();
+    finger.cancel(&mut menu(lease));
+    result
+}
+
+/// A successful rotation updates the display server synchronously. Read its
+/// new geometry before forwarding another touch, without waiting for the idle poll.
+fn dispatch_input(
+    host: &dyn Simulators,
+    lease: &Lease,
+    finger: &mut Finger,
+    held: &mut Held,
+    payload: Vec<u8>,
+) -> bool {
+    let Some(packet) = route_input(host, lease, finger, payload) else {
+        return false;
+    };
+    let Some(action) = action(&packet) else {
+        return false;
+    };
+    if let Action::Event(event) = action {
+        held.note(event);
     }
-    write_ws_frame(writer, WsOpcode::Close, &[])
+    // A refused event during a reboot must not end the session.
+    send(host, &lease.simulator.udid, &action).is_ok()
+        && matches!(action, Action::Post("/control/orientation", _))
 }
 
 #[cfg(test)]

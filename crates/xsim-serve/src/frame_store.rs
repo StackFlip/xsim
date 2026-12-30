@@ -203,6 +203,16 @@ impl ShmFrameReader {
         Some(meta.view(&self.scratch))
     }
 
+    /// Paint only the private, validated slot copy before the one video encode.
+    pub fn painted_slot(
+        &mut self,
+        meta: &ShmSlotMeta,
+        paint: impl FnOnce(&mut [u8]),
+    ) -> Option<FrameView<'_>> {
+        self.fill(meta)?;
+        paint(&mut self.scratch);
+        Some(meta.view(&self.scratch))
+    }
     fn remap(&mut self, meta: &ShmSlotMeta) {
         self.open = OpenShm::open(&meta.shm_path, meta.shm_gen);
         self.maps_opened = self.maps_opened.saturating_add(1);
@@ -1566,6 +1576,36 @@ mod tests {
         assert_eq!(inline.as_view().seq, 2);
         assert!(inline.as_view().pixels.iter().all(|&b| b == 0x55));
         drop(std::fs::remove_file(&path));
+    }
+
+    #[test]
+    fn drawing_on_a_viewer_copy_never_changes_the_shared_slot() {
+        let path = PathBuf::from(format!(
+            "/tmp/xsim-private-layer-{}.shm",
+            std::process::id()
+        ));
+        write_backing(&path, 1, 0x61);
+        let meta = slot_meta(&path, 1);
+        let mut reader = ShmFrameReader::new();
+        let frame = reader
+            .painted_slot(&meta, |pixels| pixels.fill(0x42))
+            .unwrap();
+        assert!(frame.pixels.iter().all(|v| *v == 0x42));
+        assert!(
+            reader
+                .read_slot(&meta)
+                .unwrap()
+                .pixels
+                .iter()
+                .all(|v| *v == 0x61)
+        );
+        let stale = slot_meta(&path, 2);
+        assert!(
+            reader
+                .painted_slot(&stale, |_| panic!("invalid frame painted"))
+                .is_none()
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
