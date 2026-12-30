@@ -1421,6 +1421,62 @@ fn controls_require_explicit_opt_in() {
 }
 
 #[test]
+fn docked_controls_return_touches_to_the_app_after_rotating_back() {
+    let host = FakeHost(Arc::new(Recorded::default()));
+    *host.0.orientation.lock().unwrap() = Some("portrait".to_owned());
+    let pool = LeasePool::default();
+    let (lease, _) = pool
+        .allocate(
+            lease::tests::owner('1'),
+            None,
+            vec![simulator("TEST")],
+            Instant::now(),
+        )
+        .unwrap();
+    let _viewer = controls::Viewer::start(&lease);
+    let mut frames = Vec::new();
+    let mut touch = |phase: &str, x: f64, y: f64| {
+        let body = json!({"type":phase,"x":x,"y":y}).to_string();
+        let len = u8::try_from(body.len() + 1).unwrap();
+        frames.extend([0x82, 0x80 | len, 0, 0, 0, 0, 3]);
+        frames.extend(body.bytes());
+    };
+    // Drag from the status bar to the left edge, then use the new dock.
+    touch("begin", 0.705, 0.03);
+    touch("move", 0.15, 0.5);
+    touch("end", 0.06, 0.5);
+    let dock = (0.06, 0.5);
+    for (x, y) in [
+        dock,
+        (0.69, 0.33), // Tools
+        (0.5, 0.52),  // Dark
+        dock,
+        (0.23, 0.41), // Landscape left
+        dock,
+        (0.31, 0.5), // Portrait in the rotated menu
+        dock,
+        (0.86, 0.33), // Close
+        (0.5, 0.5),   // Only this tap should reach the app.
+    ] {
+        touch("begin", x, y);
+        touch("end", x, y);
+    }
+    frames.extend([0x88, 0x80, 0, 0, 0, 0]);
+    let (mut writer, _reader) = UnixStream::pair().unwrap();
+    stream::relay_input(&host, &lease, "test", &mut frames.as_slice(), &mut writer).unwrap();
+    assert_eq!(
+        host.0.take(),
+        [
+            "simctl ui TEST appearance dark",
+            "/control/orientation landscape-left",
+            "/control/orientation portrait",
+            "/input [1, 0, 19, 136, 19, 136]",
+            "/input [3, 0, 19, 136, 19, 136]",
+        ]
+    );
+}
+
+#[test]
 fn an_unavailable_overlay_never_steals_a_tap() {
     let client = Client::configured(true);
     client.allocate('1', "iPhone 17").unwrap();
