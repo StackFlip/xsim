@@ -997,18 +997,22 @@ esac
             app.mkdir()
             exe = app / "Host"
             exe.symlink_to(sys.executable)
-            child = subprocess.Popen([str(exe), "-c", "import time; time.sleep(0.4)"])
+            # lives until the first check is done, however long that takes on a busy computer
+            code = "import sys, time; sys.stdin.read(); time.sleep(0.4)"
+            child = subprocess.Popen([str(exe), "-c", code], stdin=subprocess.PIPE)
+            assert child.stdin is not None
             try:
                 timed_out = subprocess.run(
                     [sys.executable, "-I", "-c", xctest_runner._HOSTED_WAIT_SCRIPT, "exit", str(app), "0.08"],
                     capture_output=True,
-                    timeout=5,
+                    timeout=30,
                 )
                 self.assertEqual(timed_out.returncode, 124)
+                child.stdin.close()
                 finished = subprocess.run(
                     [sys.executable, "-I", "-c", xctest_runner._HOSTED_WAIT_SCRIPT, "exit", str(app), "5"],
                     capture_output=True,
-                    timeout=5,
+                    timeout=30,
                 )
                 self.assertEqual(finished.returncode, 0)
                 self.assertIsNotNone(child.poll())
@@ -1025,7 +1029,7 @@ esac
                 waited = subprocess.run(
                     [sys.executable, "-I", "-c", xctest_runner._HOSTED_WAIT_SCRIPT, "exit", str(app), "5", str(log)],
                     capture_output=True,
-                    timeout=5,
+                    timeout=30,
                 )
                 self.assertEqual(waited.returncode, 0)
                 self.assertIsNotNone(mldr_child.poll())
@@ -1038,7 +1042,7 @@ esac
             fast = subprocess.run(
                 [sys.executable, "-I", "-c", xctest_runner._HOSTED_WAIT_SCRIPT, "exit", str(app), "5", str(log)],
                 capture_output=True,
-                timeout=5,
+                timeout=30,
             )
             self.assertEqual(fast.returncode, 0)
             self.assertLess(time.monotonic() - t0, 1.5)
