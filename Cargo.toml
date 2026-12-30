@@ -130,6 +130,8 @@ negative_feature_names = "warn"
 redundant_feature_names = "warn"
 
 [workspace.dependencies]
+ab_glyph = "=0.2.32"
+tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }
 ash = { version = "=0.38.0", default-features = false, features = ["std", "loaded"] }
 ash-window = "=0.13.0"
 plist = "=1.10.5"

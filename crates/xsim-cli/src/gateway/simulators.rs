@@ -92,6 +92,9 @@ pub(super) trait Simulators: Send + Sync {
     fn folder(&self) -> PathBuf;
     /// `GET` from the simulator's display server, or `POST` when there is a body.
     fn request(&self, udid: &str, path: &str, body: Option<&[u8]>) -> Result<Vec<u8>, String>;
+    fn frames(&self, _udid: &str) -> Option<PathBuf> {
+        None
+    }
     /// Start an HTTP request for H.264 video and return the raw connection.
     fn video(&self, udid: &str) -> Result<UnixStream, String>;
 }
@@ -369,6 +372,9 @@ impl Simulators for HostSimulators {
         Err(detail)
     }
 
+    fn frames(&self, udid: &str) -> Option<PathBuf> {
+        Some(self.socket(udid).ok()?.with_file_name("frames.shm"))
+    }
     fn video(&self, udid: &str) -> Result<UnixStream, String> {
         let connect = || {
             let mut stream = UnixStream::connect(self.socket(udid)?).map_err(|e| e.to_string())?;

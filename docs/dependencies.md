@@ -22,6 +22,8 @@ image. Review the policy before changing either version.
 
 | Crate | Pulled in by | License | Role |
 | --- | --- | --- | --- |
+| `ab_glyph` `=0.2.32` | `xsim-cli` | `Apache-2.0` | Rasterize local TrueType labels for the optional gateway controls. |
+| `tiny-skia` `=0.11.4` | `xsim-cli` | `BSD-3-Clause` | Draw antialiased glyphs and panels on private video layers. |
 | `flate2` `=1.1.11`, `tar` `=0.4.46` | `xsim-simctl` | `MIT OR Apache-2.0` | Streaming gzip and tar install inputs. |
 | `zip` `=8.6.0` | `xsim-simctl` | `MIT` | IPA and ZIP member inspection and extraction with deflate. |
 | `ureq` `=3.4.0`, `url` `=2.5.9` | `xsim-simctl` | `MIT OR Apache-2.0` | HTTPS installs with rustls and explicit redirect validation. |

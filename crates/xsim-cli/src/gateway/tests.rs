@@ -23,6 +23,7 @@ struct Recorded {
     nodes: Mutex<Vec<Value>>,
     /// What the next tap changes the screen to.
     after_tap: Mutex<Option<Vec<Value>>>,
+    orientation: Mutex<Option<String>>,
     video: Mutex<Option<UnixStream>>,
     log: Mutex<Option<Wanted>>,
     folder: PathBuf,
@@ -154,6 +155,9 @@ impl Simulators for FakeHost {
                 .ok()
                 .filter(|text| !text.contains(char::is_control))
                 .map_or_else(|| format!("{body:?}"), str::to_owned);
+            if path == "/control/orientation" {
+                *self.0.orientation.lock().unwrap() = Some(shown.clone());
+            }
             self.0.note(format!("{path} {shown}"));
             let after_tap = self.0.after_tap.lock().unwrap().take();
             if let Some(nodes) = after_tap {
@@ -164,8 +168,17 @@ impl Simulators for FakeHost {
             "/a11y/snapshot" => screen_json(&self.0.nodes.lock().unwrap()),
             "/screenshot.png" => PNG.to_vec(),
             "/clipboard" => b"copied".to_vec(),
+            "/foreground" => br#"{"bundleId":"com.x"}"#.to_vec(),
             "/control/keyboard" => br#"{"ok":true,"keyboard":"shown"}"#.to_vec(),
-            "/health" => br#"{"width":1206,"height":2622,"orientation":"landscape-left"}"#.to_vec(),
+            "/health" => {
+                let orientation = self.0.orientation.lock().unwrap();
+                json!({
+                    "width": 1206, "height": 2622,
+                    "orientation": orientation.as_deref().unwrap_or("landscape-left"),
+                })
+                .to_string()
+                .into_bytes()
+            }
             _ => b"{}".to_vec(),
         })
     }
@@ -187,6 +200,9 @@ struct Client {
 
 impl Client {
     fn start() -> Self {
+        Self::configured(false)
+    }
+    fn configured(controls: bool) -> Self {
         let id = xsim_simctl::store::generate_uuid_v4_upper().unwrap();
         let host = Arc::new(Recorded {
             folder: PathBuf::from(format!("/tmp/xsim-gateway-{id}")),
@@ -196,7 +212,9 @@ impl Client {
         let address = listener.local_addr().unwrap();
         let names = BTreeSet::from(["pool.example".to_owned()]);
         let fake = Box::new(FakeHost(Arc::clone(&host)));
-        let gateway = Arc::new(Gateway::new(fake, TOKEN.to_owned(), address, names));
+        let mut gateway = Gateway::new(fake, TOKEN.to_owned(), address, names);
+        gateway.controls = controls;
+        let gateway = Arc::new(gateway);
         thread::spawn(move || serve(&listener, &gateway));
         Self { address, host }
     }
@@ -1177,6 +1195,35 @@ fn video_starts_at_a_key_frame_and_ends_with_the_lease() {
 }
 
 #[test]
+fn rotation_reports_the_new_screen_before_the_next_input() {
+    let client = leased();
+    let request = format!("GET /v1/leases/{}/input", "1".repeat(32));
+    let upgrade = "Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    let headers = format!("{}{upgrade}", client.headers());
+    let mut viewer = client.connect(&request, &headers, "");
+    skip_head(&mut viewer, "101");
+    assert_eq!(read_ws_frame(&mut viewer, 1024).unwrap().payload, [0x83]);
+    assert_eq!(read_ws_frame(&mut viewer, 1024).unwrap().payload[0], 0x82);
+
+    // Queue a ping behind the rotation so a periodic poll cannot hide a missed update.
+    let rotate = b"\x07{\"orientation\":\"portrait\"}";
+    let mut frames = vec![0x82, 0x80 | u8::try_from(rotate.len()).unwrap(), 0, 0, 0, 0];
+    frames.extend_from_slice(rotate);
+    frames.extend_from_slice(&[0x89, 0x80, 0, 0, 0, 0]);
+    viewer.get_mut().write_all(&frames).unwrap();
+    let screen = read_ws_frame(&mut viewer, 1024).unwrap();
+    assert_eq!(screen.opcode, WsOpcode::Binary);
+    assert_eq!(screen.payload[0], 0x82);
+    let config: Value = serde_json::from_slice(&screen.payload[1..]).unwrap();
+    assert_eq!(config["orientation"], "portrait");
+    assert_eq!(
+        read_ws_frame(&mut viewer, 1024).unwrap().opcode,
+        WsOpcode::Pong
+    );
+    assert_eq!(client.host.take(), ["/control/orientation portrait"]);
+}
+
+#[test]
 fn input_is_forwarded_and_a_held_finger_is_lifted_when_the_viewer_leaves() {
     let client = leased();
     let request = format!("GET /v1/leases/{}/input", "1".repeat(32));
@@ -1274,4 +1321,193 @@ fn the_token_is_private_and_stays_the_same() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     fs::write(&path, "short").unwrap();
     assert!(load_or_create_token(&path).is_err());
+}
+
+#[test]
+fn pool_catalog_only_loses_models_after_last_free_phone_and_restores_on_release() {
+    let client = Client::configured(true);
+    client.allocate('1', "iPhone 17").unwrap();
+    let choices = || client.call("GET /v1/catalog").1["platforms"][0]["modelRuntimes"].clone();
+    assert_eq!(choices()["iPhone 17"], json!(["26.5", "26.10"]));
+    client.allocate('2', "iPhone 17").unwrap();
+    assert_eq!(choices()["iPhone 17"], json!(["26.5"]));
+    client.allocate('3', "iPhone 17").unwrap();
+    assert!(choices().get("iPhone 17").is_none());
+    assert!(choices().get("iPad mini").is_some());
+    client.allocate('4', "iPad mini").unwrap();
+    assert_eq!(choices(), json!({}));
+    assert_eq!(
+        client
+            .call(&format!("DELETE /v1/leases/{}", "1".repeat(32)))
+            .0,
+        200
+    );
+    assert_eq!(choices()["iPhone 17"], json!(["26.10"]));
+}
+
+#[test]
+fn tools_are_scoped_to_the_selected_simulator() {
+    let host = FakeHost(Arc::new(Recorded::default()));
+    for (name, input) in [
+        ("dark", ""),
+        ("url", "demo://home"),
+        ("launch", "com.x"),
+        ("small", ""),
+    ] {
+        assert!(toolbox::perform(&host, "TEST", name, input).is_ok());
+    }
+    assert!(toolbox::perform(&host, "TEST", "url", "missing scheme").is_err());
+    assert!(toolbox::perform(&host, "TEST", "unknown", "").is_err());
+    assert_eq!(
+        host.0.take(),
+        [
+            "simctl ui TEST appearance dark",
+            "url demo://home",
+            "launch com.x false",
+            "simctl ui TEST content_size small"
+        ]
+    );
+}
+
+#[test]
+fn secondary_tools_select_only_known_targets() {
+    let host = FakeHost(Arc::new(Recorded::default()));
+    for (name, input) in [
+        ("location", "-33.5, 120"),
+        ("reset-location", ""),
+        ("grant", "camera"),
+        ("face-fail", ""),
+        ("push", "Hello"),
+        ("relaunch", ""),
+        ("terminate-now", ""),
+        ("disabled", ""),
+        ("clipboard", "A"),
+    ] {
+        assert!(
+            toolbox::perform(&host, "TEST", name, input).is_ok(),
+            "{name}"
+        );
+    }
+    for value in ["91,0", "NaN,1", "1,189", "1,2,3", ""] {
+        assert!(toolbox::perform(&host, "TEST", "location", value).is_err());
+    }
+    assert_eq!(
+        host.0.take(),
+        [
+            "simctl location TEST set -33.5,120",
+            "simctl location TEST clear",
+            "simctl privacy TEST grant camera com.x",
+            "simctl biometric TEST nonmatch --type face",
+            r#"simctl push TEST com.x - < {"aps":{"alert":"Hello"}}"#,
+            "launch com.x true",
+            "terminate com.x",
+            "simctl ui TEST increase_contrast disabled",
+            "/clipboard A"
+        ]
+    );
+}
+
+#[test]
+fn controls_require_explicit_opt_in() {
+    assert!(!parse_options(&[]).unwrap().controls);
+    assert!(parse_options(&["--controls".into()]).unwrap().controls);
+    assert!(parse_options(&["--controls=no".into()]).is_err());
+    let client = leased();
+    client.allocate('2', "iPhone 17").unwrap();
+    assert_eq!(
+        client.call("GET /v1/catalog").1["platforms"][0]["modelRuntimes"]["iPhone 17"],
+        json!(["26.5", "26.10"])
+    );
+}
+
+#[test]
+fn docked_controls_return_touches_to_the_app_after_rotating_back() {
+    let host = FakeHost(Arc::new(Recorded::default()));
+    *host.0.orientation.lock().unwrap() = Some("portrait".to_owned());
+    let pool = LeasePool::default();
+    let (lease, _) = pool
+        .allocate(
+            lease::tests::owner('1'),
+            None,
+            vec![simulator("TEST")],
+            Instant::now(),
+        )
+        .unwrap();
+    let _viewer = controls::Viewer::start(&lease);
+    let mut frames = Vec::new();
+    let mut touch = |phase: &str, x: f64, y: f64| {
+        let body = json!({"type":phase,"x":x,"y":y}).to_string();
+        let len = u8::try_from(body.len() + 1).unwrap();
+        frames.extend([0x82, 0x80 | len, 0, 0, 0, 0, 3]);
+        frames.extend(body.bytes());
+    };
+    // Drag from the status bar to the left edge, then use the new dock.
+    touch("begin", 0.705, 0.03);
+    touch("move", 0.15, 0.5);
+    touch("end", 0.06, 0.5);
+    let dock = (0.06, 0.5);
+    for (x, y) in [
+        dock,
+        (0.69, 0.33), // Tools
+        (0.5, 0.52),  // Dark
+        dock,
+        (0.23, 0.41), // Landscape left
+        dock,
+        (0.31, 0.5), // Portrait in the rotated menu
+        dock,
+        (0.86, 0.33), // Close
+        (0.5, 0.5),   // Only this tap should reach the app.
+    ] {
+        touch("begin", x, y);
+        touch("end", x, y);
+    }
+    frames.extend([0x88, 0x80, 0, 0, 0, 0]);
+    let (mut writer, _reader) = UnixStream::pair().unwrap();
+    stream::relay_input(&host, &lease, "test", &mut frames.as_slice(), &mut writer).unwrap();
+    assert_eq!(
+        host.0.take(),
+        [
+            "simctl ui TEST appearance dark",
+            "/control/orientation landscape-left",
+            "/control/orientation portrait",
+            "/input [1, 0, 19, 136, 19, 136]",
+            "/input [3, 0, 19, 136, 19, 136]",
+        ]
+    );
+}
+
+#[test]
+fn an_unavailable_overlay_never_steals_a_tap() {
+    let client = Client::configured(true);
+    client.allocate('1', "iPhone 17").unwrap();
+    let request = format!("GET /v1/leases/{}/input", "1".repeat(32));
+    let headers = format!(
+        "{}Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        client.headers()
+    );
+    let mut viewer = client.connect(&request, &headers, "");
+    skip_head(&mut viewer, "101");
+    for _ in 0..2 {
+        drop(read_ws_frame(&mut viewer, 1024).unwrap());
+    }
+    // A tap where the launcher would be, with no usable shared display ring.
+    for phase in ["begin", "end"] {
+        let mut touch = vec![3];
+        touch.extend(json!({"type":phase,"x":0.7,"y":0.03}).to_string().bytes());
+        let mut frame = vec![0x82, 0x80 | u8::try_from(touch.len()).unwrap(), 0, 0, 0, 0];
+        frame.extend(touch);
+        viewer.get_mut().write_all(&frame).unwrap();
+    }
+    viewer
+        .get_mut()
+        .write_all(&[0x88, 0x80, 0, 0, 0, 0])
+        .unwrap();
+    viewer.read_to_end(&mut Vec::new()).unwrap();
+    assert_eq!(
+        client.host.take(),
+        [
+            "/input [1, 0, 27, 88, 1, 44]",
+            "/input [3, 0, 27, 88, 1, 44]"
+        ]
+    );
 }
