@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import ctypes
 import errno
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -1597,6 +1599,25 @@ class RuntimeUnitTests(unittest.TestCase):
             finally:
                 os.close(pidfd)
         self.assertFalse(readiness.server_ended(None))
+
+    def test_the_reason_of_the_servers_end_is_in_the_containers_log(self) -> None:
+        def report(prefix: Path) -> list[str]:
+            with contextlib.redirect_stderr(io.StringIO()) as output:
+                in_container_boot_readiness.report_server_end(prefix)
+            return output.getvalue().splitlines()
+
+        ended = "[xsim-boot] darlingserver ended unexpectedly; see dserver.log"
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "private/var/log/dserver.log"
+            self.assertEqual(report(Path(tmp)), [ended])
+            log.parent.mkdir(parents=True)
+            log.write_text("[1](thread, Error) an ordinary line\n")
+            self.assertEqual(report(Path(tmp)), [ended])
+            log.write_bytes(b"ordinary \xff\n" * 9000 + b"XSIM_DSERVER_FATAL sig=11 rip=0x1\nXSIM_DSERVER_STACK 1 2\n")
+            crash = ["[xsim-boot] XSIM_DSERVER_FATAL sig=11 rip=0x1", "[xsim-boot] XSIM_DSERVER_STACK 1 2"]
+            self.assertEqual(report(Path(tmp)), [ended, *crash])
+            log.write_text("XSIM_DSERVER_FATAL " + "x" * 60_000)
+            self.assertLess(len("".join(report(Path(tmp)))), 17_000)
 
     def test_programs_stopped_for_lack_of_memory_are_logged_once(self) -> None:
         readiness = in_container_boot_readiness

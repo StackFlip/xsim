@@ -197,6 +197,18 @@ def server_ended(server: int | None) -> bool:
     return server is not None and bool(select.select([server], [], [], 0)[0])
 
 
+def report_server_end(prefix: Path) -> None:
+    """Say why the server ended in the container's log, which outlives a deleted simulator."""
+    print("[xsim-boot] darlingserver ended unexpectedly; see dserver.log", file=sys.stderr)
+    with contextlib.suppress(OSError), (prefix / "private/var/log/dserver.log").open("rb") as log:
+        log.seek(max(0, log.seek(0, os.SEEK_END) - 65_536))
+        text = log.read()
+        if (start := text.find(b"XSIM_DSERVER_")) >= 0:
+            for line in text[start : start + 16_384].decode(errors="replace").splitlines():
+                print(f"[xsim-boot] {line}", file=sys.stderr)
+    sys.stderr.flush()
+
+
 def read_cgroup_memory_limit_bytes() -> int | None:
     with contextlib.suppress(OSError):
         raw = Path("/sys/fs/cgroup/memory.max").read_text().strip()

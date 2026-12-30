@@ -1449,7 +1449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     pass
             if _readiness.server_ended(server):
                 # Nothing of the guest is left. End the container, so that the device shows as shut down.
-                print("[xsim-boot] darlingserver ended unexpectedly; see dserver.log", file=sys.stderr, flush=True)
+                _readiness.report_server_end(prefix)
                 return 1
             with contextlib.suppress(subprocess.TimeoutExpired):
                 run_darling(prefix, "shutdown", check=False, timeout=1.8)
