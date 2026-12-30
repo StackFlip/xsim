@@ -1492,6 +1492,42 @@ fn retry_offline(
 
 const PASTA_OPTION: &str = "--network=pasta:";
 
+/// Start an isolated simulator without IPv6 when the computer has no route for it. The network
+/// that forwards the computer's loopback ports keeps it: servers may listen on `::1` only.
+fn match_ipv6_of_computer(network: ContainerNetworkMode, argv: &mut [String]) {
+    if network == ContainerNetworkMode::PastaIsolated
+        && fs::read_to_string("/proc/net/ipv6_route").is_ok_and(|routes| !routes_ipv6(&routes))
+    {
+        leave_out_ipv6(argv);
+    }
+}
+
+/// Whether the computer has an IPv6 route to other networks, from the text of
+/// `/proc/net/ipv6_route`. Link-local routes and those of the loopback interface do not count.
+fn routes_ipv6(routes: &str) -> bool {
+    routes.lines().any(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(to), Some(length)) = (fields.next(), fields.next()) else {
+            return false;
+        };
+        let default_route = length == "00";
+        let global = to.starts_with(['2', '3']);
+        (default_route || global)
+            && fields
+                .next_back()
+                .is_some_and(|interface| interface != "lo")
+    })
+}
+
+/// `pasta` gives the container an IPv6 default route even when the computer has none. Apps then
+/// believe in an IPv6 address that reaches nobody: Safari offers it to `WebRTC` connections in
+/// place of the IPv4 one. The loopback address `::1` stays.
+fn leave_out_ipv6(argv: &mut [String]) {
+    if let Some(option) = argv.iter_mut().find(|arg| arg.starts_with(PASTA_OPTION)) {
+        option.push_str(",-4");
+    }
+}
+
 /// The network of a simulator that starts while the computer has none.
 struct OfflineNetwork {
     option: &'static str,
@@ -3243,6 +3279,7 @@ fn build_detached_run_argv_with_options(
     let (binary, mut argv) = launch
         .to_detached_run_argv_with_options(&opts)
         .map_err(|e| format!("container spec error: {e}"))?;
+    match_ipv6_of_computer(opts.isolation.network, &mut argv);
     insert_run_env_arg(&mut argv, "XSIM_HOST_MDNS", "1")?;
     if host_ports_need_socket_bridge(opts.isolation.network) {
         let ports = parse_allow_host_ports_env(env_vars)?;
@@ -4723,6 +4760,34 @@ esac
         assert_eq!(start("--network=host", "image")?, (true, 1, 0));
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn ipv6_is_left_out_without_a_route_to_other_networks() {
+        let line = |to: &str, length: &str, interface: &str| {
+            let none = "0".repeat(32);
+            format!("{to:0<32} {length} {none} 00 {none} 00000400 1 0 00000003 {interface}\n")
+        };
+        let local = [
+            line("fe80", "40", "wlo1"),
+            line("ff", "08", "wlo1"),
+            line("", "00", "lo"),
+            line("20010db8", "80", "lo"),
+        ]
+        .concat();
+        assert!(!routes_ipv6(""));
+        assert!(!routes_ipv6("damaged\n\n00"));
+        assert!(!routes_ipv6(&local));
+        for (to, length) in [("", "00"), ("2", "03"), ("20010db8", "40")] {
+            assert!(routes_ipv6(&(local.clone() + &line(to, length, "wlo1"))));
+        }
+
+        let mut argv = ["run", "--network=pasta:-T,none", "image"].map(String::from);
+        leave_out_ipv6(&mut argv);
+        assert_eq!(argv, ["run", "--network=pasta:-T,none,-4", "image"]);
+        let mut other = ["run", "--network=slirp4netns", "image"].map(String::from);
+        leave_out_ipv6(&mut other);
+        assert_eq!(other, ["run", "--network=slirp4netns", "image"]);
     }
 
     #[test]

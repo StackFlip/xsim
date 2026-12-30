@@ -9,7 +9,7 @@ use metal2vulkan_runtime::{
 
 use super::bindings::{
     for_each_buffer_binding, for_each_sampler_binding, for_each_sampler_lod_binding,
-    for_each_texture_binding, lookup_opt_sampler,
+    for_each_texture_binding, lookup_opt_sampler, use_resources,
 };
 use super::{
     ActiveEncoder, ActiveRenderEncoder, ExecutionReport, lookup_buffer, lookup_fence,
@@ -302,6 +302,9 @@ pub(super) fn execute_block(
             vis_buf_ref,
             vis_enabled: false,
             vis_written: false,
+            pipeline_ref: None,
+            bound_buffers: [[0; 31]; 2],
+            bound_textures: [[0; 128]; 2],
         })
     };
 
@@ -340,7 +343,7 @@ fn read_scissor_rect(pay: &[u8], off: usize) -> Result<ScissorRect, String> {
 }
 
 fn bind_buffers(
-    enc: &mut RenderCommandEncoder,
+    active: &mut ActiveRenderEncoder,
     proc: &ProcessState,
     stage: ShaderStage,
     cmd_id: u32,
@@ -350,10 +353,12 @@ fn bind_buffers(
     for_each_buffer_binding(cmd_id, pay, |slot, buf_ref, offset| {
         let buf = opt_buffer(proc, buf_ref, "setBuffers", &mut report.gpu_touched_buffers)?;
         match stage {
-            ShaderStage::Vertex => enc.set_vertex_buffer(buf, offset, slot),
-            ShaderStage::Fragment => enc.set_fragment_buffer(buf, offset, slot),
+            ShaderStage::Vertex => active.enc.set_vertex_buffer(buf, offset, slot),
+            ShaderStage::Fragment => active.enc.set_fragment_buffer(buf, offset, slot),
         }
-        .map_err(|e| format!("cmd {cmd_id} slot {slot}: {e}"))
+        .map_err(|e| format!("cmd {cmd_id} slot {slot}: {e}"))?;
+        remember_binding(&mut active.bound_buffers, stage, slot, buf_ref);
+        Ok(())
     })
 }
 
@@ -419,7 +424,7 @@ fn bind_single_sampler_lod(
 }
 
 fn bind_textures(
-    enc: &mut RenderCommandEncoder,
+    active: &mut ActiveRenderEncoder,
     proc: &ProcessState,
     stage: ShaderStage,
     cmd_id: u32,
@@ -434,10 +439,12 @@ fn bind_textures(
             &mut report.gpu_touched_textures,
         )?;
         match stage {
-            ShaderStage::Vertex => enc.set_vertex_texture(tex, slot),
-            ShaderStage::Fragment => enc.set_fragment_texture(tex, slot),
+            ShaderStage::Vertex => active.enc.set_vertex_texture(tex, slot),
+            ShaderStage::Fragment => active.enc.set_fragment_texture(tex, slot),
         }
-        .map_err(|e| format!("cmd {cmd_id} slot {slot}: {e}"))
+        .map_err(|e| format!("cmd {cmd_id} slot {slot}: {e}"))?;
+        remember_binding(&mut active.bound_textures, stage, slot, tex_ref);
+        Ok(())
     })
 }
 
@@ -483,6 +490,65 @@ fn exec_draw_indexed(
     .map_err(|e| format!("cmd {cmd_id} draw_indexed_primitives failed: {e}"))
 }
 
+fn remember_binding<const SLOTS: usize>(
+    bound: &mut [[u32; SLOTS]; 2],
+    stage: ShaderStage,
+    slot: u32,
+    resource_ref: u32,
+) {
+    let [vertex, fragment] = bound;
+    let slots = match stage {
+        ShaderStage::Vertex => vertex,
+        ShaderStage::Fragment => fragment,
+    };
+    if let Some(entry) = slots.get_mut(slot as usize) {
+        *entry = resource_ref;
+    }
+}
+
+/// Adds the references bound to the `written` slots of each stage, each once, to `refs`.
+fn push_written<const SLOTS: usize>(
+    written: &[Vec<u32>; 2],
+    bound: &[[u32; SLOTS]; 2],
+    refs: &mut Vec<u32>,
+) {
+    for (slots, bound) in written.iter().zip(bound) {
+        for slot in slots {
+            if let Some(&resource_ref) = bound.get(*slot as usize)
+                && resource_ref != 0
+                && refs.last() != Some(&resource_ref)
+            {
+                refs.push(resource_ref);
+            }
+        }
+    }
+}
+
+/// The app reads what a vertex or fragment function wrote, as it does with a kernel's results.
+fn mark_shader_writes(
+    state: &ActiveRenderEncoder,
+    proc: &ProcessState,
+    report: &mut ExecutionReport,
+) {
+    let Some(pipeline) = state
+        .pipeline_ref
+        .and_then(|pipe_ref| proc.render_pipelines.get(&pipe_ref))
+    else {
+        return;
+    };
+    let writes = pipeline.async_pipe.shader_writes();
+    push_written(
+        &writes.buffers,
+        &state.bound_buffers,
+        &mut report.gpu_written_buffers,
+    );
+    push_written(
+        &writes.textures,
+        &state.bound_textures,
+        &mut report.gpu_written_textures,
+    );
+}
+
 fn mark_visibility_written(state: &mut ActiveRenderEncoder, report: &mut ExecutionReport) {
     if state.vis_enabled && !state.vis_written {
         state.vis_written = true;
@@ -508,6 +574,7 @@ fn execute_draw_cmd(
         other => return Err(format!("unexpected render draw cmd {other}")),
     }
     mark_visibility_written(state, report);
+    mark_shader_writes(state, proc, report);
     Ok(())
 }
 
@@ -832,9 +899,7 @@ fn execute_command(
         // `useHeaps:count:stages:`: a count, two bytes of stages, then the heaps.
         27 => validate_u32_list(cmd_id, pay, 6, "heap list").map(|_| ()),
         101..=109 | 115..=124 | 130..=138 => exec_render_state(state, proc, cmd_id, pay, report),
-        110..=114 | 125..=129 | 141 | 142 => {
-            exec_render_bindings(&mut state.enc, proc, cmd_id, pay, report)
-        }
+        110..=114 | 125..=129 | 141 | 142 => exec_render_bindings(state, proc, cmd_id, pay, report),
         other => Err(format!("unsupported render command {other}")),
     }
 }
@@ -857,33 +922,37 @@ fn exec_render_fence(
 }
 
 fn exec_render_bindings(
-    enc: &mut RenderCommandEncoder,
+    state: &mut ActiveRenderEncoder,
     proc: &ProcessState,
     cmd_id: u32,
     pay: &[u8],
     report: &mut ExecutionReport,
 ) -> Result<(), String> {
     match cmd_id {
-        110 => bind_buffers(enc, proc, ShaderStage::Fragment, cmd_id, pay, report),
+        110 => bind_buffers(state, proc, ShaderStage::Fragment, cmd_id, pay, report),
         111 => {
             require_len(pay, 12, cmd_id)?;
-            enc.set_fragment_buffer_offset(u64_le(pay, 4)?, u32_le(pay, 0)?)
+            state
+                .enc
+                .set_fragment_buffer_offset(u64_le(pay, 4)?, u32_le(pay, 0)?)
                 .map_err(|e| format!("cmd 111 set_fragment_buffer_offset failed: {e}"))
         }
-        112 => bind_samplers(enc, proc, ShaderStage::Fragment, cmd_id, pay),
-        113 => bind_samplers_lod(enc, proc, ShaderStage::Fragment, cmd_id, pay),
-        114 => bind_textures(enc, proc, ShaderStage::Fragment, cmd_id, pay, report),
-        125 => bind_buffers(enc, proc, ShaderStage::Vertex, cmd_id, pay, report),
+        112 => bind_samplers(&mut state.enc, proc, ShaderStage::Fragment, cmd_id, pay),
+        113 => bind_samplers_lod(&mut state.enc, proc, ShaderStage::Fragment, cmd_id, pay),
+        114 => bind_textures(state, proc, ShaderStage::Fragment, cmd_id, pay, report),
+        125 => bind_buffers(state, proc, ShaderStage::Vertex, cmd_id, pay, report),
         126 => {
             require_len(pay, 12, cmd_id)?;
-            enc.set_vertex_buffer_offset(u64_le(pay, 4)?, u32_le(pay, 0)?)
+            state
+                .enc
+                .set_vertex_buffer_offset(u64_le(pay, 4)?, u32_le(pay, 0)?)
                 .map_err(|e| format!("cmd 126 set_vertex_buffer_offset failed: {e}"))
         }
-        127 => bind_samplers(enc, proc, ShaderStage::Vertex, cmd_id, pay),
-        128 => bind_samplers_lod(enc, proc, ShaderStage::Vertex, cmd_id, pay),
-        129 => bind_textures(enc, proc, ShaderStage::Vertex, cmd_id, pay, report),
-        141 => bind_single_sampler_lod(enc, proc, ShaderStage::Vertex, cmd_id, pay),
-        142 => bind_single_sampler_lod(enc, proc, ShaderStage::Fragment, cmd_id, pay),
+        127 => bind_samplers(&mut state.enc, proc, ShaderStage::Vertex, cmd_id, pay),
+        128 => bind_samplers_lod(&mut state.enc, proc, ShaderStage::Vertex, cmd_id, pay),
+        129 => bind_textures(state, proc, ShaderStage::Vertex, cmd_id, pay, report),
+        141 => bind_single_sampler_lod(&mut state.enc, proc, ShaderStage::Vertex, cmd_id, pay),
+        142 => bind_single_sampler_lod(&mut state.enc, proc, ShaderStage::Fragment, cmd_id, pay),
         other => Err(format!("unexpected render binding cmd {other}")),
     }
 }
@@ -897,7 +966,7 @@ fn exec_render_state(
 ) -> Result<(), String> {
     match cmd_id {
         101..=106 => exec_render_state_low(&mut state.enc, proc, cmd_id, pay),
-        107..=116 => exec_render_state_mid(&mut state.enc, proc, cmd_id, pay),
+        107..=116 => exec_render_state_mid(state, proc, cmd_id, pay),
         117..=124 => exec_render_state_ext_geom(&mut state.enc, proc, cmd_id, pay, report),
         _ => exec_render_state_ext_view(state, proc, cmd_id, pay, report),
     }
@@ -952,11 +1021,12 @@ fn exec_render_state_low(
 }
 
 fn exec_render_state_mid(
-    enc: &mut RenderCommandEncoder,
+    state: &mut ActiveRenderEncoder,
     proc: &ProcessState,
     cmd_id: u32,
     pay: &[u8],
 ) -> Result<(), String> {
+    let enc = &mut state.enc;
     match cmd_id {
         107 => {
             require_len(pay, 8, cmd_id)?;
@@ -995,9 +1065,11 @@ fn exec_render_state_mid(
                 .render_pipelines
                 .get(&pipe_ref)
                 .ok_or_else(|| format!("cmd 116: unknown renderPipeline ref {pipe_ref}"))?;
-            let state = rp.async_pipe.wait_state()?;
-            enc.set_render_pipeline_state(&state)
-                .map_err(|e| format!("cmd 116 set_render_pipeline_state failed: {e}"))
+            let pipeline = rp.async_pipe.wait_state()?;
+            enc.set_render_pipeline_state(&pipeline)
+                .map_err(|e| format!("cmd 116 set_render_pipeline_state failed: {e}"))?;
+            state.pipeline_ref = Some(pipe_ref);
+            Ok(())
         }
         other => Err(format!("unsupported render state command {other}")),
     }
@@ -1068,27 +1140,6 @@ fn exec_render_state_ext_geom(
     }
 }
 
-fn mark_render_used_buffers(
-    proc: &ProcessState,
-    cmd_id: u32,
-    pay: &[u8],
-    report: &mut ExecutionReport,
-) -> Result<(), String> {
-    let count = validate_u32_list(cmd_id, pay, 8, "resource list")?;
-    for i in 0..count {
-        let res_ref = u32_le(pay, 8 + i * 4)?;
-        if res_ref == 0 {
-            continue;
-        }
-        if proc.buffers.contains_key(&res_ref) {
-            report.gpu_touched_buffers.push(res_ref);
-        } else if proc.textures.contains_key(&res_ref) {
-            report.gpu_touched_textures.push(res_ref);
-        }
-    }
-    Ok(())
-}
-
 fn exec_render_state_ext_view(
     state: &mut ActiveRenderEncoder,
     proc: &ProcessState,
@@ -1137,7 +1188,9 @@ fn exec_render_state_ext_view(
             .memory_barrier()
             .map_err(|e| format!("cmd 133 memory_barrier failed: {e}")),
         134 => validate_u32_list(cmd_id, pay, 4, "heap list").map(|_| ()),
-        135 | 137 => mark_render_used_buffers(proc, cmd_id, pay, report),
+        135 | 137 => use_resources(proc, cmd_id, pay, report, |resource, usage| {
+            state.enc.use_resource(resource, usage)
+        }),
         136 => {
             require_len(pay, 4, cmd_id)?;
             state.enc.set_line_width(f32_le(pay, 0)?);
@@ -1149,5 +1202,37 @@ fn exec_render_state_ext_view(
             Ok(())
         }
         other => Err(format!("unsupported render state command {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draws_report_what_their_shaders_write() {
+        let mut bound = [[0u32; 31]; 2];
+        remember_binding(&mut bound, ShaderStage::Vertex, 30, 7);
+        remember_binding(&mut bound, ShaderStage::Fragment, 30, 8);
+        remember_binding(&mut bound, ShaderStage::Fragment, 1, 9);
+        remember_binding(&mut bound, ShaderStage::Fragment, 31, 10); // no such slot
+
+        let mut refs = Vec::new();
+        push_written(&[Vec::new(), Vec::new()], &bound, &mut refs);
+        assert!(
+            refs.is_empty(),
+            "a pipeline that writes nothing reports nothing"
+        );
+        // Slot 2 has nothing bound.
+        push_written(&[vec![30], vec![1, 2]], &bound, &mut refs);
+        assert_eq!(refs, vec![7, 9]);
+
+        remember_binding(&mut bound, ShaderStage::Vertex, 30, 0);
+        push_written(&[vec![30], vec![1]], &bound, &mut refs);
+        assert_eq!(
+            refs,
+            vec![7, 9],
+            "an unbound slot and a repeated draw add nothing"
+        );
     }
 }

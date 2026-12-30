@@ -2729,6 +2729,89 @@ static void handle_heap_command(struct Peer *peer, uint64_t seq, const unsigned 
     xpc_dictionary_set_data(reply, "replyData", values, count * sizeof(values[0]));
 }
 
+/* The operations of argument buffers, by the length of their command. */
+static int is_argument_command(uint32_t cmd_op, size_t cmd_len)
+{
+    switch (cmd_op) {
+    case 16u: return cmd_len >= 20u; /* new layout, from a description */
+    case 17u: return cmd_len >= 16u; /* new encoder of a layout */
+    case 19u: return cmd_len >= 44u; /* set the argument buffer or arguments */
+    case 35u: return cmd_len >= 24u; /* the place of a constant */
+    case 38u: return cmd_len >= 12u; /* GPU address of a buffer */
+    case 39u: return cmd_len >= 16u; /* resource ID of a sampler */
+    default: return 0;
+    }
+}
+
+static void handle_argument_command(struct Peer *peer, uint64_t seq, const unsigned char *cmd,
+                                    size_t cmd_len, xpc_object_t reply)
+{
+    uint32_t cmd_op = read_u32_le(cmd);
+    int new_object = cmd_op == 16u || cmd_op == 17u;
+    uint32_t op = XSIM_MVH_OP_GPU_RESOURCE_ID;
+    uint64_t arg0 = read_u32_le(cmd + 8), arg1 = 0, arg2 = 0;
+    const unsigned char *payload = 0;
+    size_t payload_len = 0;
+    switch (cmd_op) {
+    case 16u:
+        op = XSIM_MVH_OP_NEW_ARGUMENT_LAYOUT;
+        arg0 = 0;
+        payload = cmd + 20;
+        payload_len = read_u32_le(cmd + 12);
+        /* Too short a description is refused by the reader. */
+        if (payload_len > cmd_len - 20u) payload_len = cmd_len - 20u;
+        break;
+    case 17u: op = XSIM_MVH_OP_NEW_ARGUMENT_ENCODER; arg0 = read_u32_le(cmd + 12); break;
+    case 19u:
+        op = XSIM_MVH_OP_SET_ARGUMENTS;
+        payload = cmd + 12;
+        payload_len = cmd_len - 12u;
+        break;
+    case 35u:
+        op = XSIM_MVH_OP_CONSTANT_DATA_OFFSET;
+        arg1 = read_u32_le(cmd + 12);
+        arg2 = read_u64_le(cmd + 16);
+        break;
+    case 38u: op = XSIM_MVH_OP_GPU_ADDRESS; break;
+    default: break;
+    }
+    struct XsimMvhResp resp = {0};
+    char err_buf[256];
+    size_t err_len = 0;
+    int rc = vulkan_rpc_peer(peer, op, peer->process_ref, arg0, arg1, arg2,
+                             payload ? XSIM_MVH_FLAG_INLINE_BYTES : 0, -1, payload, payload_len,
+                             &resp, err_buf, sizeof(err_buf) - 1, &err_len);
+    if (rc != 0 || resp.status != 0) {
+        err_buf[err_len] = 0;
+        const char *emsg = err_len ? err_buf : "argument command failed";
+        if (new_object) {
+            set_new_object_error_reply_data(reply, emsg);
+        } else {
+            /* The app reads the value without looking at the error first. */
+            static const uint64_t nothing;
+            xpc_dictionary_set_string(reply, "error", emsg);
+            xpc_dictionary_set_data(reply, "replyData", &nothing, sizeof(nothing));
+        }
+        printf("metal-sim-server reply seq=%llu messageType=12 op=%u error=\"%s\" rc=%d status=%u\n",
+               (unsigned long long)seq, (unsigned)cmd_op, emsg, rc, (unsigned)resp.status);
+        return;
+    }
+    if (cmd_op == 16u) {
+        set_new_object_ref_reply_data(reply, 1, (uint32_t)resp.value0);
+    } else if (cmd_op == 17u) {
+        /* The ref, then the alignment in 16 bits and the length in 32, without padding. */
+        unsigned char made[16] = {0};
+        uint32_t ref = (uint32_t)resp.value0, length = (uint32_t)resp.value1;
+        uint16_t alignment = (uint16_t)(resp.value1 >> 32);
+        memcpy(made, &ref, sizeof(ref));
+        memcpy(made + 8, &alignment, sizeof(alignment));
+        memcpy(made + 10, &length, sizeof(length));
+        xpc_dictionary_set_data(reply, "replyData", made, sizeof(made));
+    } else if (cmd_op != 19u) {
+        xpc_dictionary_set_data(reply, "replyData", &resp.value0, sizeof(resp.value0));
+    }
+}
+
 /* Operations 28 (new), 29 (notify at a value) and 30 (set the value) on events. */
 static void handle_event_command(struct Peer *peer, uint64_t seq, const unsigned char *cmd,
                                  size_t cmd_len, xpc_object_t reply)
@@ -3023,6 +3106,10 @@ static void handle_vulkan_dispatch(struct Peer *peer, uint64_t seq,
         handle_heap_command(peer, seq, cmd_ptr, cmd_op, reply);
         return;
     }
+    if (cmd_ptr && is_argument_command(cmd_op, cmd_len)) {
+        handle_argument_command(peer, seq, cmd_ptr, cmd_len, reply);
+        return;
+    }
     if (cmd_ptr && cmd_len >= 12 && (cmd_op == 33u || cmd_op == 34u)) {
         uint32_t raw_pf = 0;
         memcpy(&raw_pf, (const unsigned char *)cmd_ptr + 8, 4);
@@ -3094,8 +3181,18 @@ static size_t compute_segment_send_len(const unsigned char *seg_ptr, size_t seg_
     return seg_len;
 }
 
+/* When a command buffer arrived here and when it went on to the host, in microseconds of host time. */
+struct CommandBufferTimes {
+    uint64_t arrived;
+    uint64_t submitted;
+};
+
+/* Message 100 tells that a command buffer is scheduled and carries its kernel times, message 101
+ * that it is completed and carries its GPU times. The app reads seconds of host time. The GPU times
+ * are those this server sees: they include the way to the host and back. */
 static int send_command_buffer_status_msg(xpc_connection_t conn, uint64_t msg_type,
-                                          uint64_t cmd_buf_ref, uint64_t status, uint64_t error)
+                                          uint64_t cmd_buf_ref, uint64_t status, uint64_t error,
+                                          struct CommandBufferTimes times)
 {
     xpc_object_t msg = xpc_dictionary_create(0, 0, 0);
     if (!msg) return 0;
@@ -3103,6 +3200,11 @@ static int send_command_buffer_status_msg(xpc_connection_t conn, uint64_t msg_ty
     xpc_dictionary_set_uint64(msg, "commandBufferRef", cmd_buf_ref);
     xpc_dictionary_set_uint64(msg, "status", status);
     xpc_dictionary_set_uint64(msg, "error", error);
+    int completed = msg_type == 101u;
+    uint64_t start = completed ? times.submitted : times.arrived;
+    uint64_t end = completed ? xsim_now_mono_us() : times.submitted;
+    xpc_dictionary_set_double(msg, "startTime", (double)start / 1e6);
+    xpc_dictionary_set_double(msg, "endTime", (double)end / 1e6);
     xpc_connection_send_message(conn, msg);
     xpc_release(msg);
     return 1;
@@ -3324,6 +3426,7 @@ struct AsyncWritebackJob {
     uint64_t cmd_buf_ref;
     uint64_t cb_status;
     uint64_t cb_error;
+    struct CommandBufferTimes times;
     int client_pid;
     int send_100;
     int counted_wb;
@@ -3412,7 +3515,7 @@ static void run_async_writeback(void *ctx)
     uint64_t t_wb_0 = g_frame_trace ? xsim_now_mono_us() : 0;
     size_t bytes_out = 0;
     if (job->send_100) {
-        send_command_buffer_status_msg(job->conn, 100u, job->cmd_buf_ref, 3u, 0u);
+        send_command_buffer_status_msg(job->conn, 100u, job->cmd_buf_ref, 3u, 0u, job->times);
     }
     for (size_t k = 0; k < job->count; ++k) {
         sync_tracked_buffer_out(0, job->lane, 1, job->seq, job->process_ref,
@@ -3420,7 +3523,7 @@ static void run_async_writeback(void *ctx)
     }
     uint64_t t_st_0 = g_frame_trace ? xsim_now_mono_us() : 0;
     send_command_buffer_status_msg(job->conn, 101u, job->cmd_buf_ref,
-                                   job->cb_status, job->cb_error);
+                                   job->cb_status, job->cb_error, job->times);
     if (g_frame_trace && job->count > 0u) {
         uint64_t t_end = xsim_now_mono_us();
         uint64_t wb_us = xsim_us_diff(t_wb_0, t_st_0);
@@ -3469,6 +3572,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
 
     uint64_t cmd_queue = xpc_dictionary_get_uint64(event, "commandQueue");
     uint64_t cmd_buf_ref = xpc_dictionary_get_uint64(event, "commandBufferRef");
+    struct CommandBufferTimes times = {xsim_now_mono_us(), 0};
     xpc_object_t segments = xpc_dictionary_get_value(event, "segments");
     size_t seg_count = segments ? xpc_array_get_count(segments) : 0;
 
@@ -3927,6 +4031,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
     unsigned char out_pay[4096];
     size_t out_len = 0;
     int vulkan_rc = -1;
+    times.submitted = xsim_now_mono_us();
     if (pack_ok) {
         uint32_t submit_flags = XSIM_MVH_FLAG_ASYNC_SHMEM_WRITEBACK |
                                 (total_pack_len ? XSIM_MVH_FLAG_INLINE_BYTES : 0u);
@@ -4177,6 +4282,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
             job->cmd_buf_ref = cmd_buf_ref;
             job->cb_status = cb_status;
             job->cb_error = cb_error;
+            job->times = times;
             job->client_pid = peer->client_pid;
             job->count = wb_count;
             if (wb_count > 0u) {
@@ -4185,7 +4291,7 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
                 job->counted_wb = has_cpu_wb ? 1 : 0;
                 uint64_t t_st_0 = g_frame_trace ? xsim_now_mono_us() : 0;
                 int ok100 = send_command_buffer_status_msg(target_peer->connection, 100u,
-                                                           cmd_buf_ref, 3u, 0u);
+                                                           cmd_buf_ref, 3u, 0u, times);
                 if (g_frame_trace) {
                     status_us = xsim_us_diff(t_st_0, xsim_now_mono_us());
                 }
@@ -4248,8 +4354,10 @@ static void handle_vulkan_submit_command_buffer(struct Peer *peer, uint64_t seq,
         }
         uint64_t t_st_0 = g_frame_trace ? xsim_now_mono_us() : 0;
         if (sent_100_101) {
-            int ok100 = send_command_buffer_status_msg(target_peer->connection, 100u, cmd_buf_ref, 3u, 0u);
-            int ok101 = send_command_buffer_status_msg(target_peer->connection, 101u, cmd_buf_ref, cb_status, cb_error);
+            int ok100 = send_command_buffer_status_msg(target_peer->connection, 100u, cmd_buf_ref,
+                                                       3u, 0u, times);
+            int ok101 = send_command_buffer_status_msg(target_peer->connection, 101u, cmd_buf_ref,
+                                                       cb_status, cb_error, times);
             sent_100_101 = (ok100 && ok101) ? 1 : 0;
         }
         if (g_frame_trace) {
@@ -4388,6 +4496,14 @@ static int is_event_request(xpc_object_t event)
     return cmd && cmd_len >= 12u && read_u32_le(cmd) == 29u;
 }
 
+/* An app that misses an answer fails later and elsewhere, so name each unknown message once. */
+static int first_unknown_message(uint64_t msg_type)
+{
+    static uint64_t seen;
+    uint64_t bit = 1ULL << (msg_type & 63u);
+    return !(__atomic_fetch_or(&seen, bit, __ATOMIC_RELAXED) & bit);
+}
+
 static void handle_peer_event(struct Peer *peer, xpc_object_t event)
 {
     uint64_t seq = __atomic_add_fetch(&next_message_seq, 1ULL, __ATOMIC_RELAXED);
@@ -4475,7 +4591,7 @@ static void handle_peer_event(struct Peer *peer, xpc_object_t event)
             xpc_dictionary_set_string(reply, "error", "Unsupported in Step 3b Vulkan host");
             printf("metal-sim-server reply seq=%llu messageType=%llu unsupported_error_set=1\n",
                    (unsigned long long)seq, (unsigned long long)msg_type);
-        } else if (!g_fast_mode) {
+        } else if (!g_fast_mode || first_unknown_message(msg_type)) {
             printf("metal-sim-server reply seq=%llu messageType=%llu minimal_empty_reply=1\n",
                    (unsigned long long)seq, (unsigned long long)msg_type);
         }

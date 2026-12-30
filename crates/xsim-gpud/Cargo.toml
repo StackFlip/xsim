@@ -14,8 +14,8 @@ path = "src/bin/xsim-gpud.rs"
 [dependencies]
 ash = { version = "0.38", default-features = false, features = ["std"] }
 libc = "=0.2.191"
-metal2vulkan = { git = "https://github.com/steelbrain/metal2vulkan.git", rev = "d8735b75f08b42544c610bf86999dafd00c3c54d" }
-metal2vulkan-runtime = { git = "https://github.com/steelbrain/metal2vulkan.git", rev = "d8735b75f08b42544c610bf86999dafd00c3c54d" }
+metal2vulkan = { git = "https://github.com/steelbrain/metal2vulkan.git", rev = "036d836906fa7a4669e1c35135c76b3c6ad47a84" }
+metal2vulkan-runtime = { git = "https://github.com/steelbrain/metal2vulkan.git", rev = "036d836906fa7a4669e1c35135c76b3c6ad47a84" }
 serde.workspace = true
 
 [lints]

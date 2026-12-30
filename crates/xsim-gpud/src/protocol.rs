@@ -50,6 +50,19 @@ pub const OP_HEAP_USAGE: u32 = 35;
 /// In heap `arg0`, the texture in the payload, or without one a buffer of `arg1` bytes and options `arg2`.
 pub const OP_NEW_IN_HEAP: u32 = 36;
 pub const OP_MAKE_ALIASABLE: u32 = 37;
+/// Keeps the layout of an argument buffer that the payload describes.
+pub const OP_NEW_ARGUMENT_LAYOUT: u32 = 38;
+/// An argument encoder of layout `arg0`: its ref, and its encoded length with the alignment in the
+/// upper half.
+pub const OP_NEW_ARGUMENT_ENCODER: u32 = 39;
+/// The argument buffer or arguments in the payload, for argument encoder `arg0`.
+pub const OP_SET_ARGUMENTS: u32 = 40;
+/// Where in argument buffer `arg1` of argument encoder `arg0` the constant with index `arg2` is.
+pub const OP_CONSTANT_DATA_OFFSET: u32 = 41;
+/// `gpuAddress` of buffer `arg0`.
+pub const OP_GPU_ADDRESS: u32 = 42;
+/// `gpuResourceID` of texture or sampler `arg0`.
+pub const OP_GPU_RESOURCE_ID: u32 = 43;
 
 pub const WRITTEN_LAZY_GPU_BIT: u32 = 0x8000_0000;
 pub const WRITTEN_SHMEM_BUF_BIT: u32 = 0x4000_0000;

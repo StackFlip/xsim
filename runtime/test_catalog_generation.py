@@ -73,6 +73,22 @@ class GenerationTests(unittest.TestCase):
         ):
             prepare_worker.build_shared_cache(Path(tmp), Path(tmp))
 
+    def test_the_loader_of_the_image_translates_the_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            loader = Path(tmp) / "usr/libexec/darling/mldr"
+            loader.parent.mkdir(parents=True)
+            with (
+                mock.patch.object(prepare_worker, "DARLING", Path(tmp)),
+                mock.patch.object(prepare_worker, "TRANSLATIONS_FREE_GIB", 1),
+            ):
+                for code in (0, 3):
+                    loader.write_text(f'#!/bin/sh\necho "$*" >"{tmp}/args"\nexit {code}\n')
+                    loader.chmod(0o755)
+                    refused = self.assertRaisesRegex(SystemExit, "exit code 3") if code else contextlib.nullcontext()
+                    with refused:
+                        prepare_worker.translate_shared_cache(Path(tmp))
+                    self.assertEqual((Path(tmp) / "args").read_text(), f"--translate-arm64-shared-cache {tmp}\n")
+
     def test_writable_runtime_refused_before_publication(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
