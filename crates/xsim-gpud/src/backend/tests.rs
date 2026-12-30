@@ -2706,7 +2706,7 @@ fn live_lavapipe_renames_read_only_dirty_buffer_and_stalls_written_buffer() {
             queue_ref,
             vec![readonly_buf, written_buf],
             vec![written_buf],
-            true,
+            false,
         );
         let shmem = proc
             .buffers
@@ -2725,6 +2725,8 @@ fn live_lavapipe_renames_read_only_dirty_buffer_and_stalls_written_buffer() {
         let front = proc.in_flight.front().expect("front");
         assert_eq!(front.deferred_buffers.len(), 1);
         assert!(!front.touched_buffers.contains(&readonly_buf));
+        // Committed only now: the GPU could finish an empty buffer before the submission looks for it.
+        front.cb.commit().expect("commit");
         VulkanHost::drain_cbs(std::slice::from_ref(&front.cb)).expect("wait");
         let mut reaped = DeferredReleases::default();
         proc.reap_completed_into(&mut reaped).expect("reap");
@@ -3654,7 +3656,7 @@ fn live_lavapipe_keeps_the_memory_of_a_buffer_with_a_known_address() {
     let address = host.gpu_address(pref, buffer).expect("address");
     {
         let proc = &mut *handle.lock().unwrap();
-        push_test_in_flight_buffers(proc, queue_ref, vec![buffer], vec![], true);
+        push_test_in_flight_buffers(proc, queue_ref, vec![buffer], vec![], false);
         let hosted = proc.buffers.get_mut(&buffer).expect("hosted");
         hosted.guest_shmem.as_mut().expect("shmem").as_mut_slice()[0] = 99;
     }
@@ -3664,5 +3666,7 @@ fn live_lavapipe_keeps_the_memory_of_a_buffer_with_a_known_address() {
     // It waits for the earlier work instead of moving the buffer.
     assert_eq!(submit.pending_cbs.len(), 1);
     assert_eq!(host.gpu_address(pref, buffer), Ok(address));
+    // Committed only now: the GPU could finish an empty buffer before the submission looks for it.
+    submit.pending_cbs[0].commit().expect("commit");
     VulkanHost::drain_cbs(&submit.pending_cbs).expect("wait");
 }
