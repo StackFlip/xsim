@@ -275,7 +275,7 @@ fn stream(
 }
 
 /// The signal that ended the program, from the wait status that the launcher prints.
-fn ending_signal(launcher_stdout: &str) -> Option<i32> {
+pub(crate) fn ending_signal(launcher_stdout: &str) -> Option<i32> {
     let (_, status) = launcher_stdout.rsplit_once(" wait_status=")?;
     let status: i32 = status.split_whitespace().next()?.parse().ok()?;
     (status > 0 && status & 0x7f != 0).then_some(status & 0x7f)

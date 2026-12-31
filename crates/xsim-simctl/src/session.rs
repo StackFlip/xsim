@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -3879,7 +3879,14 @@ pub fn spawn_in_device_with_env(
     let exit_code = output.status.code().unwrap_or(1);
     let diag = String::from_utf8_lossy(&output.stdout).into_owned();
     let exec_stderr = String::from_utf8_lossy(&output.stderr);
-    let child_stderr = merge_launcher_diag(exit_code, &diag, &child_stderr);
+    let mut child_stderr = merge_launcher_diag(exit_code, &diag, &child_stderr);
+    if let Some(record) = crash_record(&record.session_dir.join("dserver.log"), &diag) {
+        if !child_stderr.is_empty() && !child_stderr.ends_with('\n') {
+            child_stderr.push('\n');
+        }
+        child_stderr.push_str(&record);
+        child_stderr.push('\n');
+    }
     record_spawn_fault_if_any(
         &logs_host,
         binary,
@@ -3890,6 +3897,32 @@ pub fn spawn_in_device_with_env(
     );
     Ok((exit_code, child_stdout, child_stderr))
 }
+
+/// Where the program crashed, as Darling's server recorded it, when `diag` says that a signal ended it.
+fn crash_record(server_log: &Path, diag: &str) -> Option<String> {
+    crate::spawn::ending_signal(diag)?;
+    let (_, pid) = diag.rsplit_once(" actual_child_pid=")?;
+    let pid: u32 = pid.split_whitespace().next()?.parse().ok()?;
+    let mut log = File::open(server_log).ok()?;
+    let from = log
+        .metadata()
+        .ok()?
+        .len()
+        .saturating_sub(CRASH_RECORD_LOG_TAIL);
+    log.seek(SeekFrom::Start(from)).ok()?;
+    let mut tail = Vec::new();
+    log.take(CRASH_RECORD_LOG_TAIL)
+        .read_to_end(&mut tail)
+        .ok()?;
+    let program = format!("({pid}) tid=");
+    String::from_utf8_lossy(&tail)
+        .lines()
+        .rfind(|line| line.contains("XSIM_FATAL_SIGNAL pid=") && line.contains(&program))
+        .map(str::to_owned)
+}
+
+/// How much of the end of the server's log is searched for the record of a crash that just happened.
+const CRASH_RECORD_LOG_TAIL: u64 = 1024 * 1024;
 
 fn read_lossy(path: &Path) -> String {
     fs::read(path).map_or_else(
@@ -6780,6 +6813,38 @@ esac
 
         fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn crash_record_is_the_last_one_of_the_program_that_a_signal_ended() {
+        let log = PathBuf::from(format!("/tmp/xsim-crash-record-{}.log", now_nanos()));
+        let ended = |status: i32| {
+            format!(
+                "launch_sim_spawn result=0 actual_child_pid=5586\nlaunch_sim_waitpid result=0 actual_child_pid=5586 wait_status={status}\n"
+            )
+        };
+        assert_eq!(crash_record(&log, &ended(11)), None);
+        fs::write(
+            &log,
+            "XSIM_FATAL_SIGNAL pid=90(5586) tid=90(5586) bsd=5 map=old\n\
+             XSIM_FATAL_SIGNAL pid=91(5586) tid=92(5587) bsd=11 map=mldr+0x10\n\
+             XSIM_FATAL_SIGNAL pid=93(6000) tid=93(5586) bsd=11 map=other\n\
+             Unimplemented syscall (5586) tid=1\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crash_record(&log, &ended(11)).as_deref(),
+            Some("XSIM_FATAL_SIGNAL pid=91(5586) tid=92(5587) bsd=11 map=mldr+0x10")
+        );
+        for quiet in [
+            ended(0),
+            ended(256),
+            String::new(),
+            "wait_status=11".to_owned(),
+        ] {
+            assert_eq!(crash_record(&log, &quiet), None, "{quiet}");
+        }
+        fs::remove_file(&log).unwrap();
     }
 
     #[test]
