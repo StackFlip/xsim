@@ -527,7 +527,7 @@ fn pbsync_reads_and_writes_the_clipboard_of_the_computer() {
     assert!(String::from_utf8_lossy(&none.stderr).contains("wl-clipboard"));
 
     let tool = tools.join("xclip");
-    let script = "#!/bin/sh\ncase $1 in\n -o) printf 'Grüße\\n';;\n -i) /bin/cat >\"$CLIPBOARD/written\";;\nesac\n";
+    let script = "#!/bin/sh\ncase \"$*\" in\n *TARGETS) echo UTF8_STRING;;\n -o*) printf 'Grüße\\n';;\n -i*) /bin/cat >\"$CLIPBOARD/written\";;\nesac\n";
     fs::write(&tool, script).unwrap();
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
     let copied = pbsync(&["-v", "host", "host"]);
@@ -539,6 +539,19 @@ fn pbsync_reads_and_writes_the_clipboard_of_the_computer() {
         "Grüße\n"
     );
     assert_ne!(pbsync(&["host", "booted"]).status.code(), Some(0));
+
+    // A picture, as a browser offers it. Its bytes are not UTF-8.
+    let script = "#!/bin/sh\ncase \"$*\" in\n *TARGETS) printf 'text/html\\nimage/png\\n';;\n -o*'-t image/png') printf '\\211PNG\\377';;\n -i*'-t image/png') /bin/cat >\"$CLIPBOARD/written\";;\nesac\n";
+    fs::write(&tool, script).unwrap();
+    let copied = pbsync(&["-v", "host", "host"]);
+    assert_eq!(copied.status.code(), Some(0), "{copied:?}");
+    assert_eq!(copied.stderr, b"public.png\n");
+    assert_eq!(fs::read(tools.join("written")).unwrap(), b"\x89PNG\xff");
+
+    fs::write(&tool, "#!/bin/sh\necho application/x-color\n").unwrap();
+    let neither = pbsync(&["host", "host"]);
+    assert_eq!(neither.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&neither.stderr).contains("neither text nor a picture"));
     fs::remove_dir_all(&tools).unwrap();
 }
 

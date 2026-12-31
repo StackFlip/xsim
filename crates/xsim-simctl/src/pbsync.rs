@@ -1,16 +1,22 @@
 //! `simctl pbsync`: copies the clipboard of one device, or of this computer, to another.
 
-use xsim_runtime::clipboard::ClipboardTool;
+use xsim_runtime::clipboard::{ClipboardKind, ClipboardTool};
 
-use crate::dev_ops::{exec_pbcopy, exec_pbpaste};
+use crate::dev_ops::{exec_pbcopy, exec_pbpaste, with_clipboard_file};
 use crate::execute::{SimctlContext, SimctlOutcome};
-use crate::{EXIT_OK, EXIT_UNSUPPORTED, SimctlCommand, SimctlParseError};
+use crate::{EXIT_OK, EXIT_UNSUPPORTED, EXIT_USAGE, SimctlCommand, SimctlParseError};
 
 /// The name of this computer instead of a device.
 pub(crate) const HOST: &str = "host";
-/// The one kind of content that we copy.
-const TEXT_TYPE: &str = "public.utf8-plain-text";
+/// The types of text in iOS, the preferred one first.
+const TEXT_TYPES: [&str; 4] = [
+    "public.utf8-plain-text",
+    "public.plain-text",
+    "public.text",
+    "public.url",
+];
 const NO_TOOL: &str = "simctl pbsync: this computer has no clipboard tool. Install wl-clipboard (Wayland), xclip or xsel";
+const OLD_RUNTIME: &str = "simctl pbsync: this runtime copies only text. Update it with `xsim setup --pull --refresh-runtimes`";
 
 pub(crate) fn parse(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let mut verbose = false;
@@ -18,7 +24,7 @@ pub(crate) fn parse(args: &[String]) -> Result<SimctlCommand, SimctlParseError> 
     for arg in args {
         match arg.as_str() {
             "-v" => verbose = true,
-            // Asks to hand over large content later. We copy text at once.
+            // Asks to hand over large content later. We copy everything at once.
             "-p" => {}
             place if !place.starts_with('-') && !place.is_empty() && places.len() < 2 => {
                 places.push(place.to_owned());
@@ -51,34 +57,96 @@ pub(crate) fn exec(
     destination: &str,
     verbose: bool,
 ) -> SimctlOutcome {
-    let text = if source == HOST {
-        match host_tool().and_then(|tool| tool.read_text().map_err(|e| host_error(&e))) {
-            Ok(text) => text,
-            Err(out) => return out,
-        }
+    let copied = if source == HOST {
+        host_tool().and_then(|tool| tool.read().map_err(|e| host_error(&e)))
     } else {
-        let read = exec_pbpaste(ctx, source);
-        if read.exit_code != EXIT_OK {
-            return read;
-        }
-        read.stdout
+        read_device(ctx, source)
     };
-    let mut done = if destination == HOST {
-        match host_tool().and_then(|tool| tool.write_text(&text).map_err(|e| host_error(&e))) {
-            Ok(()) => SimctlOutcome::ok_text(String::new()),
-            Err(out) => return out,
+    let done = copied.and_then(|(kind, bytes)| {
+        if destination == HOST {
+            host_tool()?
+                .write(kind, &bytes)
+                .map_err(|e| host_error(&e))?;
+        } else {
+            write_device(ctx, destination, kind, bytes)?;
         }
-    } else {
+        Ok(kind)
+    });
+    match done {
+        Ok(kind) => SimctlOutcome {
+            stderr: if verbose {
+                format!("{}\n", kind.uti())
+            } else {
+                String::new()
+            },
+            ..SimctlOutcome::ok_text(String::new())
+        },
+        Err(out) => out,
+    }
+}
+
+/// What the clipboard of a device holds. An empty one counts as empty text.
+fn read_device(
+    ctx: &SimctlContext,
+    device: &str,
+) -> Result<(ClipboardKind, Vec<u8>), SimctlOutcome> {
+    let read = with_clipboard_file(ctx, device, "pbsync", b"", |file| {
+        let pictures = ClipboardKind::PICTURES.map(ClipboardKind::uti);
+        let types = TEXT_TYPES.into_iter().chain(pictures).map(str::to_owned);
+        ["pb-read".to_owned(), file]
+            .into_iter()
+            .chain(types)
+            .collect()
+    });
+    match read {
+        Ok((printed, bytes)) => {
+            let kind = ClipboardKind::PICTURES
+                .into_iter()
+                .find(|kind| kind.uti() == printed.trim());
+            Ok((kind.unwrap_or(ClipboardKind::Text), bytes))
+        }
+        // A runtime from before `pb-read` knows only text.
+        Err(out) if out.exit_code == EXIT_USAGE => {
+            let text = exec_pbpaste(ctx, device);
+            if text.exit_code == EXIT_OK {
+                Ok((ClipboardKind::Text, text.stdout.into_bytes()))
+            } else {
+                Err(text)
+            }
+        }
+        Err(out) => Err(out),
+    }
+}
+
+fn write_device(
+    ctx: &SimctlContext,
+    device: &str,
+    kind: ClipboardKind,
+    bytes: Vec<u8>,
+) -> Result<(), SimctlOutcome> {
+    if kind == ClipboardKind::Text {
         let with_text = SimctlContext {
-            stdin_bytes: Some(text.into_bytes()),
+            stdin_bytes: Some(bytes),
             ..ctx.clone()
         };
-        exec_pbcopy(&with_text, destination)
-    };
-    if verbose && done.exit_code == EXIT_OK {
-        done.stderr = format!("{TEXT_TYPE}\n");
+        let done = exec_pbcopy(&with_text, device);
+        return if done.exit_code == EXIT_OK {
+            Ok(())
+        } else {
+            Err(done)
+        };
     }
-    done
+    with_clipboard_file(ctx, device, "pbsync", &bytes, |file| {
+        vec!["pb-write".to_owned(), file, kind.uti().to_owned()]
+    })
+    .map(drop)
+    .map_err(|out| {
+        if out.exit_code == EXIT_USAGE {
+            SimctlOutcome::err(EXIT_UNSUPPORTED, OLD_RUNTIME)
+        } else {
+            out
+        }
+    })
 }
 
 fn host_tool() -> Result<ClipboardTool, SimctlOutcome> {

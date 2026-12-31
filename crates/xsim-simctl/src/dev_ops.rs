@@ -73,30 +73,34 @@ pub(crate) fn exec_pbcopy(ctx: &SimctlContext, selector: &str) -> SimctlOutcome 
     if std::str::from_utf8(bytes).is_err() {
         return SimctlOutcome::err(EXIT_USAGE, "simctl pbcopy: stdin must be valid UTF-8");
     }
-    let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
-        Ok(t) => t,
-        Err(out) => return out,
-    };
-    let rt = find_device_runtime(&runtimes, &dev);
-    let Some(appctl) = appctl_darwin_path(rt) else {
-        return SimctlOutcome::err(
-            EXIT_UNSUPPORTED,
-            "simctl pbcopy: in-guest appctl bridge is unavailable",
-        );
-    };
-    let name = format!("stage-pbcopy-{}.txt", nonce_tag());
-    let (host_path, darwin_path) = match stage_log_file(&record, &name, bytes) {
-        Ok(p) => p,
-        Err(err) => return SimctlOutcome::err(1, err),
-    };
-    let args = ["pbcopy".to_owned(), darwin_path];
-    let res = spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new());
-    drop(fs::remove_file(&host_path));
-    match res {
-        Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
-        Ok((code, stdout, stderr)) => appctl_failure_outcome(code, "pbcopy", &stdout, &stderr),
-        Err(err) => SimctlOutcome::err(1, err),
+    match with_clipboard_file(ctx, selector, "pbcopy", bytes, |file| {
+        vec!["pbcopy".to_owned(), file]
+    }) {
+        Ok(_) => SimctlOutcome::ok_text(String::new()),
+        Err(out) => out,
     }
+}
+
+/// Runs a clipboard command of `xsim-appctl` with a file that holds `bytes`. Returns what it printed and what the
+/// file holds afterwards.
+pub(crate) fn with_clipboard_file(
+    ctx: &SimctlContext,
+    selector: &str,
+    label: &str,
+    bytes: &[u8],
+    args: impl FnOnce(String) -> Vec<String>,
+) -> Result<(String, Vec<u8>), SimctlOutcome> {
+    let (dev, record, runtimes) = resolve_booted_session(ctx, selector)?;
+    let session = BootedSession::new(&dev, &record, &runtimes);
+    session.appctl(label)?;
+    let name = format!("stage-pbcopy-{}.txt", nonce_tag());
+    let failed = |err| SimctlOutcome::err(1, err);
+    let (host_path, darwin_path) = stage_log_file(&record, &name, bytes).map_err(failed)?;
+    let printed = session.run(label, &args(darwin_path));
+    let after = fs::read(&host_path)
+        .map_err(|e| failed(format!("read `{}` failed: {e}", host_path.display())));
+    drop(fs::remove_file(&host_path));
+    Ok((printed?, after?))
 }
 
 pub(crate) fn exec_pbpaste(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {

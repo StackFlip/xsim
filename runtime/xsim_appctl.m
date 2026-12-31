@@ -893,9 +893,12 @@ static NSData *read_file_or_stdin(const char *path_or_null) {
     return buf;
 }
 
-static int cmd_pbcopy(const char *path_or_null) {
+#define GENERAL_PASTEBOARD @"com.apple.UIKit.pboard.general"
+
+static int cmd_pbcopy(const char *path_or_null, const char *type) {
     NSData *raw = read_file_or_stdin(path_or_null);
-    if (!raw) {
+    NSString *kind = [NSString stringWithUTF8String:type];
+    if (!raw || !kind) {
         fprintf(stderr, "pbcopy: failed reading input bytes\n");
         return 1;
     }
@@ -910,13 +913,13 @@ static int cmd_pbcopy(const char *path_or_null) {
         return 2;
     }
     id item = ((id(*)(Class, SEL, id, id))objc_msgSend)(
-        itemCls, sel_registerName("itemWithData:type:"), raw, @"public.utf8-plain-text");
+        itemCls, sel_registerName("itemWithData:type:"), raw, kind);
     NSArray *items = item ? @[item] : @[];
     id col = ((id(*)(id, SEL, id))objc_msgSend)([colCls alloc], sel_registerName("initWithItems:"), items);
     if (!col) {
         return 1;
     }
-    ((void(*)(id, SEL, id))objc_msgSend)(col, sel_registerName("setName:"), @"com.apple.UIKit.pboard.general");
+    ((void(*)(id, SEL, id))objc_msgSend)(col, sel_registerName("setName:"), GENERAL_PASTEBOARD);
     ((void(*)(id, SEL, BOOL))objc_msgSend)(col, sel_registerName("setPersistent:"), YES);
     id conn = ((id(*)(Class, SEL))objc_msgSend)(connCls, sel_registerName("defaultConnection"));
     id endpoint = ((id(*)(id, SEL))objc_msgSend)(col, sel_registerName("dataConsumersEndpoint"));
@@ -932,47 +935,25 @@ static int cmd_pbcopy(const char *path_or_null) {
     return 0;
 }
 
-static int cmd_pbpaste(void) {
-    if (!load_fw("/System/Library/PrivateFrameworks/Pasteboard.framework/Pasteboard")) {
-        return 2;
-    }
-    Class connCls = objc_getClass("PBServerConnection");
-    id conn = connCls ? ((id(*)(Class, SEL))objc_msgSend)(connCls, sel_registerName("defaultConnection")) : nil;
-    if (!conn) {
-        return 2;
-    }
+static id general_pasteboard(id conn) {
     NSError *err = nil;
-    id col = ((id(*)(id, SEL, id, BOOL, id, id, NSError *__autoreleasing *))objc_msgSend)(
+    return ((id(*)(id, SEL, id, BOOL, id, id, NSError *__autoreleasing *))objc_msgSend)(
         conn,
         sel_registerName("pasteboardWithName:createIfNeeded:authenticationBlock:dataOwnerBlock:error:"),
-        @"com.apple.UIKit.pboard.general",
+        GENERAL_PASTEBOARD,
         NO,
         nil,
         nil,
         &err);
-    if (!col) {
-        return 0;
-    }
-    NSArray *items = ((id(*)(id, SEL))objc_msgSend)(col, sel_registerName("items"));
-    id first = items.firstObject;
-    if (!first) {
-        return 0;
-    }
-    NSUUID *colUuid = ((id(*)(id, SEL))objc_msgSend)(col, sel_registerName("UUID"));
-    NSArray *types = ((id(*)(id, SEL))objc_msgSend)(first, sel_registerName("availableTypes"));
-    NSString *chosen = nil;
-    for (NSString *cand in @[@"public.utf8-plain-text", @"public.plain-text", @"public.text"]) {
-        if ([types containsObject:cand]) {
-            chosen = cand;
-            break;
-        }
-    }
-    if (!chosen && types.count > 0) {
-        chosen = types.firstObject;
-    }
-    if (!chosen) {
-        return 0;
-    }
+}
+
+static id first_item(id pasteboard) {
+    NSArray *items = pasteboard ? ((id(*)(id, SEL))objc_msgSend)(pasteboard, sel_registerName("items")) : nil;
+    return items.firstObject;
+}
+
+static NSData *first_item_data(id conn, id pasteboard, NSString *type) {
+    NSUUID *uuid = ((id(*)(id, SEL))objc_msgSend)(pasteboard, sel_registerName("UUID"));
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block NSData *outData = nil;
     SEL reqSel = sel_registerName(
@@ -993,13 +974,83 @@ static int cmd_pbpaste(void) {
         dispatch_semaphore_signal(sem);
     };
     ((void(*)(id, SEL, id, id, id, NSUInteger, id, NSInteger, id, id))objc_msgSend)(
-        conn, reqSel, @"com.apple.UIKit.pboard.general", colUuid, nil, 0, chosen, 0, nil, cb);
+        conn, reqSel, GENERAL_PASTEBOARD, uuid, nil, 0, type, 0, nil, cb);
     dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    return outData;
+}
+
+static id pasteboard_connection(void) {
+    if (!load_fw("/System/Library/PrivateFrameworks/Pasteboard.framework/Pasteboard")) {
+        return nil;
+    }
+    Class connCls = objc_getClass("PBServerConnection");
+    return connCls ? ((id(*)(Class, SEL))objc_msgSend)(connCls, sel_registerName("defaultConnection")) : nil;
+}
+
+static int cmd_pbpaste(void) {
+    id conn = pasteboard_connection();
+    if (!conn) {
+        return 2;
+    }
+    id pasteboard = general_pasteboard(conn);
+    id first = first_item(pasteboard);
+    if (!first) {
+        return 0;
+    }
+    NSArray *types = ((id(*)(id, SEL))objc_msgSend)(first, sel_registerName("availableTypes"));
+    NSString *chosen = nil;
+    for (NSString *cand in @[@"public.utf8-plain-text", @"public.plain-text", @"public.text"]) {
+        if ([types containsObject:cand]) {
+            chosen = cand;
+            break;
+        }
+    }
+    if (!chosen && types.count > 0) {
+        chosen = types.firstObject;
+    }
+    if (!chosen) {
+        return 0;
+    }
+    NSData *outData = first_item_data(conn, pasteboard, chosen);
     if (outData && outData.length > 0) {
         fwrite(outData.bytes, 1, outData.length, stdout);
         fflush(stdout);
     }
     return 0;
+}
+
+// Writes the first of the given types that the pasteboard has into `path` and prints that type. Prints nothing when the
+// pasteboard is empty.
+static int cmd_pb_read(const char *path, int count, const char *types[]) {
+    id conn = pasteboard_connection();
+    if (!conn) {
+        return 2;
+    }
+    id pasteboard = general_pasteboard(conn);
+    id first = first_item(pasteboard);
+    if (!first) {
+        return 0;
+    }
+    NSArray *held = ((id(*)(id, SEL))objc_msgSend)(first, sel_registerName("availableTypes"));
+    for (int i = 0; i < count; ++i) {
+        NSString *type = [NSString stringWithUTF8String:types[i]];
+        if (!type || ![held containsObject:type]) {
+            continue;
+        }
+        NSData *data = first_item_data(conn, pasteboard, type);
+        NSString *file = [NSString stringWithUTF8String:path];
+        // Not atomically: the file belongs to the computer's user, and a new one might not.
+        if (!data || !file || ![data writeToFile:file atomically:NO]) {
+            fprintf(stderr, "cannot read %s from the clipboard\n", types[i]);
+            return 1;
+        }
+        printf("%s\n", types[i]);
+        fflush(stdout);
+        return 0;
+    }
+    fprintf(stderr, "the clipboard has neither text nor a picture, only %s\n",
+            [[held componentsJoinedByString:@", "] UTF8String]);
+    return 1;
 }
 
 static int cmd_ui_appearance(const char *arg_or_null) {
@@ -2564,7 +2615,13 @@ int main(int argc, const char *argv[]) {
             return cmd_openurl(argv[2]);
         }
         if (strcmp(sub, "pbcopy") == 0) {
-            return cmd_pbcopy(argc >= 3 ? argv[2] : NULL);
+            return cmd_pbcopy(argc >= 3 ? argv[2] : NULL, "public.utf8-plain-text");
+        }
+        if (strcmp(sub, "pb-write") == 0 && argc == 4) {
+            return cmd_pbcopy(argv[2], argv[3]);
+        }
+        if (strcmp(sub, "pb-read") == 0 && argc >= 4) {
+            return cmd_pb_read(argv[2], argc - 3, argv + 3);
         }
         if (strcmp(sub, "pbpaste") == 0) {
             return cmd_pbpaste();

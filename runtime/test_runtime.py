@@ -1917,6 +1917,8 @@ class RuntimeUnitTests(unittest.TestCase):
     def test_appctl_phase_f_subcommands(self) -> None:
         source = (RUNTIME_DIR / "xsim_appctl.m").read_text()
         for command in (
+            "pb-read",
+            "pb-write",
             "openurl",
             "ui-keyboard",
             "ui-locale",
