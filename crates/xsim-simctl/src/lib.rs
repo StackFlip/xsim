@@ -162,6 +162,15 @@ pub enum RuntimeAction {
     },
 }
 
+/// Options of `simctl boot`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BootOptions {
+    /// Forget the frozen state and start cold.
+    pub fresh: bool,
+    /// The processor type to start with (`--arch=<type>`).
+    pub arch: Option<String>,
+}
+
 /// Parsed Apple `simctl` subcommand and validated arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimctlCommand {
@@ -186,7 +195,10 @@ pub enum SimctlCommand {
     /// `simctl erase <device|all>`
     Erase { target: EraseTarget },
     /// `simctl boot <device> [--fresh]`
-    Boot { device: String, fresh: bool },
+    Boot {
+        device: String,
+        options: BootOptions,
+    },
     /// `simctl prewarm <device>`
     Prewarm { device: String },
     /// `simctl standby <device>`
@@ -796,7 +808,8 @@ fn some_devices(
     Ok(args.to_vec())
 }
 
-/// `boot <device> [--fresh]`. As on a Mac, whatever else follows the device is ignored.
+/// `boot <device> [--arch=<type>] [--fresh]`. As on a Mac, whatever else follows the device is
+/// ignored.
 fn parse_boot(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let fresh = args.iter().any(|arg| arg == "--fresh");
     let device = args.iter().find(|arg| *arg != "--fresh");
@@ -810,9 +823,13 @@ fn parse_boot(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
             name: device.clone(),
         });
     }
+    let arch = args.iter().find_map(|arg| arg.strip_prefix("--arch="));
     Ok(SimctlCommand::Boot {
         device: device.clone(),
-        fresh,
+        options: BootOptions {
+            fresh,
+            arch: arch.map(str::to_owned),
+        },
     })
 }
 
@@ -1178,6 +1195,25 @@ mod tests {
     }
 
     #[test]
+    fn boot_takes_a_processor_type_after_the_device() {
+        for (args, fresh, arch) in [
+            (&["boot", "A"][..], false, None),
+            (&["boot", "A", "--fresh"], true, None),
+            (&["boot", "A", "--arch=arm64"], false, Some("arm64")),
+            (&["boot", "A", "--arch", "arm64"], false, None),
+        ] {
+            let expected = SimctlCommand::Boot {
+                device: "A".to_owned(),
+                options: BootOptions {
+                    fresh,
+                    arch: arch.map(str::to_owned),
+                },
+            };
+            assert_eq!(parse_simctl_args(&vecs(args)), Ok(expected), "{args:?}");
+        }
+    }
+
+    #[test]
     fn parses_valid_simctl_commands_and_json_schema() {
         assert_eq!(
             parse_simctl_args(&vecs(&["list", "devices", "available", "--json"])).unwrap(),
@@ -1196,13 +1232,6 @@ mod tests {
                 runtime: None,
                 no_template: false,
                 locale: None,
-            }
-        );
-        assert_eq!(
-            parse_simctl_args(&vecs(&["boot", "booted", "--fresh"])).unwrap(),
-            SimctlCommand::Boot {
-                device: "booted".to_owned(),
-                fresh: true,
             }
         );
         assert_eq!(

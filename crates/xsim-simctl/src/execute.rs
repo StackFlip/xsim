@@ -30,7 +30,7 @@ use crate::store::{
     resolve_runtime_in_dir, update_device_set,
 };
 use crate::{
-    AppContainerKind, DeleteTarget, DeviceEntry, DeviceListJson, DeviceTypeEntry,
+    AppContainerKind, BootOptions, DeleteTarget, DeviceEntry, DeviceListJson, DeviceTypeEntry,
     DeviceTypeListJson, EXIT_INVALID_DEVICE, EXIT_INVALID_DEVICE_TYPE, EXIT_INVALID_RUNTIME,
     EXIT_INVALID_STATE, EXIT_OK, EXIT_UNSUPPORTED, EraseTarget, FullListJson, IoAction, ListFilter,
     RuntimeEntry, RuntimeListJson, SimctlCommand, TemplateAction,
@@ -218,7 +218,7 @@ fn execute_simctl_with_stdio(
         ),
         SimctlCommand::Delete { target } => exec_delete(ctx, target),
         SimctlCommand::Erase { target } => exec_erase(ctx, target),
-        SimctlCommand::Boot { device, fresh } => exec_boot(ctx, device, *fresh, stream_stdio),
+        SimctlCommand::Boot { device, options } => exec_boot(ctx, device, options, stream_stdio),
         SimctlCommand::Prewarm { device } => exec_prewarm(ctx, device),
         SimctlCommand::Standby { device } => exec_standby(ctx, device),
         SimctlCommand::Shutdown { devices, standby } => shutdown(ctx, devices, *standby),
@@ -1032,12 +1032,22 @@ fn try_fast_boot_from_standby(ctx: &SimctlContext, selector: &str) -> Option<Sim
     }
 }
 
+/// A simulator starts with a processor type of its runtime or not at all.
+fn refuse_boot_arch(requested: Option<&str>, own: &str) -> Option<SimctlOutcome> {
+    let requested = requested.filter(|arch| *arch != own)?;
+    let reason = format!(
+        "Requested architecture ({requested}) is not one of the devices supported architectures: ({own})"
+    );
+    Some(NsError::posix(22).outcome(&[&reason, "Invalid argument"]))
+}
+
 fn exec_boot(
     ctx: &SimctlContext,
     selector: &str,
-    fresh: bool,
+    options: &BootOptions,
     stream_stdio: bool,
 ) -> SimctlOutcome {
+    let fresh = options.fresh;
     if !fresh && let Some(out) = try_fast_boot_from_standby(ctx, selector) {
         return out;
     }
@@ -1093,6 +1103,11 @@ fn exec_boot(
         Ok(r) => r,
         Err(err) => return SimctlOutcome::err(1, err),
     };
+    if let Some(refused) =
+        refuse_boot_arch(options.arch.as_deref(), rt.manifest.simulator_arch.as_str())
+    {
+        return refused;
+    }
     run_boot_with_progress(ctx, rt, dev, fresh, stream_stdio)
 }
 
@@ -3541,7 +3556,7 @@ mod tests {
                 "Booting"
             );
             assert_eq!(
-                exec_boot(&ctx, &rec.udid, false, false).exit_code,
+                exec_boot(&ctx, &rec.udid, &BootOptions::default(), false).exit_code,
                 EXIT_INVALID_STATE
             );
             assert_eq!(
@@ -3587,7 +3602,7 @@ mod tests {
         // The socket gives no usable answer, but both processes run.
         let (_, active, state, _) = resolve_device_and_session(&ctx, &rec.udid).unwrap();
         assert_eq!((active.as_ref(), state), (Some(&rec), SessionState::Booted));
-        let boot = exec_boot(&ctx, &rec.udid, false, false);
+        let boot = exec_boot(&ctx, &rec.udid, &BootOptions::default(), false);
         assert_eq!(boot.exit_code, EXIT_INVALID_STATE, "{}", boot.stderr);
         assert!(session_json.is_file());
 
@@ -3619,10 +3634,14 @@ mod tests {
         let other = device_layout(&ctx.paths, "third");
         fs::create_dir_all(&other.session_dir).unwrap();
         fs::write(other.session_json, "broken").unwrap();
-        let out = exec_boot(&ctx, "unknown", true, false);
+        let fresh = BootOptions {
+            fresh: true,
+            arch: None,
+        };
+        let out = exec_boot(&ctx, "unknown", &fresh, false);
         assert_eq!(out.exit_code, EXIT_INVALID_DEVICE);
         let (stop, server) = spawn_mock_serve_health(&rec.socket_dir.join("serve.sock"));
-        let out = exec_boot(&ctx, &rec.udid, true, false);
+        let out = exec_boot(&ctx, &rec.udid, &fresh, false);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         server.join().unwrap();
         assert_eq!(out.exit_code, EXIT_INVALID_STATE, "{}", out.stderr);
@@ -3790,6 +3809,25 @@ mod tests {
     }
 
     #[test]
+    fn a_simulator_starts_only_with_its_own_processor_type() {
+        for fine in [None, Some("x86_64")] {
+            assert!(refuse_boot_arch(fine, "x86_64").is_none());
+        }
+        for other in ["arm64", "frobnicate", ""] {
+            let refused = refuse_boot_arch(Some(other), "x86_64").unwrap();
+            assert_eq!(refused.exit_code, 22);
+            assert_eq!(
+                refused.stderr,
+                format!(
+                    "An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=22):\n\
+                     Requested architecture ({other}) is not one of the devices supported architectures: (x86_64)\n\
+                     Invalid argument\n"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn standby_requires_booted_device_and_reports_standby_state_errors() {
         let nanos = crate::session::read_proc_starttime(std::process::id()).unwrap_or(1);
         let root = PathBuf::from(format!(
@@ -3852,7 +3890,7 @@ mod tests {
         let resumed = execute_simctl(
             &SimctlCommand::Boot {
                 device: udid,
-                fresh: false,
+                options: BootOptions::default(),
             },
             &ctx,
         );

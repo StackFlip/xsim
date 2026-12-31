@@ -1037,7 +1037,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_boot",
         category: "lifecycle",
         summary: "Boot a simulator device",
-        usage: "boot <device> [--fresh]",
+        usage: "boot <device> [--arch=<type>] [--fresh]",
         fixed_prefix: &["boot"],
         fixed_suffix: &[],
         is_primary_cli: true,

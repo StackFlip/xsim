@@ -521,7 +521,7 @@ fn standby_and_fast_resume_work_without_runtimes_dir() {
     let boot_out = execute_simctl(
         &SimctlCommand::Boot {
             device: SAMPLE_UDID.to_owned(),
-            fresh: false,
+            options: xsim_simctl::BootOptions::default(),
         },
         &ctx,
     );

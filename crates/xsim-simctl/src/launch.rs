@@ -50,8 +50,6 @@ pub struct LaunchOptions {
     pub terminate_running: bool,
     /// Start the app suspended.
     pub wait_for_debugger: bool,
-    /// Requested slice of the app.
-    pub arch: Option<String>,
 }
 
 pub(crate) fn parse_launch(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
@@ -65,7 +63,8 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<SimctlCommand, SimctlParse
         match flag.split_once('=') {
             Some(("--stdout", path)) if !path.is_empty() => options.stdout = Some(path.into()),
             Some(("--stderr", path)) if !path.is_empty() => options.stderr = Some(path.into()),
-            Some(("--arch", arch)) if !arch.is_empty() => options.arch = Some(arch.to_owned()),
+            // As on a Mac, the app starts in the simulator's own type whatever this says.
+            Some(("--arch", arch)) if !arch.is_empty() => {}
             _ => match flag.as_str() {
                 "--console" => options.console = Some(Console::Pipes),
                 "--console-pty" => options.console = Some(Console::Terminal),
@@ -117,9 +116,7 @@ pub(crate) fn exec_launch(
         Err(out) => return out,
     };
     let runtime = find_device_runtime(&runtimes, &dev);
-    // As on a Mac, the app starts all the same.
-    let mut notes = refuse_arch(options.arch.as_deref(), runtime)
-        .map_or_else(String::new, |reason| format!("{reason}\n"));
+    let mut notes = String::new();
     let Some(appctl) = appctl_darwin_path(runtime) else {
         return SimctlOutcome::err(
             EXIT_UNSUPPORTED,
@@ -161,7 +158,7 @@ pub(crate) fn exec_launch(
     }
 }
 
-/// A simulator runs programs of one processor type, that of its runtime. Like a Mac's `simctl`,
+/// `spawn` can start programs of one processor type, that of the runtime. Like a Mac's `simctl`,
 /// this ignores a name it doesn't know.
 pub(crate) fn refuse_arch(
     requested: Option<&str>,
@@ -514,7 +511,6 @@ mod tests {
                 stdout: Some("/tmp/out".into()),
                 stderr: Some("err=1".into()),
                 terminate_running: true,
-                arch: Some("x86_64".to_owned()),
                 ..LaunchOptions::default()
             }
         );
