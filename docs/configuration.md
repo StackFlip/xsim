@@ -152,6 +152,8 @@ shared daemon only once when totaling process RSS across devices.
 - `XSIM_REFRESH_CENTIHZ` sets display refresh in hundredths of a hertz,
   from 3000 to 12000. Invalid or absent values use 6000 (60 Hz) for every
   device, as Apple's simulator does, also for an iPhone with ProMotion.
+  Set 12000 when you boot the device for 120 Hz. A running device keeps
+  its rate until you shut it down.
 - Hardware sessions using the standard `xsim-gpud` share a daemon by
   default. Explicit Lavapipe starts a dedicated daemon per device.
   When `auto` selects Lavapipe, the shared daemon exits after the last

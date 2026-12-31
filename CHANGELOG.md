@@ -48,7 +48,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 isolates simulator
 - Fresh simulators reach the Home screen faster.
 - Each app and iOS service of an `x86_64` simulator starts with less than half of the processor time. Refresh the runtime to use it, which builds a new shared library cache and takes some minutes.
 - `simctl bootstatus` returns about 1 second sooner, because the services that start after the Home screen now start at the same time.
-- iPhones without a ProMotion screen, such as the iPhone 17e and iPhone 16, now refresh at 60 Hz as in reality, so animations that count frames run at the right speed. ProMotion iPhones stay at 120 Hz. `XSIM_REFRESH_CENTIHZ=12000` sets 120 Hz for any device.
+- Simulators now refresh at 60 Hz on every device, as in Apple's simulator on a Mac. Before, all of them ran at 120 Hz. For smoother scrolling, or to test 120 Hz animations of a ProMotion device, set `XSIM_REFRESH_CENTIHZ=12000` when you boot the simulator. It needs more of your graphics card and processor.
 - Apps pause some seconds after they leave the screen, as on an iPhone, and use no processor time until they are opened again. Before, they kept running in the background. Safari and Messages are not paused yet.
 - The CI profiles `lavapipe-1x` and `lavapipe-2x` may use up to 6 GiB of memory instead of 4 GiB, because Settings and Safari together reached the old limit. Set `XSIM_CONTAINER_MEMORY_MB=4096` to keep the old one.
 - Downloads in apps are many times faster on a fast connection.

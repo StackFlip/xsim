@@ -69,8 +69,19 @@ xsim simctl a11y snapshot "$udid" --json
 Open the native Vulkan desktop viewer (auto-discovers a single booted simulator, or accepts `<udid>` / `<name>`, and supports `30`, `60`, and `120` FPS tiers):
 
 ```sh
+xsim viewer
+```
+
+### Smoother animations at 120 Hz
+
+A simulator refreshes at 60 Hz on every device, also on an iPhone Pro with a ProMotion screen. Apple's simulator on a Mac does the same. For smoother scrolling, or to test 120 Hz animations, ask for the higher rate when you boot the device:
+
+```sh
+XSIM_REFRESH_CENTIHZ=12000 xsim simctl boot "$udid"
 xsim viewer --fps-tier 120
 ```
+
+The value is in hundredths of a hertz, from `3000` (30 Hz) to `12000` (120 Hz), and stays until you shut the simulator down. 120 Hz needs more of your graphics card and processor. To make it your default, export the variable in your shell. See [all display settings](docs/configuration.md#rendering-sharing-and-ksm).
 
 `simctl install` accepts unencrypted `.app`, `.ipa`, `.zip`, and single-app `.xcarchive` inputs. You can also pass an HTTPS archive URL. Downloads have a 512 MiB limit, a 120-second deadline and up to three redirects. Plain HTTP is limited to loopback test servers.
 
