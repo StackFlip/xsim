@@ -514,7 +514,7 @@ static void start_proxy(void)
         "containermanagerd", "cfprefsd", "notifyd", "trustd", "securityd", "PosterBoard",
         "WidgetRenderer_Default", "MercuryPosterExtension", "MTLCompilerService",
         "geod", "navd", "assetsd", "searchd", "contactsd",
-        "iconservicesagent", "xsim-appctl", "syslogd", "aslmanager", "distnoted", "UserEventAgent",
+        "iconservicesagent", "xsim-appctl", "CoreSimulator-Bridge", "syslogd", "aslmanager", "distnoted", "UserEventAgent",
         "fseventsd", "deleted", "mobileactivationd", "CommCenter", "mediaremoted", "audiomxd",
         "corespeechd", "biometrickitd", "MobileGestaltHelper", "chronod", "localizationswitcherd",
         "sleepd", "fontservicesd", "usernotificationsd", "configd_sim", "logd", "diagnosticd",

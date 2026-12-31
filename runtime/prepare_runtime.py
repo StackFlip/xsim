@@ -2568,6 +2568,10 @@ class ImageInputs(NamedTuple):
     appctl: Path
 
 
+# iOS asks "App would like to paste from <this file name>" after `simctl pbcopy`, as on a Mac.
+CLIPBOARD_BRIDGE_NAME = "CoreSimulator-Bridge"
+
+
 def install_prebuilt_bridge(source: Path, destination: Path) -> dict[str, object]:
     shutil.copyfile(source, destination)
     destination.chmod(0o755)
@@ -2641,6 +2645,8 @@ def _build_bridges(
         for name, job in jobs.items():
             if (info := job.result()) is not None:
                 bridges[name] = info
+        if (appctl_bridge := bridges_dir / "xsim-appctl").is_file():
+            (bridges_dir / CLIPBOARD_BRIDGE_NAME).hardlink_to(appctl_bridge)
         return bridges
     finally:
         pool.shutdown(cancel_futures=True)
