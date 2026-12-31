@@ -11,11 +11,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use xsim_runtime::manifest::SpawnEnv;
 
+use crate::command_table::{find_by_cli, render_command_help, render_simctl_help};
 use crate::dev_ops::{BootedSession, invoke_appctl, nonce_tag, stage_log_file};
 use crate::execute::{
     LoadedState, SimctlContext, SimctlOutcome, active_state_label, booted_flags_for_selector,
     find_device_runtime, json_outcome, load_reconciled_state, resolve_device_and_session,
 };
+use crate::parse_error::wrong_usage;
 use crate::session::{SessionState, ensure_device_dir, remove_dir_tree};
 use crate::store::{
     DataContainers, DeviceSet, SessionRecord, StoredDevice, StoredPair, device_layout,
@@ -351,6 +353,7 @@ pub(crate) fn execute_stage_i_cmd(ctx: &SimctlContext, cmd: &SimctlCommand) -> S
         SimctlCommand::AppInfo { device, bundle_id } => exec_appinfo(ctx, device, bundle_id),
         SimctlCommand::GetEnv { device, variable } => exec_getenv(ctx, device, variable),
         SimctlCommand::Help { subcommand } => exec_help(subcommand.as_deref()),
+        SimctlCommand::Version => exec_version(),
         SimctlCommand::XcTest { action } => crate::xctest::exec_xctest(ctx, action),
         SimctlCommand::A11y { action } => crate::a11y::exec_a11y(ctx, action),
         SimctlCommand::WebInspector { action } => {
@@ -364,16 +367,23 @@ pub(crate) fn execute_stage_i_cmd(ctx: &SimctlContext, cmd: &SimctlCommand) -> S
 }
 
 fn exec_help(subcommand: Option<&str>) -> SimctlOutcome {
-    match subcommand {
-        None => SimctlOutcome::ok_text(crate::command_table::render_simctl_help()),
-        Some(sub) => match crate::command_table::find_by_cli(sub) {
-            Some(spec) => SimctlOutcome::ok_text(format!(
-                "{}: {}\nusage: simctl {}\n",
-                spec.cli_verb, spec.summary, spec.usage
-            )),
-            None => SimctlOutcome::err(EXIT_USAGE, format!("Unknown subcommand: {sub}")),
+    let Some(name) = subcommand else {
+        return SimctlOutcome::ok_text(render_simctl_help());
+    };
+    match find_by_cli(name) {
+        // Apple prints this on standard error, although nothing went wrong.
+        Some(spec) => SimctlOutcome {
+            stderr: render_command_help(spec),
+            ..SimctlOutcome::ok_text(String::new())
         },
+        None => wrong_usage("help", &format!("Unknown subcommand: {name}")),
     }
+}
+
+/// The form of `what`, which some tools read the version from.
+fn exec_version() -> SimctlOutcome {
+    let version = env!("CARGO_PKG_VERSION");
+    SimctlOutcome::ok_text(format!("@(#)PROGRAM:simctl  PROJECT:xsim-{version}\n"))
 }
 
 /// Execute `simctl clone <device> <new name>`.

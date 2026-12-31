@@ -230,9 +230,9 @@ def validate_stage_i_contracts(contracts_path: Path = STAGE_I_CONTRACTS_PATH) ->
     _assert(data.get("schema") == "xsim-mac-ref-contracts-v1", "unexpected stage_i_contracts schema")
     codes = data.get("exit_codes", {})
     _assert(codes.get("EXIT_OK") == 0, "EXIT_OK != 0")
-    _assert(codes.get("EXIT_USAGE") == 64, "EXIT_USAGE != 64")
+    _assert(codes.get("EXIT_USAGE") == 117, "EXIT_USAGE != 117")
     _assert(codes.get("EXIT_INVALID_STATE") == 149, "EXIT_INVALID_STATE != 149")
-    _assert(codes.get("EXIT_INVALID_DEVICE") == 164, "EXIT_INVALID_DEVICE != 164")
+    _assert(codes.get("EXIT_INVALID_DEVICE") == 148, "EXIT_INVALID_DEVICE != 148")
     verbs = data.get("verb_contracts", [])
     _assert(len(verbs) >= 9, "expected >= 9 Stage I verb contracts")
     for spec in verbs:
@@ -458,8 +458,8 @@ def _verify_list_and_lifecycle_cli(
     _assert(bool(UUID_RE.match(cloned.stdout.strip())), f"clone output not UUID: {cloned.stdout!r}")
 
     miss_clone = _run_xsim(xsim_bin, env, ["simctl", "clone", "00000000-0000-4000-8000-000000000000", "Bad"])
-    _assert(miss_clone.returncode == 164, f"expected 164 on missing device, got {miss_clone.returncode}")
-    outcomes.append(ParityCheckOutcome("simctl_clone_and_missing_exit", True, "exit 0 UUID + exit 164"))
+    _assert(miss_clone.returncode == 148, f"expected 148 on missing device, got {miss_clone.returncode}")
+    outcomes.append(ParityCheckOutcome("simctl_clone_and_missing_exit", True, "exit 0 UUID + exit 148"))
 
     _seed_devices(state, udid, watch_udid)
     pair_out = _run_xsim(xsim_bin, env, ["simctl", "pair", watch_udid, udid])
@@ -493,8 +493,8 @@ def _verify_list_and_lifecycle_cli(
         "invalid cert expected exit 1",
     )
     _assert(
-        _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, "bogus"]).returncode == 64,
-        "invalid keychain action expected exit 64",
+        _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, "bogus"]).returncode == 117,
+        "invalid keychain action expected exit 117",
     )
     _assert(
         _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, "reset"]).returncode == 0,

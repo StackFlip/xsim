@@ -1743,6 +1743,11 @@ pub fn render_simctl_help() -> String {
     out
 }
 
+/// The help of one command.
+pub(crate) fn render_command_help(spec: &CommandSpec) -> String {
+    format!("{}.\nUsage: simctl {}\n", spec.summary, spec.usage)
+}
+
 /// Convert typed JSON `params` into `simctl` CLI arguments and optional stdin payload.
 ///
 /// # Errors

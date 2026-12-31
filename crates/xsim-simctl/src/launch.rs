@@ -20,9 +20,10 @@ use crate::execute::{
     SimctlContext, SimctlOutcome, appctl_darwin_path, appctl_failure_outcome,
     collect_simctl_child_env, find_device_runtime, parse_appctl_pid, resolve_booted_session,
 };
+use crate::parse_error::wrong_usage;
 use crate::session::{now_nanos, spawn_in_device_with_env};
 use crate::store::SessionRecord;
-use crate::{EXIT_UNSUPPORTED, EXIT_USAGE, SimctlCommand, SimctlParseError};
+use crate::{EXIT_UNSUPPORTED, SimctlCommand, SimctlParseError};
 
 const CONSOLE_POLL: Duration = Duration::from_millis(20);
 const COPY_BYTES: usize = 64 * 1024;
@@ -60,9 +61,9 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<SimctlCommand, SimctlParse
                 "--terminate-running-process" => options.terminate_running = true,
                 "-w" | "--wait-for-debugger" => options.wait_for_debugger = true,
                 _ => {
-                    return Err(SimctlParseError::UnknownFlag {
+                    return Err(SimctlParseError::NoSuchDevice {
                         subcommand: "launch",
-                        flag: flag.clone(),
+                        name: flag.clone(),
                     });
                 }
             },
@@ -166,10 +167,10 @@ fn refuse_options(
         ))
     };
     if options.console && (options.stdout.is_some() || options.stderr.is_some()) {
-        return refuse(
-            EXIT_USAGE,
-            "--console cannot be combined with --stdout or --stderr",
-        );
+        return Some(wrong_usage(
+            "launch",
+            "Cannot combine --console with --stdout or --stderr",
+        ));
     }
     if options.console && !stream_stdio {
         return refuse(EXIT_UNSUPPORTED, "--console works only on the command line");
@@ -503,9 +504,9 @@ mod tests {
         for flag in ["--stdout", "--stdout=", "--console=1", "--bogus", "-x"] {
             assert_eq!(
                 parse(&[flag, "booted", "app"]),
-                Err(SimctlParseError::UnknownFlag {
+                Err(SimctlParseError::NoSuchDevice {
                     subcommand: "launch",
-                    flag: flag.to_owned()
+                    name: flag.to_owned()
                 })
             );
         }
@@ -537,8 +538,8 @@ mod tests {
                     ..console
                 },
                 true,
-                EXIT_USAGE,
-                "cannot be combined",
+                crate::EXIT_USAGE,
+                "Cannot combine",
             ),
         ] {
             let outcome = refuse_options(&options, "app", stream).unwrap();

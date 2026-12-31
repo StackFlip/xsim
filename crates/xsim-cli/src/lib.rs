@@ -38,7 +38,7 @@ use xsim_simctl::execute::{SimctlContext, execute_simctl, execute_simctl_streami
 use xsim_simctl::runtime_cmd::is_outdated_runtime;
 use xsim_simctl::session::{SessionState, inspect_session_state};
 use xsim_simctl::store::{SessionRecord, StoredDevice, load_device_set, load_session_record};
-use xsim_simctl::{parse_simctl_args, simctl_command_streams_stdio};
+use xsim_simctl::{SimctlParseError, parse_simctl_args, simctl_command_streams_stdio};
 use xsim_viewer::{PresentMode, TargetFpsTier, VIEWER_USAGE, ViewerConfig};
 
 /// Standard BSD `EX_USAGE` exit code for malformed CLI arguments or flags.
@@ -163,7 +163,7 @@ impl<'a> CliInvocation<'a> {
         let mut env_vars = Cow::Borrowed(env_vars);
         if cmd == "simctl" {
             let changed = device_set::take_options(&mut rest, &env_vars);
-            let changed = changed.map_err(|msg| usage(format!("simctl error: {msg}")))?;
+            let changed = changed.map_err(|err| refused(&err))?;
             env_vars = changed.map_or(env_vars, Cow::Owned);
         }
         Ok(Self {
@@ -441,9 +441,11 @@ impl CliInvocation<'_> {
     fn run_streaming_simctl(&self) -> i32 {
         let parsed = match parse_simctl_args(&self.rest) {
             Ok(cmd) => cmd,
+            // Never here: a command that isn't understood doesn't stream.
             Err(err) => {
-                drop(io::stderr().write_all(format!("simctl error: {err}\n").as_bytes()));
-                return EXIT_USAGE;
+                let refused = err.outcome();
+                drop(io::stderr().write_all(refused.stderr.as_bytes()));
+                return refused.exit_code;
             }
         };
         let engine = match self.engine {
@@ -976,6 +978,15 @@ fn format_doctor_text(report: &DoctorReport) -> String {
     out
 }
 
+fn refused(err: &SimctlParseError) -> CliOutcome {
+    let outcome = err.outcome();
+    CliOutcome {
+        exit_code: outcome.exit_code,
+        stdout: outcome.stdout,
+        stderr: outcome.stderr,
+    }
+}
+
 fn handle_simctl(
     args: &[String],
     env_vars: &BTreeMap<String, String>,
@@ -984,13 +995,7 @@ fn handle_simctl(
 ) -> CliOutcome {
     let parsed = match parse_simctl_args(args) {
         Ok(cmd) => cmd,
-        Err(err) => {
-            return CliOutcome {
-                exit_code: EXIT_USAGE,
-                stdout: String::new(),
-                stderr: format!("simctl error: {err}\n"),
-            };
-        }
+        Err(err) => return refused(&err),
     };
     let paths = match XsimPaths::from_env_map(env_vars) {
         Ok(p) => p,

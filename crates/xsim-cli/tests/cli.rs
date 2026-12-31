@@ -91,7 +91,7 @@ fn unimplemented_runtime_and_invalid_flags_return_non_zero_without_faking() {
         .env("XSIM_RUNTIMES_DIR", "/tmp/xsim-test-runtimes-empty")
         .output()
         .unwrap();
-    assert_eq!(boot.status.code(), Some(164));
+    assert_eq!(boot.status.code(), Some(148));
     assert_eq!(boot.stdout, [] as [u8; 0]);
     assert!(String::from_utf8_lossy(&boot.stderr).contains("No devices are booted"));
 
@@ -107,7 +107,8 @@ fn unimplemented_runtime_and_invalid_flags_return_non_zero_without_faking() {
         .args(["simctl", "boguscmd"])
         .output()
         .unwrap();
-    assert_eq!(bad.status.code(), Some(64));
+    assert_eq!(bad.status.code(), Some(1));
+    assert_eq!(bad.stderr, b"Unrecognized subcommand: boguscmd\n");
 
     let serve_help = Command::new(bin)
         .args(["serve", "--help"])

@@ -464,7 +464,7 @@ fn writeln_dev(out: &mut String, dev: &StoredDevice) -> std::fmt::Result {
 /// Resolve a device selector (`"booted"`, case-insensitive UDID, or unique device name).
 ///
 /// # Errors
-/// Returns `(exit_code, diagnostic)` matching Apple `simctl` (`164` for missing/non-booted device).
+/// Returns `(exit_code, diagnostic)` matching Apple `simctl` (`148` for missing/non-booted device).
 pub fn resolve_device<'a>(
     devices: &'a [StoredDevice],
     booted_flags: &[bool],

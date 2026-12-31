@@ -15,6 +15,7 @@ use xsim_runtime::{
     ensure_runtimes_dir_complete_for_pruning,
 };
 
+use crate::parse_error::invalid_device;
 use crate::session::{
     SessionState, inspect_session_state, inspect_standby_fast, resume_device, resume_device_fast,
     shutdown_device, spawn_in_device_with_env, standby_device, wait_for_boot_ready_since,
@@ -878,7 +879,7 @@ fn select_unique_device_index(
         [only] => Ok(Some(*only)),
         [] => Err(SimctlOutcome::err(
             EXIT_INVALID_DEVICE,
-            format!("Invalid device: {selector}"),
+            invalid_device("boot", selector),
         )),
         _ => Ok(None),
     }
@@ -954,6 +955,9 @@ fn exec_boot(
     }
     let dev = match resolve_device(&set.devices, &[], selector) {
         Ok(d) => d,
+        Err((code, msg)) if msg == invalid_device("", selector) => {
+            return SimctlOutcome::err(code, invalid_device("boot", selector));
+        }
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
     let (active_rec, sess_state) = match reconcile_session(&ctx.paths, &dev.udid) {

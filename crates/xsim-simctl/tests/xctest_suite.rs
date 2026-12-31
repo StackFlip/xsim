@@ -443,7 +443,7 @@ fn rejects_invalid_xctest_flags_malformed_lcov_and_threshold_failure() {
             "0",
         ],
     );
-    assert_eq!(zero_shards.exit_code, 64);
+    assert_eq!(zero_shards.exit_code, EXIT_USAGE);
 
     let bad_gran = run_cmd(
         &ctx,
@@ -457,7 +457,7 @@ fn rejects_invalid_xctest_flags_malformed_lcov_and_threshold_failure() {
             "bogus",
         ],
     );
-    assert_eq!(bad_gran.exit_code, 64);
+    assert_eq!(bad_gran.exit_code, EXIT_USAGE);
 
     assert!(parse_lcov("").is_err());
     assert!(parse_lcov("arbitrary non-lcov text").is_err());

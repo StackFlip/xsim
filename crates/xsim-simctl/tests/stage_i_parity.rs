@@ -1101,10 +1101,11 @@ fn pair_validates_device_type_over_name_and_help_reads_command_table() {
     assert_eq!(help_clone.exit_code, EXIT_OK);
     assert!(
         help_clone
-            .stdout
+            .stderr
             .contains("simctl clone <device> <new name>")
     );
-    assert_ne!(run_cmd(&ctx, &["help", "unknown_verb"]).exit_code, EXIT_OK);
+    assert_eq!(help_clone.stdout, "");
+    assert_eq!(run_cmd(&ctx, &["help", "unknown_verb"]).exit_code, 117);
     assert!(fs::remove_dir_all(&root).is_ok());
 }
 
@@ -1135,7 +1136,7 @@ fn sdk_framework_matrix_and_stage_i_contracts_fixtures_match_runtime() {
             .get("exit_codes")
             .and_then(|c| c.get("EXIT_INVALID_DEVICE"))
             .and_then(Value::as_u64),
-        Some(164)
+        Some(148)
     );
     assert_eq!(
         contracts

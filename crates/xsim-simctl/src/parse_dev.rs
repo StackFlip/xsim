@@ -1011,9 +1011,9 @@ pub(crate) fn take_device<'a>(
         });
     };
     if dev.starts_with('-') {
-        return Err(SimctlParseError::UnknownFlag {
+        return Err(SimctlParseError::NoSuchDevice {
             subcommand,
-            flag: dev.clone(),
+            name: dev.clone(),
         });
     }
     Ok((dev.clone(), rest))

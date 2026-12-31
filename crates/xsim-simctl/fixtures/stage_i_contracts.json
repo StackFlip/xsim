@@ -2,9 +2,9 @@
   "schema": "xsim-mac-ref-contracts-v1",
   "exit_codes": {
     "EXIT_OK": 0,
-    "EXIT_USAGE": 64,
+    "EXIT_USAGE": 117,
     "EXIT_INVALID_STATE": 149,
-    "EXIT_INVALID_DEVICE": 164
+    "EXIT_INVALID_DEVICE": 148
   },
   "list_schema_keys": [
     "devices",
@@ -53,24 +53,24 @@
       "verb": "clone",
       "shutdown_required": true,
       "booted_exit_code": 149,
-      "missing_device_exit_code": 164,
+      "missing_device_exit_code": 148,
       "stdout_format": "uuid_line"
     },
     {
       "verb": "pair",
       "expected_exit_code": 0,
-      "missing_device_exit_code": 164,
+      "missing_device_exit_code": 148,
       "stdout_format": "uuid_line"
     },
     {
       "verb": "unpair",
       "expected_exit_code": 0,
-      "missing_pair_exit_code": 164
+      "missing_pair_exit_code": 148
     },
     {
       "verb": "pair_activate",
       "expected_exit_code": 0,
-      "missing_pair_exit_code": 164
+      "missing_pair_exit_code": 148
     },
     {
       "verb": "keychain",

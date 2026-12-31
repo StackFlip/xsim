@@ -4,7 +4,8 @@ use xsim_runtime::clipboard::{ClipboardKind, ClipboardTool};
 
 use crate::dev_ops::{exec_pbcopy, exec_pbpaste, with_clipboard_file};
 use crate::execute::{SimctlContext, SimctlOutcome};
-use crate::{EXIT_OK, EXIT_UNSUPPORTED, EXIT_USAGE, SimctlCommand, SimctlParseError};
+use crate::parse_error::wrong_usage;
+use crate::{APPCTL_USAGE, EXIT_OK, EXIT_UNSUPPORTED, SimctlCommand, SimctlParseError};
 
 /// The name of this computer instead of a device.
 pub(crate) const HOST: &str = "host";
@@ -57,6 +58,12 @@ pub(crate) fn exec(
     destination: &str,
     verbose: bool,
 ) -> SimctlOutcome {
+    if source == destination && source != HOST {
+        return wrong_usage(
+            "pbsync",
+            "Source and destination device must not be the same",
+        );
+    }
     let copied = if source == HOST {
         host_tool().and_then(|tool| tool.read().map_err(|e| host_error(&e)))
     } else {
@@ -106,7 +113,7 @@ fn read_device(
             Ok((kind.unwrap_or(ClipboardKind::Text), bytes))
         }
         // A runtime from before `pb-read` knows only text.
-        Err(out) if out.exit_code == EXIT_USAGE => {
+        Err(out) if out.exit_code == APPCTL_USAGE => {
             let text = exec_pbpaste(ctx, device);
             if text.exit_code == EXIT_OK {
                 Ok((ClipboardKind::Text, text.stdout.into_bytes()))
@@ -141,7 +148,7 @@ fn write_device(
     })
     .map(drop)
     .map_err(|out| {
-        if out.exit_code == EXIT_USAGE {
+        if out.exit_code == APPCTL_USAGE {
             SimctlOutcome::err(EXIT_UNSUPPORTED, OLD_RUNTIME)
         } else {
             out

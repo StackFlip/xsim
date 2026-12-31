@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use xsim_core::env::{ENV_STATE_DIR, XsimPaths};
+use xsim_simctl::SimctlParseError;
 
 /// Sets that Xcode's tools name instead of giving a folder.
 const NAMED: [&str; 2] = ["testing", "previews"];
@@ -13,7 +14,7 @@ const NAMED: [&str; 2] = ["testing", "previews"];
 pub(crate) fn take_options(
     rest: &mut Vec<String>,
     env_vars: &BTreeMap<String, String>,
-) -> Result<Option<BTreeMap<String, String>>, String> {
+) -> Result<Option<BTreeMap<String, String>>, SimctlParseError> {
     let mut set = None;
     let mut used = 0;
     while let Some(arg) = rest.get(used) {
@@ -23,12 +24,13 @@ pub(crate) fn take_options(
         };
         match name {
             "--set" => {}
-            "--profiles" => return Err("--profiles is not supported".to_owned()),
+            "--profiles" => return Err(SimctlParseError::Unsupported("--profiles")),
             _ => break,
         }
         let value = inline.or_else(|| rest.get(used + 1).map(String::as_str));
         let value = value.filter(|value| !value.is_empty());
-        set = Some(value.ok_or("--set needs a folder")?.to_owned());
+        let no_folder = || SimctlParseError::UnknownSubcommand("--set".to_owned());
+        set = Some(value.ok_or_else(no_folder)?.to_owned());
         used += if inline.is_some() { 1 } else { 2 };
     }
     let Some(set) = set else {
@@ -37,26 +39,33 @@ pub(crate) fn take_options(
     let folder = folder_of(&set, env_vars)?;
     let folder = folder
         .to_str()
-        .ok_or("--set needs a folder with a readable name")?;
+        .ok_or_else(|| SimctlParseError::MissingSet(set.clone()))?;
     let mut env_vars = env_vars.clone();
     env_vars.insert(ENV_STATE_DIR.to_owned(), folder.to_owned());
     rest.drain(..used);
     Ok(Some(env_vars))
 }
 
-fn folder_of(set: &str, env_vars: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+fn folder_of(set: &str, env_vars: &BTreeMap<String, String>) -> Result<PathBuf, SimctlParseError> {
+    let missing = || SimctlParseError::MissingSet(set.to_owned());
     if NAMED.contains(&set) {
-        let usual = XsimPaths::from_env_map(env_vars).map_err(|err| err.to_string())?;
+        let usual = XsimPaths::from_env_map(env_vars).map_err(|_| missing())?;
         return Ok(usual.state_dir.join("sets").join(set));
     }
-    std::path::absolute(Path::new(set)).map_err(|err| format!("--set {set}: {err}"))
+    // A mistyped folder would otherwise look like a set without devices.
+    let folder = std::path::absolute(Path::new(set)).map_err(|_| missing())?;
+    if folder.is_dir() {
+        Ok(folder)
+    } else {
+        Err(missing())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn taken(args: &str) -> Result<(Option<String>, String), String> {
+    fn taken(args: &str) -> Result<(Option<String>, String), SimctlParseError> {
         let env = BTreeMap::from([
             ("HOME".to_owned(), "/home/u".to_owned()),
             (ENV_STATE_DIR.to_owned(), "/state".to_owned()),
@@ -71,23 +80,43 @@ mod tests {
     fn a_set_is_another_state_folder() {
         for (args, state, rest) in [
             ("list devices", None, "list devices"),
-            ("--set /a list -j", Some("/a"), "list -j"),
-            ("--set=/a/b list", Some("/a/b"), "list"),
+            ("--set /usr list -j", Some("/usr"), "list -j"),
+            ("--set=/usr/bin list", Some("/usr/bin"), "list"),
             ("--set testing list", Some("/state/sets/testing"), "list"),
             ("--set previews list", Some("/state/sets/previews"), "list"),
-            ("--set /a --set /b list", Some("/b"), "list"),
-            ("--set /a", Some("/a"), ""),
+            ("--set /usr --set /tmp list", Some("/tmp"), "list"),
+            ("--set /usr", Some("/usr"), ""),
             // After the subcommand, everything belongs to it.
             ("spawn booted x --set /a", None, "spawn booted x --set /a"),
         ] {
             let expected = (state.map(str::to_owned), rest.to_owned());
             assert_eq!(taken(args), Ok(expected), "{args}");
         }
-        let (relative, _) = taken("--set folder list").unwrap();
+        let (relative, _) = taken("--set src list").unwrap();
         let relative = PathBuf::from(relative.unwrap());
-        assert!(relative.is_absolute() && relative.ends_with("folder"));
-        for bad in ["--set", "--set=", "--set= list", "--profiles /p list"] {
-            assert!(taken(bad).is_err(), "{bad}");
+        assert!(relative.is_absolute() && relative.ends_with("src"));
+    }
+
+    #[test]
+    fn a_missing_set_is_refused_the_way_apple_does() {
+        for (args, code, stderr) in [
+            ("--set", 1, ""),
+            ("--set=", 1, ""),
+            ("--set= list", 1, ""),
+            (
+                "--set /no/such/set list",
+                1,
+                "Provided set path does not exist: /no/such/set\n",
+            ),
+            ("--profiles /p list", 1, "--profiles is not supported\n"),
+        ] {
+            let outcome = taken(args).unwrap_err().outcome();
+            assert_eq!(
+                (outcome.exit_code, outcome.stderr.as_str()),
+                (code, stderr),
+                "{args}"
+            );
+            assert_eq!(outcome.stdout.is_empty(), !stderr.is_empty(), "{args}");
         }
     }
 }

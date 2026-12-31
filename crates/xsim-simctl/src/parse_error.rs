@@ -1,0 +1,195 @@
+//! What `simctl` answers when it doesn't understand its arguments: exit codes and streams of Apple's tool.
+
+use std::fmt;
+
+use crate::command_table::{find_by_cli, render_command_help, render_simctl_help};
+use crate::execute::SimctlOutcome;
+use crate::{EXIT_INVALID_DEVICE, EXIT_USAGE};
+
+/// Parse failure for a `simctl` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimctlParseError {
+    MissingSubcommand,
+    /// Also an unknown option before the subcommand, and `--help`.
+    UnknownSubcommand(String),
+    UnknownFlag {
+        subcommand: &'static str,
+        flag: String,
+    },
+    MissingArg {
+        subcommand: &'static str,
+        arg: &'static str,
+    },
+    /// An option where the device belongs. Apple takes it for the name of one.
+    NoSuchDevice {
+        subcommand: &'static str,
+        name: String,
+    },
+    /// `bootstatus` alone counts as a wrong device, not as wrong usage.
+    MissingDevice,
+    /// `--set` with a folder that isn't there.
+    MissingSet(String),
+    /// A valid option of Apple's tool that xsim doesn't have.
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for SimctlParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingSubcommand => write!(f, "missing simctl subcommand"),
+            Self::UnknownSubcommand(cmd) => write!(f, "Unrecognized subcommand: {cmd}"),
+            Self::UnknownFlag { subcommand, flag } => {
+                write!(f, "unknown argument {flag:?} for simctl {subcommand}")
+            }
+            Self::MissingArg { subcommand, arg } => {
+                write!(
+                    f,
+                    "missing required argument <{arg}> for simctl {subcommand}"
+                )
+            }
+            Self::NoSuchDevice { subcommand, name } => {
+                f.write_str(&invalid_device(subcommand, name))
+            }
+            Self::MissingDevice => write!(f, "Missing device"),
+            Self::MissingSet(path) => write!(f, "Provided set path does not exist: {path}"),
+            Self::Unsupported(option) => write!(f, "{option} is not supported"),
+        }
+    }
+}
+
+impl std::error::Error for SimctlParseError {}
+
+impl SimctlParseError {
+    /// The outcome of the whole invocation.
+    #[must_use]
+    pub fn outcome(&self) -> SimctlOutcome {
+        match self {
+            Self::MissingSubcommand => general_usage(String::new()),
+            Self::UnknownSubcommand(cmd) if cmd.starts_with('-') => general_usage(String::new()),
+            Self::UnknownSubcommand(_) => general_usage(format!("{self}\n")),
+            Self::UnknownFlag { subcommand, .. } | Self::MissingArg { subcommand, .. } => {
+                wrong_usage(subcommand, &self.to_string())
+            }
+            Self::NoSuchDevice { .. } | Self::MissingDevice => {
+                SimctlOutcome::err(EXIT_INVALID_DEVICE, self.to_string())
+            }
+            Self::MissingSet(_) | Self::Unsupported(_) => SimctlOutcome::err(1, self.to_string()),
+        }
+    }
+}
+
+/// The message about a device that isn't there. `boot` also takes pairs, and says so.
+pub(crate) fn invalid_device(subcommand: &str, name: &str) -> String {
+    let what = if subcommand == "boot" {
+        "device or device pair"
+    } else {
+        "device"
+    };
+    format!("Invalid {what}: {name}")
+}
+
+/// The reason and the help of the command, both on standard error.
+pub(crate) fn wrong_usage(subcommand: &str, reason: &str) -> SimctlOutcome {
+    let verb = subcommand.split(' ').next().unwrap_or(subcommand);
+    let help = if verb == "help" {
+        "Usage: simctl help <subcommand>\n".to_owned()
+    } else {
+        find_by_cli(verb).map_or_else(String::new, render_command_help)
+    };
+    SimctlOutcome::err(EXIT_USAGE, format!("{reason}\n{help}"))
+}
+
+/// The list of commands goes to standard output, although the call failed.
+fn general_usage(stderr: String) -> SimctlOutcome {
+    SimctlOutcome {
+        exit_code: 1,
+        stderr,
+        ..SimctlOutcome::ok_text(render_simctl_help())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::execute::SimctlOutcome;
+    use crate::parse_simctl_args;
+
+    fn refused(args: &[&str]) -> SimctlOutcome {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        parse_simctl_args(&args).unwrap_err().outcome()
+    }
+
+    #[test]
+    fn wrong_usage_prints_the_help_of_the_command_on_standard_error() {
+        for args in [
+            &["boot"][..],
+            &["clone"],
+            &["erase"],
+            &["launch", "booted"],
+            &["list", "--frobnicate"],
+            &["diagnose", "--frobnicate"],
+            &["io", "booted"],
+            &["io", "booted", "frobnicate"],
+            &["ui", "booted"],
+            &["pbcopy"],
+            &["runtime"],
+            &["template", "capture"],
+        ] {
+            let outcome = refused(args);
+            assert_eq!(outcome.exit_code, 117, "{args:?}");
+            assert_eq!(outcome.stdout, "", "{args:?}");
+            let usage = format!("Usage: simctl {} ", args[0]);
+            assert!(
+                outcome.stderr.contains(&usage),
+                "{args:?}: {}",
+                outcome.stderr
+            );
+        }
+    }
+
+    #[test]
+    fn an_option_in_the_place_of_the_device_is_an_invalid_device() {
+        for (args, message) in [
+            (
+                &["launch", "--frobnicate", "x", "app"][..],
+                "Invalid device: --frobnicate\n",
+            ),
+            (
+                &["launch", "--stdout", "/f", "x", "app"],
+                "Invalid device: --stdout\n",
+            ),
+            (
+                &["boot", "--arch=arm64", "x"],
+                "Invalid device or device pair: --arch=arm64\n",
+            ),
+            (
+                &["shutdown", "--frobnicate"],
+                "Invalid device: --frobnicate\n",
+            ),
+            (
+                &["spawn", "--frobnicate", "x", "ls"],
+                "Invalid device: --frobnicate\n",
+            ),
+            (&["bootstatus"], "Missing device\n"),
+        ] {
+            let outcome = refused(args);
+            assert_eq!(outcome.exit_code, 148, "{args:?}");
+            assert_eq!(outcome.stderr, message, "{args:?}");
+            assert_eq!(outcome.stdout, "", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_known_subcommand_the_general_help_goes_to_standard_output() {
+        for (args, stderr) in [
+            (&[][..], ""),
+            (&["--help"], ""),
+            (&["--frobnicate"], ""),
+            (&["frobnicate"], "Unrecognized subcommand: frobnicate\n"),
+        ] {
+            let outcome = refused(args);
+            assert_eq!(outcome.exit_code, 1, "{args:?}");
+            assert!(outcome.stdout.starts_with("usage: simctl "), "{args:?}");
+            assert_eq!(outcome.stderr, stderr, "{args:?}");
+        }
+    }
+}

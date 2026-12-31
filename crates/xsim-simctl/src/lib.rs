@@ -23,6 +23,7 @@ mod memory_kills;
 pub mod net_mock;
 mod ownership;
 pub mod parse_dev;
+mod parse_error;
 mod pbsync;
 pub mod preset;
 pub mod profiler;
@@ -45,9 +46,9 @@ pub mod xctest;
 pub use dev_ops::exec_frontmost;
 pub use io_cmd::import_mapped_document;
 pub use parse_dev::*;
+pub use parse_error::SimctlParseError;
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -56,12 +57,14 @@ use serde::{Deserialize, Serialize};
 pub const EXIT_OK: i32 = 0;
 /// Truthful unsupported feature exit code when an in-guest bridge is not yet wired.
 pub const EXIT_UNSUPPORTED: i32 = 2;
-/// BSD `EX_USAGE` exit code for CLI syntax/flag errors.
-pub const EXIT_USAGE: i32 = 64;
+/// Exit code of `xcrun simctl` for wrong usage of a subcommand.
+pub const EXIT_USAGE: i32 = 117;
 /// Apple `CoreSimulator` invalid device state exit code (`Unable to boot/shutdown device in current state`).
 pub const EXIT_INVALID_STATE: i32 = 149;
 /// Apple `CoreSimulator` missing/invalid device exit code (`No devices are booted.` / `Invalid device`).
-pub const EXIT_INVALID_DEVICE: i32 = 164;
+pub const EXIT_INVALID_DEVICE: i32 = 148;
+/// BSD `EX_USAGE`: `xsim-appctl` in the guest doesn't know the verb or its arguments.
+pub(crate) const APPCTL_USAGE: i32 = 64;
 
 /// Section scope filter accepted by `simctl list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -285,6 +288,8 @@ pub enum SimctlCommand {
     GetEnv { device: String, variable: String },
     /// `simctl help [subcommand]`
     Help { subcommand: Option<String> },
+    /// `simctl --version`
+    Version,
     /// `simctl xctest <parse|shard|coverage|merge-lcov|report|run> ...`
     XcTest { action: xctest::XctestAction },
     /// `simctl a11y <snapshot|diff|audit|ocr|tap> ...`
@@ -449,41 +454,6 @@ pub struct FullListJson {
     pub pairs: BTreeMap<String, serde_json::Value>,
 }
 
-/// Errors produced when parsing `simctl` arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SimctlParseError {
-    MissingSubcommand,
-    UnknownSubcommand(String),
-    UnknownFlag {
-        subcommand: &'static str,
-        flag: String,
-    },
-    MissingArg {
-        subcommand: &'static str,
-        arg: &'static str,
-    },
-}
-
-impl fmt::Display for SimctlParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingSubcommand => write!(f, "missing simctl subcommand"),
-            Self::UnknownSubcommand(cmd) => write!(f, "unsupported simctl subcommand: {cmd}"),
-            Self::UnknownFlag { subcommand, flag } => {
-                write!(f, "unknown flag {flag:?} for simctl {subcommand}")
-            }
-            Self::MissingArg { subcommand, arg } => {
-                write!(
-                    f,
-                    "missing required argument <{arg}> for simctl {subcommand}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for SimctlParseError {}
-
 /// Parse argument tokens after `simctl` (`args[0]` is the subcommand name).
 ///
 /// # Errors
@@ -547,6 +517,7 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "appinfo" => parse_pair_args("appinfo", rest)
             .map(|(device, bundle_id)| SimctlCommand::AppInfo { device, bundle_id }),
         "getenv" => extra_cmds::parse_getenv(rest),
+        "--version" => Ok(SimctlCommand::Version),
         "help" => Ok(SimctlCommand::Help {
             subcommand: rest.first().cloned(),
         }),
@@ -729,10 +700,15 @@ fn parse_device_with_flag(
     for tok in args {
         if tok == opt_flag {
             flag_set = true;
-        } else if tok.starts_with('-') || device.is_some() {
+        } else if device.is_some() {
             return Err(SimctlParseError::UnknownFlag {
                 subcommand,
                 flag: tok.clone(),
+            });
+        } else if tok.starts_with('-') {
+            return Err(SimctlParseError::NoSuchDevice {
+                subcommand,
+                name: tok.clone(),
             });
         } else {
             device = Some(tok.clone());
@@ -753,21 +729,21 @@ fn parse_bootstatus(args: &[String]) -> Result<SimctlCommand, SimctlParseError> 
     for tok in args {
         if tok == "-b" || tok == "--boot" {
             boot_if_needed = true;
-        } else if tok.starts_with('-') || device.is_some() {
+        } else if device.is_some() {
             return Err(SimctlParseError::UnknownFlag {
                 subcommand: "bootstatus",
                 flag: tok.clone(),
+            });
+        } else if tok.starts_with('-') {
+            return Err(SimctlParseError::NoSuchDevice {
+                subcommand: "bootstatus",
+                name: tok.clone(),
             });
         } else {
             device = Some(tok.clone());
         }
     }
-    let Some(device) = device else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand: "bootstatus",
-            arg: "device",
-        });
-    };
+    let device = device.ok_or(SimctlParseError::MissingDevice)?;
     Ok(SimctlCommand::BootStatus {
         device,
         boot_if_needed,
@@ -782,9 +758,9 @@ fn parse_single_device(sub: &'static str, args: &[String]) -> Result<String, Sim
         });
     };
     if dev.starts_with('-') {
-        return Err(SimctlParseError::UnknownFlag {
+        return Err(SimctlParseError::NoSuchDevice {
             subcommand: sub,
-            flag: dev.clone(),
+            name: dev.clone(),
         });
     }
     if let Some(extra) = rest.first() {
@@ -834,9 +810,9 @@ fn parse_spawn(mut args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
             (Some(("--arch", value)), _) if !value.is_empty() => (Some(value.to_owned()), tail),
             (None, Some((value, tail))) if flag == "-a" => (Some(value.clone()), tail),
             _ => {
-                return Err(SimctlParseError::UnknownFlag {
+                return Err(SimctlParseError::NoSuchDevice {
                     subcommand: "spawn",
-                    flag: flag.clone(),
+                    name: flag.clone(),
                 });
             }
         };
@@ -1198,15 +1174,15 @@ mod tests {
         ));
         assert!(matches!(
             parse_simctl_args(&vecs(&["boot", "--bogus"])),
-            Err(SimctlParseError::UnknownFlag { .. })
+            Err(SimctlParseError::NoSuchDevice { .. })
         ));
         assert!(matches!(
             parse_simctl_args(&vecs(&["shutdown", "--bogus", "booted"])),
-            Err(SimctlParseError::UnknownFlag { .. })
+            Err(SimctlParseError::NoSuchDevice { .. })
         ));
         assert!(matches!(
             parse_simctl_args(&vecs(&["standby", "--bogus"])),
-            Err(SimctlParseError::UnknownFlag { .. })
+            Err(SimctlParseError::NoSuchDevice { .. })
         ));
         assert!(matches!(
             parse_simctl_args(&vecs(&["standby", "dev1", "dev2"])),

@@ -57,5 +57,5 @@ fn internal_frontmost_unknown_device_fails_truthfully() {
 fn frontmost_is_not_a_simctl_verb() {
     let out = run(&["simctl", "frontmost", "booted"], true);
     assert_ne!(out.exit_code, 0);
-    assert_eq!(out.stdout, "");
+    assert_eq!(out.stderr, "Unrecognized subcommand: frontmost\n");
 }
