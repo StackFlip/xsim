@@ -1062,8 +1062,6 @@ def build_host_services_spec(
             METAL_SERVICE_NAME,
             "--vulkan-socket",
             darwin_path(metal_socket_container),
-            "--version",
-            "3",
         ]
         if not debug_logs:
             metal_env.append("XSIM_METAL_SERVER_FAST=1")

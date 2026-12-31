@@ -3291,6 +3291,15 @@ int main(void) { return calls; }
             self.assertEqual("XSIM_IOSURFACE_DIAG=1" in svcs["iosurface-remote-server"], diag)
             self.assertNotIn("XSIM_IOSURFACE_DIAG=1", svcs["sfb-listener"])
 
+    def test_metal_service_states_its_own_version(self) -> None:
+        specs = in_container_boot.build_host_services_spec(
+            width=1170, height=2532, scale=3, refresh_centihz=6000, metal_socket_container="/run/xsim/gpud.sock"
+        )
+        args = {name: command for name, _, _, _, command in specs}["metal-sim-server"]
+        self.assertIn("--vulkan-socket", args)
+        # An option here would hide the version that the image's service was built for.
+        self.assertNotIn("--version", args)
+
     def test_display_host_services_frame_trace_opt_in(self) -> None:
         default_svcs = {
             name: env_list
