@@ -481,6 +481,8 @@ class ParallelPreparationTests(unittest.TestCase):
         self.assertEqual(installed.read_bytes(), b"prebuilt")
         self.assertEqual(receipt, {"path": str(installed), "sha256": hashlib.sha256(b"prebuilt").hexdigest()})
         self.assertTrue(installed.stat().st_mode & 0o100)
+        # iOS names the program that copied by its file when an app wants to paste.
+        self.assertTrue(installed.samefile(self.bridges / "CoreSimulator-Bridge"))
         appctl.assert_not_called()
 
     def test_bridges_follow_the_architecture_of_the_image(self) -> None:

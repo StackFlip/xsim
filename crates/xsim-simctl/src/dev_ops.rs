@@ -12,8 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xsim_runtime::{CONTAINER_SESSION_MOUNT, DiscoveredRuntime};
 
 use crate::execute::{
-    SimctlContext, SimctlOutcome, appctl_darwin_path, appctl_failure_outcome, find_device_runtime,
-    push_fmt, resolve_booted_session, resolve_device_and_session,
+    SimctlContext, SimctlOutcome, appctl_darwin_path, appctl_failure_outcome,
+    clipboard_darwin_path, find_device_runtime, push_fmt, resolve_booted_session,
+    resolve_device_and_session,
 };
 use crate::ns_error::NsError;
 use crate::parse_dev::{
@@ -107,11 +108,12 @@ pub(crate) fn with_clipboard_file(
 ) -> Result<(String, Vec<u8>), SimctlOutcome> {
     let (dev, record, runtimes) = resolve_booted_session(ctx, selector).map_err(no_clipboard)?;
     let session = BootedSession::new(&dev, &record, &runtimes);
-    session.appctl(label)?;
+    let program = session.appctl(label)?;
+    let program = clipboard_darwin_path(session.runtime).unwrap_or(program);
     let name = format!("stage-pbcopy-{}.txt", nonce_tag());
     let failed = |err| SimctlOutcome::err(1, err);
     let (host_path, darwin_path) = stage_log_file(&record, &name, bytes).map_err(failed)?;
-    let printed = session.run(label, &args(darwin_path));
+    let printed = invoke_appctl(&record, &program, label, &args(darwin_path));
     let after = fs::read(&host_path)
         .map_err(|e| failed(format!("read `{}` failed: {e}", host_path.display())));
     drop(fs::remove_file(&host_path));

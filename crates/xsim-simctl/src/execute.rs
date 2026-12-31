@@ -2412,6 +2412,18 @@ pub(crate) fn appctl_darwin_path(rt: Option<&DiscoveredRuntime>) -> Option<Strin
     None
 }
 
+/// The same program under the name that iOS shows when an app wants to paste what it copied. Older prepared
+/// runtimes have only `xsim-appctl`.
+pub(crate) fn clipboard_darwin_path(rt: Option<&DiscoveredRuntime>) -> Option<String> {
+    const NAME: &str = "CoreSimulator-Bridge";
+    let appctl = appctl_darwin_path(rt)?;
+    let named = rt?.prepared_dir.join("bridges").join(NAME).is_file();
+    Some(match appctl.strip_suffix("xsim-appctl") {
+        Some(folder) if named => format!("{folder}{NAME}"),
+        _ => appctl,
+    })
+}
+
 pub(crate) fn parse_appctl_pid(stdout: &str) -> Option<u32> {
     let marker = "pid=";
     let pos = stdout.find(marker)?;
@@ -2821,6 +2833,17 @@ mod tests {
         assert_eq!(
             appctl_darwin_path(Some(&rt)),
             Some("/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/xsim-appctl".to_owned())
+        );
+        assert_eq!(
+            clipboard_darwin_path(Some(&rt)),
+            appctl_darwin_path(Some(&rt))
+        );
+        assert!(fs::write(bridges.join("CoreSimulator-Bridge"), b"").is_ok());
+        assert_eq!(
+            clipboard_darwin_path(Some(&rt)),
+            Some(
+                "/Volumes/SystemRoot/var/lib/xsim/prepared/bridges/CoreSimulator-Bridge".to_owned()
+            )
         );
         assert!(fs::remove_dir_all(&prep).is_ok());
     }

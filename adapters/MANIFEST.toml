@@ -5,7 +5,7 @@ milestone = "v1-dev"
 [[files]]
 path = "display/a11y_host_sim.c"
 group = "display"
-sha256 = "af08e38b0da6b580c06948dd5ef6fa2070477588f1be419a44a8838f6187f77c"
+sha256 = "8de3f2ec9b54998d1bf992955e15bda3af4a014049162a79ec7b78f95ae01021"
 
 [[files]]
 path = "display/apple_image.h"
@@ -170,7 +170,7 @@ sha256 = "baa06b3710c0b3193d99368b09957e8af90e5a7b9faed9344903dbfeed74f96a"
 [[files]]
 path = "display/net_proxy_sim.c"
 group = "display"
-sha256 = "63a043f6e8f064eafe6918a0439e405ed82da6633d6b319ad00c82f938454a0d"
+sha256 = "fef345312c762bece36ac3b95e129860205ec0a0a531c8ec7e6b007de8c0e9bf"
 
 [[files]]
 path = "display/protocol.h"

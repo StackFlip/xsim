@@ -125,7 +125,7 @@ int main(void) {
     const char *daemons[] = {
         "launchd_sim", "SpringBoard", "backboardd", "runningboardd", "lsd", "installd",
         "containermanagerd", "cfprefsd", "notifyd", "trustd", "securityd", "PosterBoard",
-        "iconservicesagent", "xsim-appctl"
+        "iconservicesagent", "xsim-appctl", "CoreSimulator-Bridge"
     };
     for (size_t i = 0; i < sizeof(daemons) / sizeof(*daemons); i++) {
         name = daemons[i];

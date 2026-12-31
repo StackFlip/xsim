@@ -43,6 +43,7 @@ pub mod snapshot;
 mod spawn;
 mod spawn_input;
 mod status_bar;
+mod status_bar_time;
 pub mod store;
 pub mod template;
 #[cfg(test)]
