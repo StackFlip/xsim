@@ -1327,6 +1327,17 @@ def set_application_accessibility(prefs_dir: Path, prepared: Path) -> None:
         return
 
 
+def forget_loaded_voices(prefs_dir: Path) -> None:
+    """Let iOS fill its voice database again: the database lasts one run, but this record of it stays."""
+    plist_path = prefs_dir / "com.apple.SpeakSelection.plist"
+    try:
+        prefs = plistlib.loads(plist_path.read_bytes())
+        if isinstance(prefs, dict) and prefs.pop("PreferencesLastLoadedOn", None) is not None:
+            plist_path.write_bytes(plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY))
+    except (OSError, ValueError, ExpatError):
+        return
+
+
 def resolve_job_plist(runtime_root: Path, label: str) -> Path:
     filename = JOB_FILE_NAMES.get(label, f"{label}.plist")
     for rel in ("System/Library/LaunchDaemons", "System/Library/LaunchAngels"):

@@ -407,6 +407,7 @@ def ensure_device_data(data_dir: Path) -> None:
             plist_path.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
             os.chmod(plist_path, 0o644)
     _readiness.set_application_accessibility(prefs_dir, Path(CONTAINER_PREPARED_MOUNT))
+    _readiness.forget_loaded_voices(prefs_dir)
     warning = data_dir / "var/run/memory_warning_simulation"
     if not warning.exists():
         warning.touch(mode=0o644)

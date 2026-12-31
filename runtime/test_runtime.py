@@ -4022,6 +4022,28 @@ int main(void) { return calls; }
                     in_container_boot.ensure_device_data(data)
                     self.assertEqual(ax_plist.read_bytes(), untouched)
 
+    def test_each_start_lets_ios_fill_its_voice_database_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            in_container_boot.ensure_device_data(data)
+            voices = data / "Library/Preferences/com.apple.SpeakSelection.plist"
+            self.assertFalse(voices.exists())
+            voices.write_bytes(plistlib.dumps({"PreferencesLastLoadedOn": {"OnDisk": 1.0}, "SpeakingRate": 0.4}))
+            os.chmod(voices, 0o600)
+            in_container_boot.ensure_device_data(data)
+            self.assertEqual(plistlib.loads(voices.read_bytes()), {"SpeakingRate": 0.4})
+            self.assertEqual(stat.S_IMODE(voices.stat().st_mode), 0o600)
+
+            for untouched in (
+                b"bplist00 truncated",
+                b"",
+                plistlib.dumps(["PreferencesLastLoadedOn"]),
+                plistlib.dumps({"SpeakingRate": 0.4}),
+            ):
+                voices.write_bytes(untouched)
+                in_container_boot.ensure_device_data(data)
+                self.assertEqual(voices.read_bytes(), untouched)
+
     def test_adhoc_codesign_emits_slot7_der_entitlements_and_hashes(self) -> None:
         # Minimal thin x86_64 Mach-O with __TEXT + __LINKEDIT and header room for LC_CODE_SIGNATURE
         text_seg = struct.pack(
