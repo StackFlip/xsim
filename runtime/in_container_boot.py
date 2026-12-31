@@ -159,6 +159,8 @@ FULL_ONLY_SYMLINK_JOBS = (
     "com.apple.sleepd",
     "com.apple.photos.ImageConversionService",
     "com.apple.photos.VideoConversionService",
+    # An app that opens the first share sheet does not wait for it, and shows no other app then.
+    "com.apple.sharingd",
 )
 
 FULL_ONDEMAND_EAGER_JOBS = ("com.apple.fontservicesd",)
@@ -181,6 +183,7 @@ BACKGROUND_PROGRAMS = (
     "assetsd",
     "searchd",
     "contactsd",
+    "sharingd",
     "NewsToday2",
     "CalendarWidgetExtension",
     "GeneralMapsWidget",

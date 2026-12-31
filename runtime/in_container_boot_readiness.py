@@ -81,7 +81,6 @@ APP_SERVICE_JOBS = (
     "com.apple.passd",
     "com.apple.quicklook.ThumbnailsAgent",
     "com.apple.remindd",
-    "com.apple.sharingd",
     "com.apple.siriactionsd",
     "com.apple.storekitd",
     "com.apple.syncdefaultsd",
