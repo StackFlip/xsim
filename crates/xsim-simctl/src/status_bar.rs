@@ -104,7 +104,7 @@ fn guest_args(all: &StatusBarOverrides, new: &StatusBarOverrides) -> Vec<String>
     let wifi_mode = all.wifi_mode.clone().filter(|_| !hides_wifi);
     let wifi_bars = number(all.wifi_bars).filter(|_| !hides_wifi);
     let options = [
-        ("--time", all.time.clone()),
+        ("--time", all.time.as_deref().map(shown_time)),
         ("--dataNetwork", all.data_network.clone()),
         ("--wifiMode", wifi_mode),
         ("--wifiBars", wifi_bars),
@@ -120,6 +120,11 @@ fn guest_args(all: &StatusBarOverrides, new: &StatusBarOverrides) -> Vec<String>
     std::iter::once("status-bar-override".to_owned())
         .chain(options.flatten())
         .collect()
+}
+
+/// Apple formats the time and drops " AM", but not the narrow space before it. iOS centres the text with it.
+fn shown_time(time: &str) -> String {
+    format!("{time}\u{202f}")
 }
 
 /// The list with Apple's numbers for the words.
@@ -143,7 +148,7 @@ fn describe(overrides: &StatusBarOverrides) -> String {
     };
     let mut out = format!("Current Status Bar Overrides:\n{}\n", "=".repeat(29));
     if let Some(time) = time {
-        push_fmt(&mut out, format_args!("Time: {time}\u{202f}\n"));
+        push_fmt(&mut out, format_args!("Time: {}\n", shown_time(time)));
     }
     let wifi = wifi_mode.is_some() || wifi_bars.is_some();
     let cellular = cellular_mode.is_some() || cellular_bars.is_some();
@@ -253,7 +258,7 @@ mod tests {
             [
                 "status-bar-override",
                 "--time",
-                "9:41",
+                "9:41\u{202f}",
                 "--dataNetwork",
                 "lte"
             ]
