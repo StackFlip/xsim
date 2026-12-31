@@ -32,6 +32,23 @@ extern uint32_t _xpc_shmem_get_mach_port(xpc_object_t);
 extern uint32_t bootstrap_port, mach_task_self_;
 extern int bootstrap_register(uint32_t, const char *, uint32_t);
 extern int mach_port_deallocate(uint32_t, uint32_t);
+extern int mach_port_allocate(uint32_t, uint32_t, uint32_t *);
+extern int mach_port_insert_right(uint32_t, uint32_t, uint32_t, uint32_t);
+extern int mach_port_mod_refs(uint32_t, uint32_t, uint32_t, int);
+extern int mach_port_request_notification(uint32_t, uint32_t, int, uint32_t, uint32_t, uint32_t, uint32_t *);
+extern int mach_msg(void *, int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern const unsigned char _dispatch_source_type_mach_recv;
+extern void *dispatch_source_create(const void *, uintptr_t, uintptr_t, dispatch_queue_t);
+extern void dispatch_source_set_event_handler_f(void *, void (*)(void *));
+extern void dispatch_source_set_cancel_handler_f(void *, void (*)(void *));
+extern void dispatch_source_cancel(void *);
+extern void dispatch_set_context(void *, void *);
+extern void dispatch_resume(void *);
+#define DARWIN_PORT_RIGHT_RECEIVE 1u
+#define DARWIN_MSG_MAKE_SEND 20u
+#define DARWIN_MSG_MAKE_SEND_ONCE 21u
+#define DARWIN_NOTIFY_NO_SENDERS 70
+#define DARWIN_RCV_MSG_NOW 0x102 /* MACH_RCV_MSG | MACH_RCV_TIMEOUT */
 extern const void *IOSurfaceLookupFromMachPort(uint32_t);
 extern unsigned long IOSurfaceGetWidth(const void *);
 extern unsigned long IOSurfaceGetHeight(const void *);
@@ -242,7 +259,8 @@ struct Peer {
 static const char *cfg_service = "com.apple.metal.simulator";
 static const char *cfg_dump_dir = 0;
 static const char *cfg_vulkan_socket = 0;
-static uint64_t cfg_version = 3;
+/* From version 4 on the driver asks for the limits of threadgroups, from 5 on for the values and handles of events. */
+static uint64_t cfg_version = 5;
 static uint64_t cfg_feature_profile = 0;
 static int g_fast_mode = 0;
 static int g_frame_trace = 0;
@@ -1747,6 +1765,126 @@ static int retain_process_peer(uint64_t pref)
     return 0;
 }
 
+/* `newSharedEventHandle` gives an app a port, which `newSharedEventWithHandle:` of any app brings back.
+ * Each handle has a port of its own, for as long as somebody has a right to send to it. */
+struct EventHandle {
+    uint32_t port;
+    uint32_t handle_ref;
+    uint64_t process_ref;
+    void *source;
+    struct EventHandle *next;
+};
+
+static struct EventHandle *g_event_handles;
+static uint32_t g_event_handles_lock;
+
+static void event_handle_cancelled(void *ctx)
+{
+    struct EventHandle *handle = ctx;
+    mach_port_mod_refs(mach_task_self_, handle->port, DARWIN_PORT_RIGHT_RECEIVE, -1);
+    free(handle);
+}
+
+/* Takes the handle out of the list. Whoever gets 1 has to end it. */
+static int unlink_event_handle(struct EventHandle *handle)
+{
+    int found = 0;
+    os_unfair_lock_lock(&g_event_handles_lock);
+    for (struct EventHandle **at = &g_event_handles; *at; at = &(*at)->next) {
+        if (*at != handle) continue;
+        *at = handle->next;
+        found = 1;
+        break;
+    }
+    os_unfair_lock_unlock(&g_event_handles_lock);
+    return found;
+}
+
+static void end_event_handle(struct EventHandle *handle)
+{
+    void *source = handle->source;
+    dispatch_source_cancel(source);
+    dispatch_release(source);
+}
+
+static void event_handle_message(void *ctx)
+{
+    struct EventHandle *handle = ctx;
+    struct { uint32_t bits, size, remote, local, voucher; int id; unsigned char rest[232]; } message;
+    memset(&message, 0, sizeof(message));
+    int rc = mach_msg(&message, DARWIN_RCV_MSG_NOW, 0, (uint32_t)sizeof(message), handle->port, 0, 0);
+    if (rc != 0 || message.id != DARWIN_NOTIFY_NO_SENDERS || !unlink_event_handle(handle)) return;
+    struct XsimMvhResp resp;
+    char err_buf[256];
+    size_t err_len = 0;
+    /* The process may be gone already, and its handles with it. */
+    (void)vulkan_rpc(XSIM_MVH_OP_DELETE_EVENT_HANDLE, handle->process_ref, handle->handle_ref, 0, 0, 0, -1,
+                     0, 0, &resp, err_buf, sizeof(err_buf) - 1, &err_len);
+    end_event_handle(handle);
+}
+
+/* The caller gets a right to send, or 0. */
+static uint32_t open_event_handle(uint64_t process_ref, uint32_t handle_ref)
+{
+    struct EventHandle *handle = calloc(1, sizeof(*handle));
+    if (!handle) return 0;
+    if (mach_port_allocate(mach_task_self_, DARWIN_PORT_RIGHT_RECEIVE, &handle->port) != 0) {
+        free(handle);
+        return 0;
+    }
+    uint32_t port = handle->port;
+    uint32_t previous = 0;
+    handle->process_ref = process_ref;
+    handle->handle_ref = handle_ref;
+    if (mach_port_insert_right(mach_task_self_, port, port, DARWIN_MSG_MAKE_SEND) != 0 ||
+        mach_port_request_notification(mach_task_self_, port, DARWIN_NOTIFY_NO_SENDERS, 0, port,
+                                       DARWIN_MSG_MAKE_SEND_ONCE, &previous) != 0 ||
+        !(handle->source = dispatch_source_create(&_dispatch_source_type_mach_recv, port, 0, 0))) {
+        mach_port_deallocate(mach_task_self_, port);
+        event_handle_cancelled(handle);
+        return 0;
+    }
+    dispatch_set_context(handle->source, handle);
+    dispatch_source_set_event_handler_f(handle->source, event_handle_message);
+    dispatch_source_set_cancel_handler_f(handle->source, event_handle_cancelled);
+    os_unfair_lock_lock(&g_event_handles_lock);
+    handle->next = g_event_handles;
+    g_event_handles = handle;
+    os_unfair_lock_unlock(&g_event_handles_lock);
+    dispatch_resume(handle->source);
+    return port;
+}
+
+/* The process and the reference of the handle with this port. */
+static int find_event_handle(uint32_t port, uint64_t *process_ref, uint32_t *handle_ref)
+{
+    int found = 0;
+    os_unfair_lock_lock(&g_event_handles_lock);
+    for (struct EventHandle *handle = g_event_handles; handle && !found; handle = handle->next) {
+        if (handle->port != port) continue;
+        *process_ref = handle->process_ref;
+        *handle_ref = handle->handle_ref;
+        found = 1;
+    }
+    os_unfair_lock_unlock(&g_event_handles_lock);
+    return found;
+}
+
+static void end_event_handles_of_process(uint64_t process_ref)
+{
+    for (;;) {
+        struct EventHandle *handle;
+        os_unfair_lock_lock(&g_event_handles_lock);
+        struct EventHandle **at = &g_event_handles;
+        while (*at && (*at)->process_ref != process_ref) at = &(*at)->next;
+        handle = *at;
+        if (handle) *at = handle->next;
+        os_unfair_lock_unlock(&g_event_handles_lock);
+        if (!handle) return;
+        end_event_handle(handle);
+    }
+}
+
 static int release_process_peer(uint64_t pref)
 {
     if (!pref) return 0;
@@ -1792,6 +1930,7 @@ static void release_peer_process(struct Peer *peer, uint64_t seq)
     if (last) {
         untrack_buffers_for_process(released_ref);
         untrack_iosurface_textures_for_process(released_ref);
+        end_event_handles_of_process(released_ref);
         if (vulkan_fd >= 0) {
             struct XsimMvhResp resp;
             char err_buf[256];
@@ -2812,6 +2951,74 @@ static void handle_argument_command(struct Peer *peer, uint64_t seq, const unsig
     }
 }
 
+/* Operation 41: the value that the GPU or an app gave the event. */
+static void handle_event_value(struct Peer *peer, uint64_t seq, uint32_t event_ref, xpc_object_t reply)
+{
+    struct XsimMvhResp resp = {0};
+    char err_buf[256];
+    size_t err_len = 0;
+    int rc = vulkan_rpc_peer(peer, XSIM_MVH_OP_EVENT_VALUE, peer->process_ref, event_ref, 0, 0, 0, -1, 0, 0,
+                             &resp, err_buf, sizeof(err_buf) - 1, &err_len);
+    if (rc != 0 || resp.status != 0) {
+        err_buf[err_len] = 0;
+        xpc_dictionary_set_string(reply, "error", err_len ? err_buf : "event value failed");
+        printf("metal-sim-server reply seq=%llu event op=41 rc=%d status=%u\n",
+               (unsigned long long)seq, rc, (unsigned)resp.status);
+        return;
+    }
+    /* The app may read what the GPU wrote before this value. */
+    if (resp.value1) wait_for_event_turn(peer->lane);
+    xpc_dictionary_set_data(reply, "replyData", &resp.value0, sizeof(resp.value0));
+}
+
+/* Message 17: a port for the event. */
+static void handle_new_event_handle(struct Peer *peer, uint64_t seq, xpc_object_t event, xpc_object_t reply)
+{
+    struct XsimMvhResp resp = {0};
+    char err_buf[256];
+    size_t err_len = 0;
+    uint32_t port = 0;
+    int rc = vulkan_rpc_peer(peer, XSIM_MVH_OP_NEW_EVENT_HANDLE, peer->process_ref,
+                             xpc_dictionary_get_uint64(event, "eventRef"), 0, 0, 0, -1, 0, 0,
+                             &resp, err_buf, sizeof(err_buf) - 1, &err_len);
+    if (rc == 0 && resp.status == 0) port = open_event_handle(peer->process_ref, (uint32_t)resp.value0);
+    if (!port) {
+        err_buf[err_len] = 0;
+        xpc_dictionary_set_string(reply, "error", err_len ? err_buf : "new event handle failed");
+        printf("metal-sim-server reply seq=%llu messageType=17 rc=%d status=%u\n",
+               (unsigned long long)seq, rc, (unsigned)resp.status);
+        return;
+    }
+    xpc_dictionary_set_mach_send(reply, "eventPort", port);
+    xpc_dictionary_set_uint64(reply, "labelTraceID", 0);
+    mach_port_deallocate(mach_task_self_, port);
+}
+
+/* Message 18: an event of this app from the port of a handle. */
+static void handle_new_event_with_handle(struct Peer *peer, uint64_t seq, xpc_object_t event, xpc_object_t reply)
+{
+    struct XsimMvhResp resp = {0};
+    char err_buf[256];
+    size_t err_len = 0;
+    uint64_t owner_ref = 0;
+    uint32_t handle_ref = 0;
+    int rc = -1;
+    uint32_t port = xpc_dictionary_copy_mach_send(event, "eventPort");
+    if (port && find_event_handle(port, &owner_ref, &handle_ref)) {
+        rc = vulkan_rpc_peer(peer, XSIM_MVH_OP_NEW_EVENT_WITH_HANDLE, peer->process_ref, owner_ref, handle_ref,
+                             0, 0, -1, 0, 0, &resp, err_buf, sizeof(err_buf) - 1, &err_len);
+    }
+    if (port) mach_port_deallocate(mach_task_self_, port);
+    if (rc == 0 && resp.status == 0 && resp.value0 != 0 && resp.value0 <= 0xffffffffULL) {
+        set_new_object_ref_reply_data(reply, 1, (uint32_t)resp.value0);
+        return;
+    }
+    err_buf[err_len] = 0;
+    set_new_object_error_reply_data(reply, err_len ? err_buf : "unknown event handle");
+    printf("metal-sim-server reply seq=%llu messageType=18 port=%u rc=%d status=%u\n",
+           (unsigned long long)seq, (unsigned)port, rc, (unsigned)resp.status);
+}
+
 /* Operations 28 (new), 29 (notify at a value) and 30 (set the value) on events. */
 static void handle_event_command(struct Peer *peer, uint64_t seq, const unsigned char *cmd,
                                  size_t cmd_len, xpc_object_t reply)
@@ -2860,6 +3067,10 @@ static void handle_vulkan_dispatch(struct Peer *peer, uint64_t seq,
     }
     if (cmd_ptr && cmd_len >= 12 && cmd_op >= 1u && cmd_op <= 4u) {
         handle_vulkan_object_command(peer, seq, 12, 1, event, reply);
+        return;
+    }
+    if (cmd_ptr && cmd_len >= 12 && cmd_op == 41u) {
+        handle_event_value(peer, seq, read_u32_le((const unsigned char *)cmd_ptr + 8), reply);
         return;
     }
     if (cmd_ptr && cmd_len >= 12 && (cmd_op == 28u || cmd_op == 30u)) {
@@ -4585,9 +4796,12 @@ static void handle_peer_event(struct Peer *peer, xpc_object_t event)
         size_t cmd_len = 0;
         const void *cmd = xpc_dictionary_get_data(event, "command", &cmd_len);
         handle_event_command(peer, seq, cmd, cmd_len, reply);
+    } else if (vulkan_fd >= 0 && has_msg_type && msg_type == 17) {
+        handle_new_event_handle(peer, seq, event, reply);
+    } else if (vulkan_fd >= 0 && has_msg_type && msg_type == 18) {
+        handle_new_event_with_handle(peer, seq, event, reply);
     } else if (vulkan_fd >= 0) {
-        if (has_msg_type && (msg_type == 16 || msg_type == 17 ||
-                             msg_type == 18 || msg_type == 21 || msg_type == 51)) {
+        if (has_msg_type && (msg_type == 16 || msg_type == 21 || msg_type == 51)) {
             xpc_dictionary_set_string(reply, "error", "Unsupported in Step 3b Vulkan host");
             printf("metal-sim-server reply seq=%llu messageType=%llu unsupported_error_set=1\n",
                    (unsigned long long)seq, (unsigned long long)msg_type);

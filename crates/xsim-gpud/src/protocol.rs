@@ -63,6 +63,15 @@ pub const OP_CONSTANT_DATA_OFFSET: u32 = 41;
 pub const OP_GPU_ADDRESS: u32 = 42;
 /// `gpuResourceID` of texture or sampler `arg0`.
 pub const OP_GPU_RESOURCE_ID: u32 = 43;
+/// The value of event `arg0`, and 1 when the GPU or another process raised it since this process last
+/// set or read it.
+pub const OP_EVENT_VALUE: u32 = 44;
+/// A handle of event `arg0`.
+pub const OP_NEW_EVENT_HANDLE: u32 = 45;
+/// The event of handle `arg1` that process `arg0` made.
+pub const OP_NEW_EVENT_WITH_HANDLE: u32 = 46;
+/// Nobody has handle `arg0` any more.
+pub const OP_DELETE_EVENT_HANDLE: u32 = 47;
 
 pub const WRITTEN_LAZY_GPU_BIT: u32 = 0x8000_0000;
 pub const WRITTEN_SHMEM_BUF_BIT: u32 = 0x4000_0000;

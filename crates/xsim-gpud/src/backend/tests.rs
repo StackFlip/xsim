@@ -598,7 +598,8 @@ fn live_lavapipe_waits_end_with_their_event_or_process() {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
-    for delete in [true, false] {
+    let other = host.new_process();
+    for (delete, shared) in [(true, false), (true, true), (false, false), (false, true)] {
         let pref = host.new_process();
         let queue = host.new_command_queue(pref, 64).expect("queue");
         let event = host.new_event(pref).expect("event");
@@ -611,12 +612,78 @@ fn live_lavapipe_waits_end_with_their_event_or_process() {
             true,
         )
         .expect("submit");
+        if shared {
+            let handle = host.new_event_handle(pref, event).expect("handle");
+            host.new_event_with_handle(other, pref, handle)
+                .expect("event of the handle");
+        }
         if delete {
             assert_eq!(host.delete_object(pref, 1013, u64::from(event)), Ok(true));
             assert!(host.set_event_value(pref, event, 3).is_err());
         }
         assert!(host.release_process(pref), "release must not wait forever");
     }
+    assert!(host.release_process(other));
+    assert!(host.shutdown());
+}
+
+/// `signaledValue` is the value of the GPU, and a handle leads another process to the same event.
+#[test]
+fn live_lavapipe_shared_events_show_the_gpu_value_and_travel_as_handles() {
+    let _guard = LIVE_VULKAN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let host = VulkanHost::open(None, BackendPreference::Lavapipe, 4, None, None).expect("open");
+    let (first, second) = (host.new_process(), host.new_process());
+    let queue = host.new_command_queue(first, 64).expect("queue");
+    let event = host.new_event(first).expect("event");
+    let submit = |segment: Vec<u8>| {
+        host.submit_command_buffer_with_options(
+            first,
+            queue,
+            1,
+            1,
+            &pack_test_segments(&[segment]),
+            true,
+        )
+        .expect("submit")
+    };
+    assert_eq!(host.event_value(first, event), Ok((0, false)));
+    host.set_event_value(first, event, 3).expect("set");
+    assert_eq!(host.event_value(first, event), Ok((3, false)));
+
+    submit(event_segment(401, event, 7));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = (3, false);
+    while seen.0 != 7 && Instant::now() < deadline {
+        seen = host.event_value(first, event).expect("value");
+    }
+    assert_eq!(seen, (7, true), "the value of the GPU is news once");
+    assert_eq!(host.event_value(first, event), Ok((7, false)));
+
+    let handle = host.new_event_handle(first, event).expect("handle");
+    let theirs = host
+        .new_event_with_handle(second, first, handle)
+        .expect("event of the handle");
+    assert_eq!(host.event_value(second, theirs), Ok((7, true)));
+    host.set_event_value(second, theirs, 9).expect("set");
+    assert_eq!(host.event_value(first, event), Ok((9, true)));
+
+    // The handle keeps the event of a deleted object, and the other process keeps the event.
+    assert_eq!(host.delete_object(first, 1013, u64::from(event)), Ok(true));
+    let again = host
+        .new_event_with_handle(first, first, handle)
+        .expect("event of the handle");
+    assert_eq!(host.event_value(first, again), Ok((9, true)));
+    assert_eq!(host.delete_event_handle(first, handle), Ok(true));
+    assert_eq!(host.delete_event_handle(first, handle), Ok(false));
+    assert!(host.new_event_with_handle(second, first, handle).is_err());
+    assert!(host.event_value(first, event).is_err());
+    assert!(host.new_event_handle(first, event).is_err());
+
+    assert!(host.release_process(first));
+    assert_eq!(host.event_value(second, theirs), Ok((9, false)));
+    assert!(host.release_process(second));
     assert!(host.shutdown());
 }
 
