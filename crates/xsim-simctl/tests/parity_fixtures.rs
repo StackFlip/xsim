@@ -552,7 +552,7 @@ fn install_xcarchive_resolves_only_the_application_and_rejects_root_links() -> s
     fs::write(&outside, b"outside")?;
     std::os::unix::fs::symlink(&outside, &archive)?;
     let rejected = install();
-    assert_eq!(rejected.exit_code, 1);
+    assert_eq!(rejected.exit_code, 42);
     assert!(rejected.stderr.contains("symlink"), "{}", rejected.stderr);
     fs::remove_file(&archive)?;
 

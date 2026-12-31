@@ -103,19 +103,15 @@ pub(crate) fn installed(rt: &DiscoveredRuntime) -> Vec<DeviceTypeEntry> {
     entries
 }
 
-pub(crate) fn select(rt: &DiscoveredRuntime, selector: &str) -> Result<DiscoveredRuntime, String> {
+pub(crate) fn select(rt: &DiscoveredRuntime, selector: &str) -> Option<DiscoveredRuntime> {
     let selector = selector.trim();
-    let entry = installed(rt)
-        .into_iter()
-        .find(|entry| {
-            entry.name.eq_ignore_ascii_case(selector)
-                || entry.identifier.eq_ignore_ascii_case(selector)
-        })
-        .ok_or_else(|| format!("invalid device type `{selector}` for {}", rt.runtime_name))?;
+    let entry = installed(rt).into_iter().find(|entry| {
+        entry.name.eq_ignore_ascii_case(selector) || entry.identifier.eq_ignore_ascii_case(selector)
+    })?;
     let mut selected = rt.clone();
     selected.device_type_identifier = entry.identifier;
     selected.device_type_name = entry.name;
-    Ok(selected)
+    Some(selected)
 }
 
 #[cfg(test)]
@@ -185,7 +181,7 @@ mod tests {
                 ("iPhone 17e".to_owned(), false),
             ]
         );
-        assert!(select(runtime, "iPhone 15").is_err());
+        assert!(select(runtime, "iPhone 15").is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }

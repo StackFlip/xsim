@@ -328,7 +328,13 @@ pub(crate) fn boot_with_progress(
             .ok_or("invalid preset timezone")?;
         env.insert("XSIM_HOST_TZ".to_owned(), zone.to_owned());
     }
-    let selected = crate::device_types::select(rt, &dev.device_type_identifier)?;
+    let device_type = &dev.device_type_identifier;
+    let selected = crate::device_types::select(rt, device_type).ok_or_else(|| {
+        format!(
+            "device type {device_type} is not installed for {}",
+            rt.runtime_name
+        )
+    })?;
     boot_device_with_progress(
         &ctx.paths,
         &selected,

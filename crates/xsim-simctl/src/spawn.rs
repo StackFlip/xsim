@@ -14,24 +14,21 @@ use xsim_runtime::{
     CONTAINER_SESSION_MOUNT, ContainerEngine, SpawnEnv, build_exec_spawn_argv_with_env,
 };
 
-use crate::EXIT_UNSUPPORTED;
 use crate::dev_ops::nonce_tag;
 use crate::execute::{SimctlContext, SimctlOutcome, find_device_runtime, resolve_booted_session};
 use crate::launch::{AppLogs, create_log, end_on_interrupt, refuse_arch};
+use crate::ns_error::{NsError, no_such_file};
 use crate::session::{
     BOOTSTRAP_LAUNCH_TIMEOUT_ENV, extract_simctl_child_env, merge_launcher_diag,
     record_spawn_fault_if_any, spawn_in_device_with_env,
 };
 use crate::spawn_input::{self, Feed};
 use crate::store::SessionRecord;
+use crate::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED};
 
 /// Folders of the runtime that a bare program name is looked up in.
 const PROGRAM_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 /// `ENOENT`, the code of the error below.
-const EXIT_NO_PROGRAM: i32 = 2;
-const NO_PROGRAM: &str =
-    "An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=2):
-The operation couldn’t be completed. No such file or directory";
 /// Exit code of a program that wrote to a closed pipe.
 const EXIT_SIGPIPE: i32 = 141;
 /// The head of the error output that the fault log keeps.
@@ -62,6 +59,10 @@ pub(crate) fn exec_spawn(
     }
     let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(tuple) => tuple,
+        Err(out) if out.exit_code == EXIT_INVALID_STATE => {
+            return NsError::sim(405)
+                .outcome(&["Process spawn via launchd failed because device is not booted."]);
+        }
         Err(out) => return out,
     };
     let runtime = find_device_runtime(&runtimes, &dev);
@@ -77,7 +78,7 @@ pub(crate) fn exec_spawn(
     });
     let program = match Program::locate(&record.session_dir, root.as_deref(), binary) {
         Ok(Some(program)) => program,
-        Ok(None) => return SimctlOutcome::err(EXIT_NO_PROGRAM, NO_PROGRAM.to_owned()),
+        Ok(None) => return no_such_file(),
         Err(err) => return SimctlOutcome::err(1, format!("simctl spawn {binary}: {err}")),
     };
     let mut child_env = extract_simctl_child_env(&ctx.env_vars);

@@ -728,7 +728,7 @@ fn offline_install_uses_discovered_runtime_and_copies_prepared_ipa() {
     fixture.app(&encrypted, "iPhoneOS");
     fixture.archive("ipa", "");
     let result = execute_simctl(&cmd, &ctx);
-    assert_eq!(result.exit_code, 1);
+    assert_eq!(result.exit_code, 42);
     assert_eq!(result.stdout, "");
     assert!(result.stderr.contains("FairPlay"));
     assert!(fs::read_dir(scratch_parent).unwrap().next().is_none());

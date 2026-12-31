@@ -17,6 +17,7 @@ use crate::execute::{
     LoadedState, SimctlContext, SimctlOutcome, active_state_label, booted_flags_for_selector,
     find_device_runtime, json_outcome, load_reconciled_state, resolve_device_and_session,
 };
+use crate::ns_error::{NsError, not_booted};
 use crate::parse_error::wrong_usage;
 use crate::session::{SessionState, ensure_device_dir, remove_dir_tree};
 use crate::store::{
@@ -25,7 +26,7 @@ use crate::store::{
     read_app_plist, resolve_device, resolve_pair, save_device_set, update_device_set, write_atomic,
 };
 use crate::template::clone_data_tree;
-use crate::{EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_USAGE, SimctlCommand, SimctlParseError};
+use crate::{EXIT_INVALID_DEVICE, EXIT_USAGE, SimctlCommand, SimctlParseError};
 
 const PEM_BEGIN_CERT: &str = "-----BEGIN CERTIFICATE-----";
 const PEM_END_CERT: &str = "-----END CERTIFICATE-----";
@@ -460,7 +461,7 @@ pub(crate) fn exec_rename(ctx: &SimctlContext, device_sel: &str, name: &str) -> 
 
 /// Execute `simctl pair <watch device> <phone device>`.
 pub(crate) fn exec_pair(ctx: &SimctlContext, watch_sel: &str, phone_sel: &str) -> SimctlOutcome {
-    let mut exit_code = 1;
+    let mut refused = None;
     let result = update_device_set(&ctx.paths, |set| {
         // Boot flags are positional and must refer to this locked device ordering.
         let flags = if watch_sel == "booted" || phone_sel == "booted" {
@@ -470,13 +471,14 @@ pub(crate) fn exec_pair(ctx: &SimctlContext, watch_sel: &str, phone_sel: &str) -
         };
         let mut resolve = |selector| {
             resolve_device(&set.devices, &flags, selector).map_err(|(code, message)| {
-                exit_code = code;
-                message
+                refused = Some(SimctlOutcome::err(code, message));
+                String::new()
             })
         };
         let watch = resolve(watch_sel)?;
         let phone = resolve(phone_sel)?;
-        validate_watch_phone_pair(set, watch, phone)?;
+        validate_watch_phone_pair(set, watch, phone)
+            .inspect_err(|reason| refused = Some(not_pairable(reason)))?;
         let pair_udid = generate_uuid_v4_upper()?;
         deactivate_related_pairs(&mut set.pairs, &watch.udid, &phone.udid);
         set.pairs.push(StoredPair {
@@ -489,8 +491,14 @@ pub(crate) fn exec_pair(ctx: &SimctlContext, watch_sel: &str, phone_sel: &str) -
     });
     match result {
         Ok(pair_udid) => SimctlOutcome::ok_text(format!("{pair_udid}\n")),
-        Err(err) => SimctlOutcome::err(exit_code, err),
+        Err(err) => refused.unwrap_or_else(|| SimctlOutcome::err(1, err)),
     }
+}
+
+fn not_pairable(reason: &str) -> SimctlOutcome {
+    let lines = ["Unable to pair devices", reason];
+    let cause = NsError::new("com.apple.CoreSimulator.SimDevicePairingTest", 2);
+    NsError::sim(403).outcome_from(&lines, cause, &lines)
 }
 
 /// Execute `simctl unpair <pair>`.
@@ -558,12 +566,8 @@ pub(crate) fn exec_keychain(
             crate::EXIT_UNSUPPORTED,
             "simctl keychain: in-guest appctl bridge is unavailable",
         ),
-        (SessionState::Booting, _) => {
-            SimctlOutcome::err(EXIT_INVALID_STATE, "simctl keychain: device is booting")
-        }
-        (SessionState::Standby, _) => {
-            SimctlOutcome::err(EXIT_INVALID_STATE, "simctl keychain: device is in standby")
-        }
+        (SessionState::Booting, _) => not_booted("Booting"),
+        (SessionState::Standby, _) => not_booted("Standby"),
         (SessionState::Dead, _) => match crate::execute::offline_guard(ctx, &device) {
             Ok(_guard) => apply_keychain(ctx, &device, action, None),
             Err(err) => err,
@@ -663,10 +667,7 @@ fn booted_device_apps(
         .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
     if sess_state != SessionState::Booted {
         let state_label = active_state_label(sess_state).unwrap_or("Shutdown");
-        return Err(SimctlOutcome::err(
-            EXIT_INVALID_STATE,
-            format!("Unable to list apps in current state: {state_label}"),
-        ));
+        return Err(not_booted(state_label));
     }
     let runtime_root =
         find_device_runtime(&runtimes, &device).map(|rt| rt.manifest.runtime_root.clone());
@@ -685,10 +686,7 @@ pub(crate) fn exec_getenv(ctx: &SimctlContext, device_sel: &str, variable: &str)
         };
     if sess_state != SessionState::Booted {
         let state_label = active_state_label(sess_state).unwrap_or("Shutdown");
-        return SimctlOutcome::err(
-            EXIT_INVALID_STATE,
-            format!("Unable to read environment in current state: {state_label}"),
-        );
+        return not_booted(state_label);
     }
     let env_map = maybe_rec
         .as_ref()
@@ -885,7 +883,7 @@ fn install_certs(
     } else {
         match fs::read(path) {
             Ok(bytes) => bytes,
-            Err(err) => return SimctlOutcome::err(1, format!("read {}: {err}", path.display())),
+            Err(err) => return not_a_certificate(&format!("{}: {err}", path.display())),
         }
     };
     // Preserve offline staging of opaque DER sequences accepted by the original
@@ -902,11 +900,14 @@ fn install_certs(
     }
     let ders = match parse_certificates(&raw) {
         Ok(list) => list,
-        Err(err) => return SimctlOutcome::err(1, err),
+        Err(err) => return not_a_certificate(&err),
     };
     let rows: Result<Vec<_>, _> = ders.iter().map(|der| trust_row(der)).collect();
-    let result = rows.and_then(|rows| {
-        write_cert_artifacts(keychains_dir, &ders, kind, ctx.engine)?;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(err) => return not_a_certificate(&err),
+    };
+    let result = write_cert_artifacts(keychains_dir, &ders, kind, ctx.engine).and_then(|()| {
         if live.is_none() || kind != "root" {
             write_trust_store(keychains_dir, &rows)?;
         }
@@ -931,6 +932,14 @@ fn install_certs(
         }
     }
     SimctlOutcome::ok_text(String::new())
+}
+
+fn not_a_certificate(detail: &str) -> SimctlOutcome {
+    NsError::posix(22).request(
+        "Simulator device failed to complete the requested operation.",
+        &format!("Failed to read certificate ({detail})"),
+        "Certificate is not a supported CER or PEM certificate file",
+    )
 }
 
 struct TrustRow<'a> {

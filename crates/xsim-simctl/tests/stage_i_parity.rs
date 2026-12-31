@@ -445,7 +445,7 @@ fn concurrent_pairing_commits_once_and_preserves_selector_errors() {
     ] {
         assert_eq!(run_cmd(&ctx, &args).exit_code, EXIT_INVALID_DEVICE);
     }
-    assert_eq!(run_cmd(&ctx, &["pair", "P", "W"]).exit_code, 1);
+    assert_eq!(run_cmd(&ctx, &["pair", "P", "W"]).exit_code, 147);
     let start = Barrier::new(8);
     let results = thread::scope(|scope| {
         let workers: Vec<_> = (0..8)
@@ -463,7 +463,7 @@ fn concurrent_pairing_commits_once_and_preserves_selector_errors() {
     });
     assert_eq!(results.iter().filter(|r| r.exit_code == EXIT_OK).count(), 1);
     for rejected in results.iter().filter(|r| r.exit_code != EXIT_OK) {
-        assert_eq!(rejected.exit_code, 1);
+        assert_eq!(rejected.exit_code, 147);
         assert!(rejected.stderr.contains("already paired"));
     }
     let set = load_device_set(&ctx.paths).unwrap();

@@ -4,6 +4,7 @@ use std::fmt;
 
 use crate::command_table::{find_by_cli, render_command_help, render_simctl_help};
 use crate::execute::SimctlOutcome;
+use crate::ns_error::NsError;
 use crate::{EXIT_INVALID_DEVICE, EXIT_USAGE};
 
 /// Parse failure for a `simctl` invocation.
@@ -29,6 +30,8 @@ pub enum SimctlParseError {
     MissingDevice,
     /// `--set` with a folder that isn't there.
     MissingSet(String),
+    /// A number outside of its range. The simulator refuses it on a Mac.
+    OutOfRange(String),
     /// A valid option of Apple's tool that xsim doesn't have.
     Unsupported(&'static str),
 }
@@ -52,6 +55,7 @@ impl fmt::Display for SimctlParseError {
             }
             Self::MissingDevice => write!(f, "Missing device"),
             Self::MissingSet(path) => write!(f, "Provided set path does not exist: {path}"),
+            Self::OutOfRange(message) => f.write_str(message),
             Self::Unsupported(option) => write!(f, "{option} is not supported"),
         }
     }
@@ -73,6 +77,11 @@ impl SimctlParseError {
             Self::NoSuchDevice { .. } | Self::MissingDevice => {
                 SimctlOutcome::err(EXIT_INVALID_DEVICE, self.to_string())
             }
+            Self::OutOfRange(message) => NsError::posix(22).request(
+                "Simulator device failed to complete the requested operation.",
+                message,
+                "Invalid argument",
+            ),
             Self::MissingSet(_) | Self::Unsupported(_) => SimctlOutcome::err(1, self.to_string()),
         }
     }
@@ -176,6 +185,23 @@ mod tests {
             assert_eq!(outcome.stderr, message, "{args:?}");
             assert_eq!(outcome.stdout, "", "{args:?}");
         }
+    }
+
+    #[test]
+    fn a_number_out_of_range_fails_as_in_the_simulator() {
+        let outcome = refused(&["status_bar", "x", "override", "--batteryLevel", "101"]);
+        assert_eq!(outcome.exit_code, 22);
+        assert!(
+            outcome
+                .stderr
+                .contains("Invalid value for battery level: expected 0-100"),
+            "{}",
+            outcome.stderr
+        );
+        assert_eq!(
+            refused(&["status_bar", "x", "override", "--batteryLevel", "x"]).exit_code,
+            117
+        );
     }
 
     #[test]

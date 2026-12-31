@@ -18,8 +18,7 @@ use crate::execute::{
 use crate::session::SessionState;
 use crate::store::StoredDevice;
 use crate::{
-    EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, RuntimeAction, RuntimeListJson,
-    SimctlCommand, SimctlParseError,
+    EXIT_INVALID_STATE, EXIT_OK, RuntimeAction, RuntimeListJson, SimctlCommand, SimctlParseError,
 };
 
 const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
@@ -254,6 +253,9 @@ pub(crate) fn check_pinned_platform(pin: &OciImagePin, host: AbiHostArch) -> Res
     check_image_platform(host, &pin.platform).map_err(|problem| problem.advice())
 }
 
+/// Exit code of `runtime` for something that isn't there.
+const ENOENT: i32 = 2;
+
 fn exec_runtime_add(
     ctx: &SimctlContext,
     path: &Path,
@@ -274,6 +276,13 @@ fn exec_runtime_add(
         && let Err(err) = check_pinned_platform(&pin, current_host_arch())
     {
         return SimctlOutcome::err(1, err);
+    }
+    if !path.exists() {
+        let path = path.display();
+        return SimctlOutcome::err(
+            ENOENT,
+            format!("({ENOENT}) No such file or directory: {path}"),
+        );
     }
     let mut buffered_stderr = String::new();
     let mut emit = |line: &str| {
@@ -328,11 +337,11 @@ fn exec_runtime_delete(ctx: &SimctlContext, target: &str, dry_run: bool) -> Simc
         Err(err) => return SimctlOutcome::err(1, err),
     };
     let Some(matched) = find_runtime_match(&state.runtimes, target) else {
+        let folder = ctx.paths.runtimes_dir.display();
         return SimctlOutcome::err(
-            EXIT_INVALID_DEVICE,
+            ENOENT,
             format!(
-                "Invalid runtime `{target}`: not found under XSIM_RUNTIMES_DIR ({})",
-                ctx.paths.runtimes_dir.display()
+                "No runtime disk images or bundles found matching '{target}' in {folder}. Try 'runtime list'.\nNo matching images found to delete"
             ),
         );
     };

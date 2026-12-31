@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::execute::SimctlOutcome;
+use crate::ns_error::NsError;
 use crate::screen_mask::{self, Mask};
 use crate::session::{unix_http_get, unix_http_post};
 use crate::{IoAction, SimctlParseError};
@@ -299,13 +300,19 @@ pub(crate) fn record_video(
             drop(io::stderr().write_all(text.as_bytes()));
         }
     };
+    if path.exists() && !force {
+        return NsError::posix(17).outcome(&[
+            "Error: cannot save recorded video output into a file that already exists (use -f to override).",
+            "File exists",
+        ]);
+    }
     let control = Control {
         mask,
         duration,
         stop: &|| signalled.load(Ordering::Relaxed),
         started: &|| say("Recording started\n"),
     };
-    match record(socket, path, force, &control) {
+    match record(socket, path, &control) {
         Ok(()) => SimctlOutcome::ok_text(format!("Wrote video to: {}\n", path.display())),
         Err(err) => SimctlOutcome::err(1, err),
     }
@@ -320,15 +327,9 @@ fn watch_signals(flag: &Arc<AtomicBool>) -> io::Result<()> {
     Ok(())
 }
 
-fn record(socket: &Path, path: &Path, force: bool, control: &Control<'_>) -> Result<(), String> {
+fn record(socket: &Path, path: &Path, control: &Control<'_>) -> Result<(), String> {
     if path == Path::new("-") {
         return Err("recordVideo needs a file, not standard output".to_owned());
-    }
-    if path.exists() && !force {
-        let path = path.display();
-        return Err(format!(
-            "`{path}` already exists (use --force to replace it)"
-        ));
     }
     let mut packets = Packets::connect(socket)?;
     let first = packets.first(control)?;
@@ -843,13 +844,14 @@ mod tests {
             stop: &|| begin.elapsed() > Duration::from_secs(1),
             started: &|| assert!(path.exists(), "programs wait for the file"),
         };
-        assert_eq!(record(&socket, &path, false, &control), Ok(()));
+        assert_eq!(record(&socket, &path, &control), Ok(()));
         let secs = movie_secs(&path);
         assert!((0.7..2.5).contains(&secs), "{secs}");
 
-        let again = record(&socket, &path, false, &control).unwrap_err();
-        assert!(again.contains("--force"), "{again}");
         let second = Some(Duration::from_secs(1));
+        let again = record_video(&socket, &path, false, (second, Mask::Ignored), false);
+        assert_eq!(again.exit_code, 17);
+        assert!(again.stderr.contains("use -f"), "{}", again.stderr);
         let outcome = record_video(&socket, &path, true, (second, Mask::Ignored), false);
         assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
         assert!((0.7..2.5).contains(&movie_secs(&path)));

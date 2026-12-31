@@ -15,17 +15,21 @@ use crate::execute::{
     SimctlContext, SimctlOutcome, appctl_darwin_path, appctl_failure_outcome, find_device_runtime,
     resolve_booted_session, resolve_device_and_session,
 };
+use crate::ns_error::NsError;
 use crate::parse_dev::{
     BiometricAction, BiometricOp, LocationAction, LogAction, Predicate, PrivacyAction,
     StatusBarAction, StatusBarOverrides, UiAction, UiContentSize, UiKeyboardMode, UiOrientation,
     valid_locale,
 };
+use crate::parse_error::wrong_usage;
 use crate::session::{
     ServeHealth, SessionState, probe_serve_health_with_frame_stats, spawn_in_device_with_env,
     unix_http_post,
 };
 use crate::store::{SessionRecord, StoredDevice, device_layout};
-use crate::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE};
+use crate::{APPCTL_USAGE, EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE};
+
+const FAILED_REQUEST: &str = "Simulator device failed to complete the requested operation.";
 
 const MAX_PUSH_BYTES: usize = 4096;
 const PUSH_TARGET: &str = "Simulator Target Bundle";
@@ -81,6 +85,19 @@ pub(crate) fn exec_pbcopy(ctx: &SimctlContext, selector: &str) -> SimctlOutcome 
     }
 }
 
+/// The clipboard commands have their own words for a device that isn't booted.
+fn no_clipboard(out: SimctlOutcome) -> SimctlOutcome {
+    if out.exit_code != EXIT_INVALID_STATE {
+        return out;
+    }
+    let mut outcome =
+        NsError::sim(405).outcome(&["Device must be booted to access its pasteboard."]);
+    outcome
+        .stderr
+        .insert_str(0, "Unable to connect to device pasteboard.\n");
+    outcome
+}
+
 /// Runs a clipboard command of `xsim-appctl` with a file that holds `bytes`. Returns what it printed and what the
 /// file holds afterwards.
 pub(crate) fn with_clipboard_file(
@@ -90,7 +107,7 @@ pub(crate) fn with_clipboard_file(
     bytes: &[u8],
     args: impl FnOnce(String) -> Vec<String>,
 ) -> Result<(String, Vec<u8>), SimctlOutcome> {
-    let (dev, record, runtimes) = resolve_booted_session(ctx, selector)?;
+    let (dev, record, runtimes) = resolve_booted_session(ctx, selector).map_err(no_clipboard)?;
     let session = BootedSession::new(&dev, &record, &runtimes);
     session.appctl(label)?;
     let name = format!("stage-pbcopy-{}.txt", nonce_tag());
@@ -107,7 +124,7 @@ pub(crate) fn exec_pbpaste(ctx: &SimctlContext, selector: &str) -> SimctlOutcome
     let args = ["pbpaste".to_owned()];
     match run_appctl(ctx, selector, "pbpaste", &args) {
         Ok((stdout, _)) => SimctlOutcome::ok_text(stdout),
-        Err(out) => out,
+        Err(out) => no_clipboard(out),
     }
 }
 
@@ -829,23 +846,49 @@ pub(crate) fn exec_location_resolved(
     }
 }
 
-/// Check a payload as Apple's help describes it, and find the app that it is for.
-fn push_target(payload: &[u8], bundle_id: Option<&str>) -> Result<String, String> {
-    let json: serde_json::Value =
-        serde_json::from_slice(payload).map_err(|err| format!("invalid JSON payload: {err}"))?;
+/// Check a payload as Apple's tool does, and find the app that it is for.
+fn push_target(payload: &[u8], bundle_id: Option<&str>) -> Result<String, SimctlOutcome> {
+    let json: serde_json::Value = serde_json::from_slice(payload).map_err(|err| {
+        NsError::new("NSCocoaErrorDomain", 3840).outcome(&[
+            "The data couldn’t be read because it isn’t in the correct format.",
+            &format!("The data is not in the correct format: {err}"),
+        ])
+    })?;
     if payload.len() > MAX_PUSH_BYTES {
-        return Err(format!(
-            "the payload has {} bytes, and the limit is {MAX_PUSH_BYTES}",
-            payload.len()
-        ));
+        return Err(NsError::posix(28).outcome(&[
+            &format!("Payload too large, must be {MAX_PUSH_BYTES} bytes or less"),
+            "No space left on device",
+        ]));
     }
     if !json.get("aps").is_some_and(serde_json::Value::is_object) {
-        return Err("the payload needs an object called 'aps'".to_owned());
+        let detail = "Notification payload is missing the aps key";
+        return Err(NsError::posix(22).request(FAILED_REQUEST, detail, "Invalid argument"));
     }
     bundle_id
         .or_else(|| json.get(PUSH_TARGET)?.as_str())
         .map(str::to_owned)
-        .ok_or_else(|| format!("name the app, or add '{PUSH_TARGET}' to the payload"))
+        .ok_or_else(|| {
+            wrong_usage(
+                "push",
+                &format!("Name the app, or add '{PUSH_TARGET}' to the payload"),
+            )
+        })
+}
+
+fn missing_payload(path: &Path) -> SimctlOutcome {
+    let name = path.file_name().unwrap_or_default().display();
+    let reason = "No such file or directory";
+    NsError::new("NSCocoaErrorDomain", 260).outcome_from(
+        &[
+            &format!("The file “{name}” couldn’t be opened because there is no such file."),
+            "The file doesn’t exist.",
+        ],
+        NsError::posix(2),
+        &[
+            &format!("The operation couldn’t be completed. {reason}"),
+            reason,
+        ],
+    )
 }
 
 pub(crate) fn exec_push(
@@ -859,6 +902,9 @@ pub(crate) fn exec_push(
     } else {
         match fs::read(payload_path) {
             Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return missing_payload(payload_path);
+            }
             Err(err) => {
                 return SimctlOutcome::err(
                     1,
@@ -872,7 +918,7 @@ pub(crate) fn exec_push(
     };
     let bundle_id = match push_target(&bytes, bundle_id) {
         Ok(bundle_id) => bundle_id,
-        Err(err) => return SimctlOutcome::err(EXIT_USAGE, format!("simctl push: {err}")),
+        Err(refused) => return refused,
     };
     let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(t) => t,
@@ -928,8 +974,22 @@ pub(crate) fn exec_privacy_resolved(
     }
     match session.run("privacy", &args) {
         Ok(_) => SimctlOutcome::ok_text(String::new()),
+        // The guest doesn't know this service.
+        Err(out) if out.exit_code == APPCTL_USAGE => NsError::posix(1).request(
+            FAILED_REQUEST,
+            "Failed to set access",
+            "Operation not permitted",
+        ),
         Err(out) => out,
     }
+}
+
+/// Apple's tool explains each file on a line of its own, and then says this, also for a stopped device.
+fn addmedia_failure(details: &str) -> SimctlOutcome {
+    let mut outcome = NsError::new("com.apple.CoreSimulator.LaunchdSimError", 133)
+        .outcome(&["Multiple errors were returned; see stderr"]);
+    outcome.stderr.insert_str(0, details);
+    outcome
 }
 
 pub(crate) fn exec_addmedia(
@@ -939,6 +999,7 @@ pub(crate) fn exec_addmedia(
 ) -> SimctlOutcome {
     let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(t) => t,
+        Err(out) if out.exit_code == EXIT_INVALID_STATE => return addmedia_failure(""),
         Err(out) => return out,
     };
     let rt = find_device_runtime(&runtimes, &dev);
@@ -957,10 +1018,10 @@ pub(crate) fn exec_addmedia(
             Ok(b) => b,
             Err(err) => {
                 cleanup_staged(&staged_host);
-                return SimctlOutcome::err(
-                    1,
-                    format!("simctl addmedia: read `{}` failed: {err}", p.display()),
-                );
+                return addmedia_failure(&format!(
+                    "Failed to import '{}', error {err}\n\n",
+                    p.display()
+                ));
             }
         };
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("bin");
@@ -980,7 +1041,19 @@ pub(crate) fn exec_addmedia(
     cleanup_staged(&staged_host);
     match res {
         Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
-        Ok((code, stdout, stderr)) => appctl_failure_outcome(code, "addmedia", &stdout, &stderr),
+        Ok((_, stdout, stderr)) => {
+            let detail = if stderr.trim().is_empty() {
+                stdout
+            } else {
+                stderr
+            };
+            let files: Vec<_> = paths.iter().map(|p| format!("'{}'", p.display())).collect();
+            addmedia_failure(&format!(
+                "Failed to import {}, error {}\n\n",
+                files.join(", "),
+                detail.trim()
+            ))
+        }
         Err(err) => SimctlOutcome::err(1, err),
     }
 }

@@ -489,8 +489,8 @@ def _verify_list_and_lifecycle_cli(
         "keychain add-root-cert failed",
     )
     _assert(
-        _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, "add-cert", str(bad_path)]).returncode == 1,
-        "invalid cert expected exit 1",
+        _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, "add-cert", str(bad_path)]).returncode == 22,
+        "invalid cert expected exit 22",
     )
     _assert(
         _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, "bogus"]).returncode == 117,

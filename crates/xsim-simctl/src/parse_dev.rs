@@ -629,15 +629,15 @@ fn apply_sb_flag(
         "--time" => ov.time = Some(val.to_owned()),
         "--dataNetwork" => ov.data_network = Some(val.to_owned()),
         "--wifiMode" => ov.wifi_mode = Some(val.to_owned()),
-        "--wifiBars" => ov.wifi_bars = Some(parse_bounded_u8("status_bar", flag, val, 3)?),
+        "--wifiBars" => ov.wifi_bars = Some(parse_bounded_u8(flag, "Wi-Fi bars", val, 3)?),
         "--cellularMode" => ov.cellular_mode = Some(val.to_owned()),
         "--cellularBars" => {
-            ov.cellular_bars = Some(parse_bounded_u8("status_bar", flag, val, 4)?);
+            ov.cellular_bars = Some(parse_bounded_u8(flag, "cellular bars", val, 4)?);
         }
         "--operatorName" => ov.operator_name = Some(val.to_owned()),
         "--batteryState" => ov.battery_state = Some(val.to_owned()),
         "--batteryLevel" => {
-            ov.battery_level = Some(parse_bounded_u8("status_bar", flag, val, 100)?);
+            ov.battery_level = Some(parse_bounded_u8(flag, "battery level", val, 100)?);
         }
         _ => {
             return Err(SimctlParseError::UnknownFlag {
@@ -649,19 +649,19 @@ fn apply_sb_flag(
     Ok(())
 }
 
-fn parse_bounded_u8(
-    subcommand: &'static str,
-    flag: &str,
-    raw: &str,
-    max_val: u8,
-) -> Result<u8, SimctlParseError> {
-    match raw.parse::<u8>() {
-        Ok(v) if v <= max_val => Ok(v),
-        _ => Err(SimctlParseError::UnknownFlag {
-            subcommand,
+fn parse_bounded_u8(flag: &str, what: &str, raw: &str, max: u8) -> Result<u8, SimctlParseError> {
+    let number = raw
+        .parse::<i64>()
+        .map_err(|_| SimctlParseError::UnknownFlag {
+            subcommand: "status_bar",
             flag: format!("{flag}={raw}"),
-        }),
-    }
+        })?;
+    u8::try_from(number)
+        .ok()
+        .filter(|number| *number <= max)
+        .ok_or_else(|| {
+            SimctlParseError::OutOfRange(format!("Invalid value for {what}: expected 0-{max}"))
+        })
 }
 
 pub(crate) fn parse_location(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {

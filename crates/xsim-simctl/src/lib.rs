@@ -21,6 +21,7 @@ pub mod ipa;
 pub mod launch;
 mod memory_kills;
 pub mod net_mock;
+mod ns_error;
 mod ownership;
 pub mod parse_dev;
 mod parse_error;
@@ -63,6 +64,10 @@ pub const EXIT_USAGE: i32 = 117;
 pub const EXIT_INVALID_STATE: i32 = 149;
 /// Apple `CoreSimulator` missing/invalid device exit code (`No devices are booted.` / `Invalid device`).
 pub const EXIT_INVALID_DEVICE: i32 = 148;
+/// `Invalid runtime` from `simctl create`.
+pub const EXIT_INVALID_RUNTIME: i32 = 145;
+/// `Invalid device type` from `simctl create`.
+pub const EXIT_INVALID_DEVICE_TYPE: i32 = 146;
 /// BSD `EX_USAGE`: `xsim-appctl` in the guest doesn't know the verb or its arguments.
 pub(crate) const APPCTL_USAGE: i32 = 64;
 

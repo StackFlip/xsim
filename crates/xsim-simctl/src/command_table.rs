@@ -1835,7 +1835,9 @@ fn outcome_to_rpc_result(
         obj.insert("exit_code".to_owned(), json!(outcome.exit_code));
         return Ok(Value::Object(obj));
     }
-    if outcome.exit_code != 0 {
+    // An error whose code has a low byte of zero ends simctl with 0, as on a Mac. Here it stays an error.
+    let failed = outcome.stderr.starts_with(crate::ns_error::HEADLINE);
+    if outcome.exit_code != 0 || failed {
         let msg = outcome.stderr.trim();
         let message = if msg.is_empty() {
             format!(

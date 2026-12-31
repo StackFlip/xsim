@@ -600,8 +600,8 @@ fn check_active_state_errors(ctx: &SimctlContext, root: &Path) {
                 "simctl ui locale: session unavailable\n"
             );
             assert_eq!(
-                run(ctx, "keychain Phone reset").stderr,
-                "simctl keychain: device is in standby\n"
+                run(ctx, "keychain Phone reset").stderr.lines().last(),
+                Some("Unable to lookup in current state: Standby")
             );
         }
         for action in ["save", "restore"] {
