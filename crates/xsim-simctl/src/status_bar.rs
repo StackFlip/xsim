@@ -143,7 +143,7 @@ fn describe(overrides: &StatusBarOverrides) -> String {
     };
     let mut out = format!("Current Status Bar Overrides:\n{}\n", "=".repeat(29));
     if let Some(time) = time {
-        push_fmt(&mut out, format_args!("Time: {time} \n"));
+        push_fmt(&mut out, format_args!("Time: {time}\u{202f}\n"));
     }
     let wifi = wifi_mode.is_some() || wifi_bars.is_some();
     let cellular = cellular_mode.is_some() || cellular_bars.is_some();
@@ -220,7 +220,7 @@ mod tests {
         let all = merged(StatusBarOverrides::default(), &first);
         assert_eq!(
             describe(&all),
-            "Current Status Bar Overrides:\n=============================\nTime: 9:41 \nDataNetworkType: 1\nWiFi Mode: 3, WiFi Bars: 2\nBattery State: 2, Battery Level: 80, Not Charging: 0\n"
+            "Current Status Bar Overrides:\n=============================\nTime: 9:41\u{202f}\nDataNetworkType: 1\nWiFi Mode: 3, WiFi Bars: 2\nBattery State: 2, Battery Level: 80, Not Charging: 0\n"
         );
         let second = StatusBarOverrides {
             data_network: Some(text("5g")),
@@ -232,7 +232,7 @@ mod tests {
         };
         assert_eq!(
             describe(&merged(all, &second)),
-            "Current Status Bar Overrides:\n=============================\nTime: 9:41 \nDataNetworkType: 11\nWiFi Mode: 3, WiFi Bars: 3\nCell Mode: 3, Cell Bars: 3\nOperator Name: Parity\nBattery State: 2, Battery Level: 80, Not Charging: 0\n"
+            "Current Status Bar Overrides:\n=============================\nTime: 9:41\u{202f}\nDataNetworkType: 11\nWiFi Mode: 3, WiFi Bars: 3\nCell Mode: 3, Cell Bars: 3\nOperator Name: Parity\nBattery State: 2, Battery Level: 80, Not Charging: 0\n"
         );
     }
 

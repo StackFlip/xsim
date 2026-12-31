@@ -28,7 +28,7 @@ UIKIT_SCREENS = {
 class DeviceTypeTests(unittest.TestCase):
     def test_simctl_offers_exactly_these_phones(self) -> None:
         source = (ROOT / "crates/xsim-simctl/src/device_types.rs").read_text()
-        block = re.search(r"const IPHONES: &\[&str\] = &\[(.*?)\];", source, re.DOTALL)
+        block = re.search(r"const IPHONES: &\[\(&str, \[u8; 3\]\)\] = &\[(.*?)\n\];", source, re.DOTALL)
         assert block is not None
         self.assertEqual(re.findall(r'"([^"]+)"', block[1]), [phone.name for phone in device_types.PHONES])
 

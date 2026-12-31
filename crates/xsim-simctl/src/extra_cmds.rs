@@ -273,9 +273,9 @@ fn parse_keychain_action(op: &str, rest: &[String]) -> Result<KeychainAction, Si
                 flag: rest.first().cloned().unwrap_or_default(),
             }),
         },
-        _ => Err(SimctlParseError::UnknownFlag {
+        _ => Err(SimctlParseError::UnknownAction {
             subcommand: "keychain",
-            flag: op.to_owned(),
+            action: op.to_owned(),
         }),
     }
 }
@@ -406,7 +406,12 @@ pub(crate) fn exec_clone(ctx: &SimctlContext, device_sel: &str, new_name: &str) 
     };
     let _guard = match crate::execute::offline_guard(ctx, &source) {
         Ok(guard) => guard,
-        Err(err) => return err,
+        Err(mut err) => {
+            err.stderr = err
+                .stderr
+                .replace("Unable to lookup in", "Unable to clone device in");
+            return err;
+        }
     };
     let new_udid = match generate_uuid_v4_upper() {
         Ok(u) => u,

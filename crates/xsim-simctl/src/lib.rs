@@ -410,7 +410,10 @@ pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
                 ..
             }
             | SimctlCommand::Launch {
-                options: launch::LaunchOptions { console: true, .. },
+                options: launch::LaunchOptions {
+                    console: Some(_),
+                    ..
+                },
                 ..
             }
     )

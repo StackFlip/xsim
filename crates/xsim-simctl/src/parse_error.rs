@@ -17,6 +17,11 @@ pub enum SimctlParseError {
         subcommand: &'static str,
         flag: String,
     },
+    /// An action that a command such as `keychain` doesn't have.
+    UnknownAction {
+        subcommand: &'static str,
+        action: String,
+    },
     MissingArg {
         subcommand: &'static str,
         arg: &'static str,
@@ -46,6 +51,7 @@ impl fmt::Display for SimctlParseError {
             Self::UnknownFlag { subcommand, flag } => {
                 write!(f, "unknown argument {flag:?} for simctl {subcommand}")
             }
+            Self::UnknownAction { action, .. } => write!(f, "Unknown command '{action}'"),
             Self::MissingArg { subcommand, arg } => {
                 write!(
                     f,
@@ -73,9 +79,9 @@ impl SimctlParseError {
             Self::MissingSubcommand => general_usage(String::new()),
             Self::UnknownSubcommand(cmd) if cmd.starts_with('-') => general_usage(String::new()),
             Self::UnknownSubcommand(_) => general_usage(format!("{self}\n")),
-            Self::UnknownFlag { subcommand, .. } | Self::MissingArg { subcommand, .. } => {
-                wrong_usage(subcommand, &self.to_string())
-            }
+            Self::UnknownFlag { subcommand, .. }
+            | Self::UnknownAction { subcommand, .. }
+            | Self::MissingArg { subcommand, .. } => wrong_usage(subcommand, &self.to_string()),
             Self::NoSuchDevice { .. } | Self::MissingDevice => {
                 SimctlOutcome::err(EXIT_INVALID_DEVICE, self.to_string())
             }
@@ -129,6 +135,15 @@ mod tests {
     fn refused(args: &[&str]) -> SimctlOutcome {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         parse_simctl_args(&args).unwrap_err().outcome()
+    }
+
+    #[test]
+    fn an_unknown_action_is_named_before_the_help() {
+        let outcome = refused(&["keychain", "booted", "frobnicate"]);
+        assert_eq!(outcome.exit_code, crate::EXIT_USAGE);
+        let lines: Vec<_> = outcome.stderr.lines().collect();
+        assert_eq!(lines.first(), Some(&"Unknown command 'frobnicate'"));
+        assert!(outcome.stderr.contains("Usage: simctl keychain"));
     }
 
     #[test]

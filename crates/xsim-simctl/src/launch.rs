@@ -27,11 +27,20 @@ use crate::{EXIT_UNSUPPORTED, SimctlCommand, SimctlParseError};
 
 const CONSOLE_POLL: Duration = Duration::from_millis(20);
 const COPY_BYTES: usize = 64 * 1024;
+/// How `simctl launch` passes on the output of the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Console {
+    /// `--console`: the output and the errors stay apart.
+    Pipes,
+    /// `--console-pty`: both arrive on standard output, as in a terminal.
+    Terminal,
+}
+
 /// Options of `simctl launch` that come before the device.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaunchOptions {
     /// Print the output of the app and wait until it exits (`--console`, `--console-pty`).
-    pub console: bool,
+    pub console: Option<Console>,
     /// Host file for the standard output of the app.
     pub stdout: Option<PathBuf>,
     /// Host file for the standard error of the app.
@@ -57,7 +66,8 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<SimctlCommand, SimctlParse
             Some(("--stderr", path)) if !path.is_empty() => options.stderr = Some(path.into()),
             Some(("--arch", arch)) if !arch.is_empty() => options.arch = Some(arch.to_owned()),
             _ => match flag.as_str() {
-                "--console" | "--console-pty" => options.console = true,
+                "--console" => options.console = Some(Console::Pipes),
+                "--console-pty" => options.console = Some(Console::Terminal),
                 "--terminate-running-process" => options.terminate_running = true,
                 "-w" | "--wait-for-debugger" => options.wait_for_debugger = true,
                 _ => {
@@ -135,7 +145,7 @@ pub(crate) fn exec_launch(
         Err(outcome) => return outcome,
     };
     let started = format!("{bundle_id}: {pid}\n");
-    if !options.console {
+    if options.console.is_none() {
         return SimctlOutcome::ok_text(started);
     }
     match logs.follow(&record, &pid.to_string(), &started) {
@@ -166,13 +176,13 @@ fn refuse_options(
             format!("simctl launch {bundle_id}: {reason}"),
         ))
     };
-    if options.console && (options.stdout.is_some() || options.stderr.is_some()) {
+    if options.console.is_some() && (options.stdout.is_some() || options.stderr.is_some()) {
         return Some(wrong_usage(
             "launch",
             "Cannot combine --console with --stdout or --stderr",
         ));
     }
-    if options.console && !stream_stdio {
+    if options.console.is_some() && !stream_stdio {
         return refuse(EXIT_UNSUPPORTED, "--console works only on the command line");
     }
     None
@@ -224,7 +234,7 @@ impl AppLogs {
         options: &LaunchOptions,
         child_env: &mut BTreeMap<String, String>,
     ) -> Result<Self, String> {
-        if !options.console && options.stdout.is_none() && options.stderr.is_none() {
+        if options.console.is_none() && options.stdout.is_none() && options.stderr.is_none() {
             return Ok(Self::default());
         }
         let spawn_env_path = record.session_dir.join("spawn-env.json");
@@ -250,10 +260,15 @@ impl AppLogs {
             Ok(file)
         };
         let mut logs = Self::default();
-        if options.console || options.stdout.is_some() {
+        if options.console.is_some() || options.stdout.is_some() {
             logs.stdout = Some(create("stdout", options.stdout.as_deref())?);
         }
-        if options.stderr.is_some() && options.stderr == options.stdout {
+        let one_stream = if options.stderr.is_some() {
+            options.stderr == options.stdout
+        } else {
+            options.console == Some(Console::Terminal)
+        };
+        if one_stream {
             // Both streams append to one file.
             let shared = child_env
                 .get("SIMCTL_CHILD_XSIM_SPAWN_STDOUT_PATH")
@@ -261,10 +276,10 @@ impl AppLogs {
             child_env.extend(
                 shared.map(|path| ("SIMCTL_CHILD_XSIM_SPAWN_STDERR_PATH".to_owned(), path)),
             );
-        } else if options.console || options.stderr.is_some() {
+        } else if options.console.is_some() || options.stderr.is_some() {
             logs.stderr = Some(create("stderr", options.stderr.as_deref())?);
         }
-        if options.console {
+        if options.console.is_some() {
             child_env.insert(
                 "SIMCTL_CHILD_XSIM_SPAWN_LINE_BUFFERED".to_owned(),
                 "1".to_owned(),
@@ -330,11 +345,11 @@ impl AppLogs {
     }
 }
 
-/// Let the interrupt signal end this program. A script starts its background jobs with that signal ignored, and
-/// then ends them with `kill -INT`.
+/// Let the interrupt signal end this program, which is no failure on a Mac. A script starts its background jobs
+/// with that signal ignored, and then ends them with `kill -INT`.
 pub(crate) fn end_on_interrupt() -> Result<(), String> {
     let always = Arc::new(AtomicBool::new(true));
-    signal_hook::flag::register_conditional_default(SIGINT, always)
+    signal_hook::flag::register_conditional_shutdown(SIGINT, 0, always)
         .map(drop)
         .map_err(|e| format!("cannot watch for Ctrl-C: {e}"))
 }
@@ -401,7 +416,6 @@ fn publish_log(log: &Path, target: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead as _, BufReader};
-    use std::os::unix::process::ExitStatusExt as _;
 
     use super::*;
 
@@ -447,7 +461,7 @@ mod tests {
             .args(["-INT", &job.id().to_string()])
             .status();
         assert!(kill.unwrap().success());
-        assert_eq!(job.wait().unwrap().signal(), Some(SIGINT));
+        assert_eq!(job.wait().unwrap().code(), Some(0));
     }
 
     #[test]
@@ -486,10 +500,14 @@ mod tests {
                 ..LaunchOptions::default()
             }
         );
-        for flag in ["--console", "--console-pty"] {
+        for (flag, console) in [
+            ("--console", Console::Pipes),
+            ("--console-pty", Console::Terminal),
+        ] {
             let parsed = parse(&[flag, "booted", "app"]).unwrap();
             assert!(
-                matches!(parsed, SimctlCommand::Launch { options, .. } if options.console),
+                matches!(parsed, SimctlCommand::Launch { options, .. }
+                    if options.console == Some(console)),
                 "{flag}"
             );
             let args = ["launch", flag, "booted", "app"].map(str::to_owned);
@@ -526,7 +544,7 @@ mod tests {
         let base = LaunchOptions::default;
         assert_eq!(refuse_options(&base(), "app", false), None);
         let console = LaunchOptions {
-            console: true,
+            console: Some(Console::Pipes),
             ..base()
         };
         assert_eq!(refuse_options(&console, "app", true), None);

@@ -724,6 +724,7 @@ pub(crate) fn exec_location(
     action: &LocationAction,
 ) -> SimctlOutcome {
     let started;
+    let named = matches!(action, LocationAction::Run(_));
     let mut notes = String::new();
     let action = if let LocationAction::StartFromStdin {
         interval_secs,
@@ -735,7 +736,6 @@ pub(crate) fn exec_location(
             Ok(waypoints) => waypoints,
             Err(err) => return SimctlOutcome::err(EXIT_USAGE, format!("simctl location: {err}")),
         };
-        notes = format!("Parsed {} waypoints\n", waypoints.len());
         started = LocationAction::Start {
             waypoints,
             interval_secs: interval_secs.clone(),
@@ -752,6 +752,10 @@ pub(crate) fn exec_location(
     } else {
         action
     };
+    // Apple's tool says this for every route that the caller gives, but not for a named one.
+    if let (LocationAction::Start { waypoints, .. }, false) = (action, named) {
+        notes = format!("Parsed {} waypoints\n", waypoints.len());
+    }
     if *action == LocationAction::List {
         return match resolve_device_and_session(ctx, selector) {
             Ok(_) => SimctlOutcome::ok_text(crate::routes::table()),
@@ -1027,10 +1031,15 @@ pub(crate) fn exec_addmedia(
                 stderr
             };
             let files: Vec<_> = paths.iter().map(|p| format!("'{}'", p.display())).collect();
-            addmedia_failure(&format!(
-                "Failed to import {}, error {}\n\n",
-                files.join(", "),
+            // iOS's "invalid resource", in the words of Apple's tool.
+            let reason = if detail.contains("PHPhotosErrorDomain Code=3302") {
+                "[NSPOSIXErrorDomain] 22: The operation couldn’t be completed. File type unsupported."
+            } else {
                 detail.trim()
+            };
+            addmedia_failure(&format!(
+                "Failed to import {}, error {reason}\n\n",
+                files.join(", ")
             ))
         }
         Err(err) => SimctlOutcome::err(1, err),

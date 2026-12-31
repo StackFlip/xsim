@@ -263,6 +263,8 @@ struct RuntimeImage {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_used_at: Option<String>,
     mount_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_mount_path: Option<String>,
     path: String,
     platform_identifier: &'static str,
     runtime_bundle_path: String,
@@ -304,6 +306,10 @@ fn runtime_image(
         kind: "Disk Image",
         last_used_at: last_used(state, runtime),
         mount_path: folder.clone(),
+        parent_mount_path: runtime
+            .prepared_dir
+            .parent()
+            .map(|parent| parent.display().to_string()),
         path: folder.clone(),
         platform_identifier: "com.apple.platform.iphonesimulator",
         runtime_bundle_path: folder,
