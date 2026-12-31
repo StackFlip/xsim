@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dev_ops::BootedSession;
 use crate::execute::{SimctlOutcome, push_fmt};
+use crate::ns_error::NsError;
+use crate::status_bar_time::{self, local_clock};
 use crate::{StatusBarAction, StatusBarOverrides};
 
 /// The overrides of one start of a simulator.
@@ -17,7 +19,27 @@ struct Saved {
     overrides: StatusBarOverrides,
 }
 
+/// `simctl status_bar`, which takes the times that Apple's does.
 pub(crate) fn execute(session: &BootedSession<'_>, action: &StatusBarAction) -> SimctlOutcome {
+    let StatusBarAction::Override(new) = action else {
+        return apply(session, action);
+    };
+    let Some(new) = with_shown_time(new.clone(), local_clock) else {
+        let reason = "Invalid argument";
+        return NsError::posix(22).outcome_from(
+            &[
+                "Simulator device failed to complete the requested operation.",
+                reason,
+            ],
+            NsError::posix(22),
+            &["Invalid, non-ISO date/time string", reason],
+        );
+    };
+    apply(session, &StatusBarAction::Override(new))
+}
+
+/// Applies the action with the time as given.
+pub(crate) fn apply(session: &BootedSession<'_>, action: &StatusBarAction) -> SimctlOutcome {
     let started = session.record.container_starttime;
     let path = session.record.session_dir.join("status-bar.json");
     let before = load(&path, started);
@@ -60,6 +82,19 @@ fn load(path: &PathBuf, started: Option<u64>) -> StatusBarOverrides {
     saved
         .filter(|saved| started.is_some() && saved.started == started)
         .map_or_default(|saved| saved.overrides)
+}
+
+/// The overrides with the time as the status bar shows it. An empty time overrides nothing. `None` for a time
+/// that Apple refuses.
+fn with_shown_time(
+    mut new: StatusBarOverrides,
+    local: impl Fn(i64) -> Option<(u64, u64)>,
+) -> Option<StatusBarOverrides> {
+    new.time = match new.time.as_deref() {
+        None | Some("") => None,
+        Some(value) => Some(status_bar_time::shown(value, local)?),
+    };
+    Some(new)
 }
 
 /// Mode and bars belong together, like state and level of the battery: a call that names one of them sets both.
@@ -266,6 +301,20 @@ mod tests {
         new.wifi_bars = Some(1);
         let args = guest_args(&merged(before, &new), &new);
         assert!(args.ends_with(&["--wifiBars".to_owned(), "1".to_owned()]));
+    }
+
+    #[test]
+    fn a_time_is_kept_as_shown_and_an_empty_one_overrides_nothing() {
+        let time = |value: &str| {
+            let new = StatusBarOverrides {
+                time: Some(text(value)),
+                ..StatusBarOverrides::default()
+            };
+            with_shown_time(new, |_| None).map(|new| new.time)
+        };
+        assert_eq!(time("21:41"), Some(Some(text("9:41"))));
+        assert_eq!(time(""), Some(None));
+        assert_eq!(time("9:41 AM"), None);
     }
 
     #[test]

@@ -223,7 +223,7 @@ impl Preset {
             &UiAction::ContentSize(Some(self.content_size)),
         ))?;
         if self.status_bar {
-            check(crate::status_bar::execute(session, &self.status()))?;
+            check(crate::status_bar::apply(session, &self.status()))?;
         }
         check(exec_location_resolved(session, &self.location))?;
         for service in &self.resets {
