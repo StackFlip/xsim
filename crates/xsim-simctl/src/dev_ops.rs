@@ -13,14 +13,13 @@ use xsim_runtime::{CONTAINER_SESSION_MOUNT, DiscoveredRuntime};
 
 use crate::execute::{
     SimctlContext, SimctlOutcome, appctl_darwin_path, appctl_failure_outcome, find_device_runtime,
-    resolve_booted_session, resolve_device_and_session,
+    push_fmt, resolve_booted_session, resolve_device_and_session,
 };
 use crate::ns_error::NsError;
 use crate::parse_dev::{
     BiometricAction, BiometricOp, LocationAction, LogAction, Predicate, PrivacyAction,
     StatusBarAction, UiAction, UiContentSize, UiKeyboardMode, UiOrientation, valid_locale,
 };
-use crate::parse_error::wrong_usage;
 use crate::session::{
     ServeHealth, SessionState, probe_serve_health_with_frame_stats, spawn_in_device_with_env,
     unix_http_post,
@@ -267,8 +266,10 @@ pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) ->
             _ => SimctlOutcome::err(EXIT_INVALID_STATE, "simctl ui locale: session unavailable"),
         };
     }
-    if *action == UiAction::Appearance(None)
-        && let Ok((_, _, SessionState::Dead, _)) = resolve_device_and_session(ctx, selector)
+    if matches!(
+        action,
+        UiAction::Appearance(None) | UiAction::ContentSize(None) | UiAction::IncreaseContrast(None)
+    ) && let Ok((_, _, SessionState::Dead, _)) = resolve_device_and_session(ctx, selector)
     {
         return SimctlOutcome::ok_text("unknown\n".to_owned());
     }
@@ -745,13 +746,28 @@ pub(crate) fn exec_location(
         &started
     } else if let LocationAction::Run(name) = action {
         let Some(route) = crate::routes::find(name) else {
-            return SimctlOutcome::err(1, format!("Unknown location scenario: {name}"));
+            return SimctlOutcome::err(1, format!("Could not find scenario '{name}'"));
         };
         started = route;
         &started
     } else {
         action
     };
+    if let LocationAction::Set { lat, lon } = action
+        && !on_earth(lat, lon)
+    {
+        // A Mac takes it as well.
+        return with_booted_session(ctx, selector, |_| {
+            SimctlOutcome::ok_text(String::new()).with_warnings(&format!(
+                "{lat},{lon} is not a place on Earth. The location stays as it was.\n"
+            ))
+        });
+    }
+    if let LocationAction::Start { waypoints, .. } = action
+        && waypoints.len() < crate::parse_dev::MIN_WAYPOINTS
+    {
+        return with_booted_session(ctx, selector, |_| too_few_waypoints(waypoints.len()));
+    }
     // Apple's tool says this for every route that the caller gives, but not for a named one.
     if let (LocationAction::Start { waypoints, .. }, false) = (action, named) {
         notes = format!("Parsed {} waypoints\n", waypoints.len());
@@ -769,6 +785,21 @@ pub(crate) fn exec_location(
         stderr: notes + &outcome.stderr,
         ..outcome
     }
+}
+
+fn on_earth(lat: &str, lon: &str) -> bool {
+    let within = |text: &str, limit: f64| text.parse::<f64>().is_ok_and(|deg| deg.abs() <= limit);
+    within(lat, 90.0) && within(lon, 180.0)
+}
+
+fn too_few_waypoints(count: usize) -> SimctlOutcome {
+    let mut outcome =
+        NsError::posix(22).request(FAILED_REQUEST, "Invalid waypoints", "Invalid argument");
+    outcome.stderr.insert_str(
+        0,
+        &format!("Must specify at least two waypoints\nParsed {count} waypoints\n"),
+    );
+    outcome
 }
 
 /// Read one waypoint per line.
@@ -851,10 +882,12 @@ fn push_target(payload: &[u8], bundle_id: Option<&str>) -> Result<String, Simctl
         .or_else(|| json.get(PUSH_TARGET)?.as_str())
         .map(str::to_owned)
         .ok_or_else(|| {
-            wrong_usage(
-                "push",
-                &format!("Name the app, or add '{PUSH_TARGET}' to the payload"),
-            )
+            NsError::posix(22).outcome(&[
+                &format!(
+                    "BundleID was not provided as an argument and payload does not contain '{PUSH_TARGET}' key"
+                ),
+                "Invalid argument",
+            ])
         })
 }
 
@@ -1020,30 +1053,60 @@ pub(crate) fn exec_addmedia(
             }
         }
     }
-    let res = spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new());
+    let failures = import_media(&record, &appctl, paths, &args);
     cleanup_staged(&staged_host);
-    match res {
-        Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
-        Ok((_, stdout, stderr)) => {
-            let detail = if stderr.trim().is_empty() {
-                stdout
-            } else {
-                stderr
-            };
-            let files: Vec<_> = paths.iter().map(|p| format!("'{}'", p.display())).collect();
-            // iOS's "invalid resource", in the words of Apple's tool.
-            let reason = if detail.contains("PHPhotosErrorDomain Code=3302") {
-                "[NSPOSIXErrorDomain] 22: The operation couldn’t be completed. File type unsupported."
-            } else {
-                detail.trim()
-            };
-            addmedia_failure(&format!(
-                "Failed to import {}, error {reason}\n\n",
-                files.join(", ")
-            ))
-        }
+    match failures {
+        Ok(details) if details.is_empty() => SimctlOutcome::ok_text(String::new()),
+        Ok(details) => addmedia_failure(&details),
         Err(err) => SimctlOutcome::err(1, err),
     }
+}
+
+/// Import all files at once. Photos takes all or none, so after a failure each one is tried alone.
+///
+/// Returns a line for each file that failed. `args` holds the verb and the staged copies of `paths`.
+fn import_media(
+    record: &SessionRecord,
+    appctl: &str,
+    paths: &[PathBuf],
+    args: &[String],
+) -> Result<String, String> {
+    let import = |args: &[String]| -> Result<Option<String>, String> {
+        let (code, stdout, stderr) =
+            spawn_in_device_with_env(record, appctl, args, &BTreeMap::new())?;
+        let detail = if stderr.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        Ok((code != 0).then_some(detail))
+    };
+    let mut details = String::new();
+    let Some(failure) = import(args)? else {
+        return Ok(details);
+    };
+    let Some((verb, copies)) = args.split_first() else {
+        return Ok(failure);
+    };
+    for (path, copy) in paths.iter().zip(copies) {
+        let failure = if paths.len() == 1 {
+            Some(failure.clone())
+        } else {
+            import(&[verb.clone(), copy.clone()])?
+        };
+        let Some(failure) = failure else { continue };
+        // iOS's "invalid resource", in the words of Apple's tool.
+        let reason = if failure.contains("PHPhotosErrorDomain Code=3302") {
+            "[NSPOSIXErrorDomain] 22: The operation couldn’t be completed. File type unsupported."
+        } else {
+            failure.trim()
+        };
+        push_fmt(
+            &mut details,
+            format_args!("Failed to import '{}', error {reason}\n\n", path.display()),
+        );
+    }
+    Ok(details)
 }
 
 fn cleanup_staged(paths: &[PathBuf]) {

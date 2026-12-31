@@ -13,8 +13,9 @@ use std::time::Duration;
 use xsim_runtime::{ContainerEngine, DiscoveredRuntime};
 
 use crate::execute::{
-    LoadedState, SimctlContext, SimctlOutcome, active_state_label, load_reconciled_state,
-    offline_guard, push_fmt, resolve_booted_session, resolve_device_and_session,
+    LoadedState, SimctlContext, SimctlOutcome, active_state_label, find_device_runtime,
+    load_reconciled_state, offline_guard, push_fmt, resolve_booted_session,
+    resolve_device_and_session,
 };
 use crate::extra_cmds::collect_installed_apps;
 use crate::ns_error::{NsError, no_such_file, wrong_state};
@@ -185,7 +186,13 @@ fn upgrade(
             SimctlOutcome::err(EXIT_INVALID_RUNTIME, format!("Invalid runtime: {name}"))
         })?;
     if let Some(label) = active_state_label(state) {
-        return Err(wrong_state("upgrade", label));
+        let mut refused = wrong_state("upgrade device", label);
+        // A Mac prints the error a second time, in its own form.
+        let text = format!("Unable to upgrade device in current state: {label}");
+        refused.stdout = format!(
+            "Error Domain=com.apple.CoreSimulator.SimError Code=405 \"{text}\" UserInfo={{NSLocalizedDescription={text}}}\n"
+        );
+        return Err(refused);
     }
     let done = SimctlOutcome::ok_text(String::new());
     if runtime.runtime_identifier == device.runtime_identifier {
@@ -287,7 +294,7 @@ fn install_app_data(
         )));
     }
     let data_dir = device_layout(&ctx.paths, &device.udid).data_dir;
-    let runtime = crate::execute::find_device_runtime(&runtimes, &device);
+    let runtime = find_device_runtime(&runtimes, &device);
     let root = runtime.map(|runtime| runtime.manifest.runtime_root.as_path());
     let named = strings_of(&info);
     let apps = collect_installed_apps(&data_dir, root);
@@ -374,8 +381,11 @@ fn log_verbose(
 ) -> Result<SimctlOutcome, SimctlOutcome> {
     let failure = |err: String| SimctlOutcome::err(1, err);
     let devices = if let Some(selector) = selector {
-        let (device, ..) = resolve_device_and_session(ctx, selector)
+        let (device, _, state, runtimes) = resolve_device_and_session(ctx, selector)
             .map_err(|(code, text)| SimctlOutcome::err(code, text))?;
+        if state != SessionState::Booted {
+            return Err(no_verbose_log(&device, &runtimes));
+        }
         vec![device]
     } else {
         let state = load_reconciled_state(ctx).map_err(failure)?;
@@ -402,6 +412,24 @@ fn log_verbose(
     Ok(SimctlOutcome::ok_text(format!(
         "Successfully {word} verbose logging\n"
     )))
+}
+
+fn no_verbose_log(device: &StoredDevice, runtimes: &[DiscoveredRuntime]) -> SimctlOutcome {
+    let runtime = find_device_runtime(runtimes, device);
+    let kind = runtime
+        .and_then(|rt| crate::device_types::select(rt, &device.device_type_identifier))
+        .map_or_else(
+            || device.name.clone(),
+            |rt| {
+                let (name, build) = (rt.runtime_name, rt.build_version);
+                format!("{name} ({build}) - {}", rt.device_type_name)
+            },
+        );
+    let mut refused = NsError::sim(405).outcome(&["Invalid device state"]);
+    refused
+        .stderr
+        .insert_str(0, &format!("Device {kind} is not booted!\n"));
+    refused
 }
 
 fn write_log_settings(file: &Path, enable: bool) -> Result<(), Box<dyn std::error::Error>> {

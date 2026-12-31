@@ -191,7 +191,7 @@ pub enum SimctlCommand {
     /// `simctl standby <device>`
     Standby { device: String },
     /// `simctl shutdown [--standby] <device>`
-    Shutdown { device: String, standby: bool },
+    Shutdown { devices: Vec<String>, standby: bool },
     /// `simctl template <capture|list|delete> ...`
     Template { action: TemplateAction },
     /// `simctl runtime <list|add|delete> ...`
@@ -440,6 +440,12 @@ pub enum IoAction {
         /// Whether the caller named the display. If not, the answer tells which one it is.
         display_named: bool,
     },
+    /// A screenshot or a recording of a display that no simulator here has.
+    NoSuchDisplay {
+        name: String,
+        /// What Apple's tool says before it looks for the display.
+        note: String,
+    },
 }
 
 /// One simulator device record matching Apple `simctl list devices --json` fields.
@@ -553,16 +559,14 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "create" => parse_create(rest),
         "delete" => parse_delete(rest),
         "erase" => parse_erase(rest),
-        "boot" => parse_device_with_flag("boot", "--fresh", rest)
-            .map(|(device, fresh)| SimctlCommand::Boot { device, fresh }),
+        "boot" => parse_boot(rest),
         "prewarm" => {
             parse_single_device("prewarm", rest).map(|device| SimctlCommand::Prewarm { device })
         }
         "standby" => {
             parse_single_device("standby", rest).map(|device| SimctlCommand::Standby { device })
         }
-        "shutdown" => parse_device_with_flag("shutdown", "--standby", rest)
-            .map(|(device, standby)| SimctlCommand::Shutdown { device, standby }),
+        "shutdown" => parse_shutdown(rest),
         "template" => parse_template(rest),
         "runtime" => runtime_cmd::parse_runtime(rest),
         "preset" => preset::parse(rest),
@@ -684,12 +688,13 @@ fn parse_create(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
             locale = Some(id.clone());
         } else if tok == "--no-template" {
             no_template = true;
-        } else if tok.starts_with('-') || pos.len() >= 3 {
+        } else if tok == "--locale" {
             return Err(SimctlParseError::UnknownFlag {
                 subcommand: "create",
                 flag: tok.clone(),
             });
         } else {
+            // As on a Mac, any other word is the name, the type or the runtime, and more are ignored.
             pos.push(tok.as_str());
         }
     }
@@ -769,7 +774,7 @@ fn parse_erase(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     Ok(SimctlCommand::Erase { target })
 }
 
-/// One or more devices for a command that costs data.
+/// One or more devices.
 fn some_devices(
     subcommand: &'static str,
     args: &[String],
@@ -786,50 +791,41 @@ fn some_devices(
             name: name.clone(),
         });
     }
-    // "all" next to a device would be a misunderstanding that costs data.
-    let is_word =
-        |arg: &&String| *arg == "all" || (subcommand == "delete" && *arg == "unavailable");
-    let word = args.iter().find(is_word);
-    if let Some(flag) = word {
-        return Err(SimctlParseError::UnknownFlag {
-            subcommand,
-            flag: flag.clone(),
-        });
-    }
+    // "all" next to a device is looked up as the name of one, before anything is lost.
     Ok(args.to_vec())
 }
 
-fn parse_device_with_flag(
-    subcommand: &'static str,
-    opt_flag: &str,
-    args: &[String],
-) -> Result<(String, bool), SimctlParseError> {
-    let mut device: Option<String> = None;
-    let mut flag_set = false;
-    for tok in args {
-        if tok == opt_flag {
-            flag_set = true;
-        } else if device.is_some() {
-            return Err(SimctlParseError::UnknownFlag {
-                subcommand,
-                flag: tok.clone(),
-            });
-        } else if tok.starts_with('-') {
-            return Err(SimctlParseError::NoSuchDevice {
-                subcommand,
-                name: tok.clone(),
-            });
-        } else {
-            device = Some(tok.clone());
-        }
-    }
-    let Some(device) = device else {
-        return Err(SimctlParseError::MissingArg {
-            subcommand,
-            arg: "device",
+/// `boot <device> [--fresh]`. As on a Mac, whatever else follows the device is ignored.
+fn parse_boot(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let fresh = args.iter().any(|arg| arg == "--fresh");
+    let device = args.iter().find(|arg| *arg != "--fresh");
+    let device = device.ok_or(SimctlParseError::MissingArg {
+        subcommand: "boot",
+        arg: "device",
+    })?;
+    if device.starts_with('-') {
+        return Err(SimctlParseError::NoSuchDevice {
+            subcommand: "boot",
+            name: device.clone(),
         });
-    };
-    Ok((device, flag_set))
+    }
+    Ok(SimctlCommand::Boot {
+        device: device.clone(),
+        fresh,
+    })
+}
+
+fn parse_shutdown(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let standby = args.iter().any(|arg| arg == "--standby");
+    let devices: Vec<_> = args
+        .iter()
+        .filter(|arg| *arg != "--standby")
+        .cloned()
+        .collect();
+    Ok(SimctlCommand::Shutdown {
+        devices: some_devices("shutdown", &devices)?,
+        standby,
+    })
 }
 
 fn parse_bootstatus(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
@@ -839,10 +835,7 @@ fn parse_bootstatus(args: &[String]) -> Result<SimctlCommand, SimctlParseError> 
         if tok == "-b" || tok == "--boot" {
             boot_if_needed = true;
         } else if device.is_some() {
-            return Err(SimctlParseError::UnknownFlag {
-                subcommand: "bootstatus",
-                flag: tok.clone(),
-            });
+            // Ignored, as on a Mac.
         } else if tok.starts_with('-') {
             return Err(SimctlParseError::NoSuchDevice {
                 subcommand: "bootstatus",
@@ -881,6 +874,7 @@ fn parse_single_device(sub: &'static str, args: &[String]) -> Result<String, Sim
     Ok(dev.clone())
 }
 
+/// A device and one more argument. Apple's tool doesn't look at what comes after them.
 fn parse_pair_args(
     sub: &'static str,
     args: &[String],
@@ -891,18 +885,12 @@ fn parse_pair_args(
             arg: "device",
         });
     };
-    let Some((second, tail)) = rest.split_first() else {
+    let Some(second) = rest.first() else {
         return Err(SimctlParseError::MissingArg {
             subcommand: sub,
             arg: "target",
         });
     };
-    if let Some(extra) = tail.first() {
-        return Err(SimctlParseError::UnknownFlag {
-            subcommand: sub,
-            flag: extra.clone(),
-        });
-    }
     Ok((first.clone(), second.clone()))
 }
 
@@ -1040,18 +1028,13 @@ fn parse_openurl(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
             arg: "device",
         });
     };
-    let Some((url, extra)) = rest.split_first() else {
+    // Apple's tool doesn't look at what comes after the URL.
+    let Some(url) = rest.first() else {
         return Err(SimctlParseError::MissingArg {
             subcommand: "openurl",
             arg: "url",
         });
     };
-    if let Some(flag) = extra.first() {
-        return Err(SimctlParseError::UnknownFlag {
-            subcommand: "openurl",
-            flag: flag.clone(),
-        });
-    }
     Ok(SimctlCommand::OpenUrl {
         device: device.clone(),
         url: url.clone(),
@@ -1135,7 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn erase_takes_several_devices_but_never_all_among_them() {
+    fn erase_and_shutdown_take_several_devices() {
         let erase = |args: &[&str]| parse_simctl_args(&vecs(&[&["erase"], args].concat()));
         assert_eq!(
             erase(&["A", "B"]),
@@ -1143,9 +1126,54 @@ mod tests {
                 target: EraseTarget::Devices(vecs(&["A", "B"]))
             })
         );
-        for bad in [&[][..], &["A", "all"], &["all", "A"], &["--force"]] {
+        // Here "all" is the name of a device, which has to exist before anything is erased.
+        assert_eq!(
+            erase(&["A", "all"]),
+            Ok(SimctlCommand::Erase {
+                target: EraseTarget::Devices(vecs(&["A", "all"]))
+            })
+        );
+        for bad in [&[][..], &["--force"]] {
             assert!(erase(bad).is_err(), "{bad:?}");
         }
+        assert_eq!(
+            parse_simctl_args(&vecs(&["shutdown", "A", "--standby", "B"])),
+            Ok(SimctlCommand::Shutdown {
+                devices: vecs(&["A", "B"]),
+                standby: true,
+            })
+        );
+    }
+
+    #[test]
+    fn arguments_that_a_mac_ignores_are_ignored() {
+        for (longer, plain) in [
+            (&["boot", "A", "extra"][..], &["boot", "A"][..]),
+            (&["boot", "A", "--frobnicate"], &["boot", "A"]),
+            (&["boot", "A", "x", "--fresh"], &["boot", "A", "--fresh"]),
+            (
+                &["bootstatus", "A", "--x", "-b"],
+                &["bootstatus", "A", "-b"],
+            ),
+            (&["install", "A", "a.app", "x"], &["install", "A", "a.app"]),
+            (&["uninstall", "A", "app", "x"], &["uninstall", "A", "app"]),
+            (&["openurl", "A", "x://", "x"], &["openurl", "A", "x://"]),
+            (&["create", "A", "t", "r", "x"], &["create", "A", "t", "r"]),
+            (
+                &["keychain", "A", "reset", "x"],
+                &["keychain", "A", "reset"],
+            ),
+        ] {
+            let expected = parse_simctl_args(&vecs(plain));
+            assert!(expected.is_ok(), "{plain:?}");
+            assert_eq!(parse_simctl_args(&vecs(longer)), expected, "{longer:?}");
+        }
+        assert!(matches!(
+            parse_simctl_args(&vecs(&["create", "--frobnicate", "type"])),
+            Ok(SimctlCommand::Create { name, .. }) if name == "--frobnicate"
+        ));
+        // A language in the wrong place would be lost without a word.
+        assert!(parse_simctl_args(&vecs(&["create", "A", "t", "--locale", "de"])).is_err());
     }
 
     #[test]
@@ -1268,21 +1296,21 @@ mod tests {
         assert_eq!(
             parse_simctl_args(&vecs(&["shutdown", "booted"])).unwrap(),
             SimctlCommand::Shutdown {
-                device: "booted".to_owned(),
+                devices: vecs(&["booted"]),
                 standby: false,
             }
         );
         assert_eq!(
             parse_simctl_args(&vecs(&["shutdown", "--standby", "booted"])).unwrap(),
             SimctlCommand::Shutdown {
-                device: "booted".to_owned(),
+                devices: vecs(&["booted"]),
                 standby: true,
             }
         );
         assert_eq!(
             parse_simctl_args(&vecs(&["shutdown", "booted", "--standby"])).unwrap(),
             SimctlCommand::Shutdown {
-                device: "booted".to_owned(),
+                devices: vecs(&["booted"]),
                 standby: true,
             }
         );
@@ -1435,7 +1463,9 @@ mod tests {
         assert!(simctl_command_reads_stdin(&start(&["--speed=25", "-"])));
         assert!(!simctl_command_reads_stdin(&start(&["1,2", "3,4"])));
         assert!(parse_simctl_args(&start(&["1,2", "3,4"])).is_ok());
-        for bad in [&[][..], &["1,2"], &["1,2", "-"], &["-", "1,2"], &["-", "-"]] {
+        // The simulator refuses a single waypoint, not the parser.
+        assert!(parse_simctl_args(&start(&["1,2"])).is_ok());
+        for bad in [&[][..], &["1,2", "-"], &["-", "1,2"], &["-", "-"]] {
             assert!(parse_simctl_args(&start(bad)).is_err(), "{bad:?}");
         }
     }

@@ -3,14 +3,15 @@
 use crate::capture::display_uuid;
 use crate::device_types::{Screen, screen, select};
 use crate::execute::{
-    SimctlContext, SimctlOutcome, find_device_runtime, push_fmt, resolve_booted_session,
+    SimctlContext, SimctlOutcome, find_device_runtime, push_fmt, resolve_device_and_session,
 };
 use crate::store::named_uuid;
 
 pub(crate) fn enumerate(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
-    let (device, _, runtimes) = match resolve_booted_session(ctx, selector) {
+    // A stopped device has the same ports.
+    let (device, _, _, runtimes) = match resolve_device_and_session(ctx, selector) {
         Ok(found) => found,
-        Err(refused) => return refused,
+        Err((code, message)) => return SimctlOutcome::err(code, message),
     };
     let identifier = &device.device_type_identifier;
     let runtime = find_device_runtime(&runtimes, &device).and_then(|rt| select(rt, identifier));

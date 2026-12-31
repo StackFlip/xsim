@@ -266,13 +266,8 @@ fn parse_keychain_action(op: &str, rest: &[String]) -> Result<KeychainAction, Si
                 flag: rest.get(1).cloned().unwrap_or_default(),
             }),
         },
-        "reset" => match rest {
-            [] => Ok(KeychainAction::Reset),
-            _ => Err(SimctlParseError::UnknownFlag {
-                subcommand: "keychain",
-                flag: rest.first().cloned().unwrap_or_default(),
-            }),
-        },
+        // Whatever follows is ignored, as on a Mac.
+        "reset" => Ok(KeychainAction::Reset),
         _ => Err(SimctlParseError::UnknownAction {
             subcommand: "keychain",
             action: op.to_owned(),
@@ -374,6 +369,8 @@ pub(crate) fn execute_stage_i_cmd(ctx: &SimctlContext, cmd: &SimctlCommand) -> S
     }
 }
 
+const HELP_OF_HELP: &str = "Prints the usage for a given subcommand.";
+
 fn exec_help(subcommand: Option<&str>) -> SimctlOutcome {
     let Some(name) = subcommand else {
         return SimctlOutcome::ok_text(render_simctl_help());
@@ -384,8 +381,12 @@ fn exec_help(subcommand: Option<&str>) -> SimctlOutcome {
             stderr: help,
             ..SimctlOutcome::ok_text(String::new())
         },
+        None if name == "help" => SimctlOutcome {
+            exit_code: 0,
+            ..wrong_usage("help", HELP_OF_HELP)
+        },
         // As Apple's tool, which doesn't repeat the unknown name.
-        None => wrong_usage("help", "Prints the usage for a given subcommand."),
+        None => wrong_usage("help", HELP_OF_HELP),
     }
 }
 
@@ -732,6 +733,9 @@ pub(crate) fn exec_getenv(ctx: &SimctlContext, device_sel: &str, variable: &str)
     };
     match env_map.get(variable) {
         Some(val) => SimctlOutcome::ok_text(format!("{val}\n")),
+        None if sess_state == SessionState::Dead => NsError::sim(405).outcome(&[&format!(
+            "Unable to getenv(\"{variable}\") while not booting or booted.  Current state: Shutdown"
+        )]),
         None => SimctlOutcome {
             exit_code: 0,
             stdout: String::new(),
@@ -922,6 +926,14 @@ fn install_certs(
     } else {
         match fs::read(path) {
             Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let name = path.file_name().unwrap_or_default().display();
+                return NsError::new("NSCocoaErrorDomain", 260).request(
+                    "Simulator device failed to complete the requested operation.",
+                    &format!("The file “{name}” couldn’t be opened because there is no such file."),
+                    "The file doesn’t exist.",
+                );
+            }
             Err(err) => return not_a_certificate(&format!("{}: {err}", path.display())),
         }
     };
@@ -1429,8 +1441,11 @@ fn build_listed_app_entry(
     let data_container = Some(containers.resolve(bundle_id))
         .filter(|p| p.exists())
         .map(|p| folder_url(&p));
+    // Some of Apple's apps run outside of the sandbox. iOS knows no containers of theirs, not even groups.
+    let sandboxed = app_type == "User" || data_container.is_some();
     let group_containers = crate::app_groups::containers(containers.device_data_dir, app_path)
         .into_iter()
+        .filter(|_| sandboxed)
         .map(|(name, path)| (name, folder_url(&path)))
         .collect();
     let user_folder = app_path.parent().filter(|_| app_type == "User");

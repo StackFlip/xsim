@@ -1142,7 +1142,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_shutdown",
         category: "lifecycle",
         summary: "Shutdown a simulator device or enter standby",
-        usage: "shutdown <device> [--standby]",
+        usage: "shutdown <device>...|all [--standby]",
         fixed_prefix: &["shutdown"],
         fixed_suffix: &[],
         is_primary_cli: true,

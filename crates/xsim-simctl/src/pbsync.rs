@@ -58,10 +58,10 @@ pub(crate) fn exec(
     destination: &str,
     verbose: bool,
 ) -> SimctlOutcome {
-    if source == destination && source != HOST {
+    if source == destination {
         return wrong_usage(
             "pbsync",
-            "Source and destination device must not be the same",
+            "Source and destination device must not be the same.",
         );
     }
     let copied = if source == HOST {

@@ -18,7 +18,8 @@ use xsim_runtime::{ContainerEngine, DiscoveredRuntime, SpawnEnv};
 
 use crate::execute::{
     SimctlContext, SimctlOutcome, appctl_darwin_path, appctl_failure_outcome,
-    collect_simctl_child_env, find_device_runtime, parse_appctl_pid, resolve_booted_session,
+    collect_simctl_child_env, find_device_runtime, parse_appctl_pid, push_fmt,
+    resolve_booted_session,
 };
 use crate::parse_error::wrong_usage;
 use crate::session::{now_nanos, spawn_in_device_with_env};
@@ -109,10 +110,9 @@ pub(crate) fn exec_launch(
         Err(out) => return out,
     };
     let runtime = find_device_runtime(&runtimes, &dev);
-    if let Some(reason) = refuse_arch(options.arch.as_deref(), runtime) {
-        let reason = format!("simctl launch {bundle_id}: {reason}");
-        return SimctlOutcome::err(EXIT_UNSUPPORTED, reason);
-    }
+    // As on a Mac, the app starts all the same.
+    let mut notes = refuse_arch(options.arch.as_deref(), runtime)
+        .map_or_else(String::new, |reason| format!("{reason}\n"));
     let Some(appctl) = appctl_darwin_path(runtime) else {
         return SimctlOutcome::err(
             EXIT_UNSUPPORTED,
@@ -120,7 +120,7 @@ pub(crate) fn exec_launch(
         );
     };
     let mut child_env = collect_simctl_child_env(&ctx.env_vars);
-    let logs = match AppLogs::prepare(&record, options, &mut child_env) {
+    let logs = match AppLogs::prepare(&record, options, &mut child_env, &mut notes) {
         Ok(logs) => logs,
         Err(err) => return SimctlOutcome::err(1, format!("simctl launch {bundle_id}: {err}")),
     };
@@ -146,7 +146,7 @@ pub(crate) fn exec_launch(
     };
     let started = format!("{bundle_id}: {pid}\n");
     if options.console.is_none() {
-        return SimctlOutcome::ok_text(started);
+        return SimctlOutcome::ok_text(started).with_warnings(&notes);
     }
     match logs.follow(&record, &pid.to_string(), &started) {
         Ok(()) => SimctlOutcome::ok_text(String::new()),
@@ -233,6 +233,7 @@ impl AppLogs {
         record: &SessionRecord,
         options: &LaunchOptions,
         child_env: &mut BTreeMap<String, String>,
+        notes: &mut String,
     ) -> Result<Self, String> {
         if options.console.is_none() && options.stdout.is_none() && options.stderr.is_none() {
             return Ok(Self::default());
@@ -247,11 +248,19 @@ impl AppLogs {
             let name = format!("launch-{nonce}.{stream}.log");
             let file = record.session_dir.join("logs").join(&name);
             create_log(&file).map_err(|e| format!("cannot create `{}`: {e}", file.display()))?;
-            if let Some(target) = target {
-                publish_log(&file, target).map_err(|e| {
+            match target.map(|target| (target, publish_log(&file, target))) {
+                // As on a Mac, the app starts without a file for its output.
+                Some((target, Err(e))) if e.kind() == io::ErrorKind::NotFound => {
+                    push_fmt(
+                        notes,
+                        format_args!("cannot write to `{}`: {e}\n", target.display()),
+                    );
+                }
+                Some((target, Err(e))) => {
                     drop(fs::remove_file(&file));
-                    format!("cannot write to `{}`: {e}", target.display())
-                })?;
+                    return Err(format!("cannot write to `{}`: {e}", target.display()));
+                }
+                _ => {}
             }
             child_env.insert(
                 format!("SIMCTL_CHILD_XSIM_SPAWN_{}_PATH", stream.to_uppercase()),

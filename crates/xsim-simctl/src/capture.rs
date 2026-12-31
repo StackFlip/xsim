@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::execute::{SimctlOutcome, push_fmt};
-use crate::ns_error::NsError;
+use crate::ns_error::{NsError, no_such_folder};
 use crate::screen_mask::{self, Mask};
 use crate::session::{unix_http_get, unix_http_post};
 use crate::{IoAction, SimctlParseError};
@@ -98,19 +98,26 @@ impl ImageType {
 /// Parse the arguments after `io <device> screenshot`.
 pub(crate) fn parse_screenshot(args: &[String]) -> Result<IoAction, SimctlParseError> {
     let (mut image_type, mut mask) = (None, Mask::default());
-    let (mut path, mut display_named) = (None, false);
+    let (mut path, mut display_named, mut other_display) = (None, false, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if let Some(name) = option_value(arg, "--type", &mut args)? {
             image_type = Some(ImageType::parse(name).ok_or_else(|| unknown(arg, name))?);
-        } else if arg.starts_with("--display") && is_shared_option(arg, &mut mask, &mut args)? {
+        } else if arg.starts_with("--display")
+            && is_shared_option(arg, &mut mask, &mut other_display, &mut args)?
+        {
             display_named = true;
-        } else if !is_shared_option(arg, &mut mask, &mut args)? {
+        } else if !is_shared_option(arg, &mut mask, &mut other_display, &mut args)? {
             take_path(&mut path, arg)?;
         }
     }
+    let output_path = path.ok_or_else(|| missing("path"))?;
+    if let Some(name) = other_display {
+        let note = extension_note(image_type, &output_path);
+        return Ok(IoAction::NoSuchDisplay { name, note });
+    }
     Ok(IoAction::Screenshot {
-        output_path: path.ok_or_else(|| missing("path"))?,
+        output_path,
         image_type,
         mask,
         display_named,
@@ -120,7 +127,7 @@ pub(crate) fn parse_screenshot(args: &[String]) -> Result<IoAction, SimctlParseE
 /// Parse the arguments after `io <device> recordVideo`.
 pub(crate) fn parse_record_video(args: &[String]) -> Result<IoAction, SimctlParseError> {
     let (mut force, mut duration_secs, mut path) = (false, None, None);
-    let (mut mask, mut display_named) = (Mask::default(), false);
+    let (mut mask, mut display_named, mut other_display) = (Mask::default(), false, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "-f" || arg == "--force" {
@@ -134,14 +141,21 @@ pub(crate) fn parse_record_video(args: &[String]) -> Result<IoAction, SimctlPars
             let secs = raw.parse::<u64>().ok();
             let secs = secs.filter(|secs| (1..=3600).contains(secs));
             duration_secs = Some(secs.ok_or_else(|| unknown(arg, raw))?);
-        } else if arg.starts_with("--display") && is_shared_option(arg, &mut mask, &mut args)? {
+        } else if arg.starts_with("--display")
+            && is_shared_option(arg, &mut mask, &mut other_display, &mut args)?
+        {
             display_named = true;
-        } else if !is_shared_option(arg, &mut mask, &mut args)? {
+        } else if !is_shared_option(arg, &mut mask, &mut other_display, &mut args)? {
             take_path(&mut path, arg)?;
         }
     }
+    let output_path = path.ok_or_else(|| missing("path"))?;
+    if let Some(name) = other_display {
+        let note = String::new();
+        return Ok(IoAction::NoSuchDisplay { name, note });
+    }
     Ok(IoAction::RecordVideo {
-        output_path: path.ok_or_else(|| missing("path"))?,
+        output_path,
         force,
         duration_secs,
         mask,
@@ -168,10 +182,11 @@ fn option_value<'a>(
     Ok(Some(value))
 }
 
-/// Take `--display` and `--mask`. A simulator here has one display.
+/// Take `--display` and `--mask`. A simulator here has one display. `other_display` keeps the name of another one.
 fn is_shared_option<'a>(
     arg: &'a str,
     mask: &mut Mask,
+    other_display: &mut Option<String>,
     rest: &mut std::slice::Iter<'a, String>,
 ) -> Result<bool, SimctlParseError> {
     if let Some(name) = option_value(arg, "--mask", rest)? {
@@ -181,7 +196,10 @@ fn is_shared_option<'a>(
     match option_value(arg, "--display", rest)? {
         // The names that `io enumerate` prints, and Apple's older one.
         Some("internal" | "1" | "LCD" | "PurpleMain") => Ok(true),
-        Some(other) => Err(unknown(arg, other)),
+        Some(other) => {
+            *other_display = Some(other.to_owned());
+            Ok(true)
+        }
         None => Ok(false),
     }
 }
@@ -223,6 +241,16 @@ pub(crate) fn default_display_note(display: &str) -> String {
     )
 }
 
+/// Apple's tool names every extension, also one that is no image type. Such a file becomes a PNG.
+fn extension_note(chosen: Option<ImageType>, path: &Path) -> String {
+    let known = ImageType::from_file_name(path).map(|kind| kind.name().to_owned());
+    let other = || Some(path.extension()?.to_str()?.to_uppercase());
+    match known.or_else(other).filter(|_| chosen.is_none()) {
+        Some(name) => format!("Detected file type from extension: {name}\n"),
+        None => String::new(),
+    }
+}
+
 /// Save the screen to `path`. `-` returns the image for standard output. The options are the type of the
 /// image, if the caller chose one, what happens with the corners, and the UUID of the display to tell about.
 #[must_use]
@@ -233,14 +261,7 @@ pub fn screenshot(
 ) -> SimctlOutcome {
     let from_name = ImageType::from_file_name(path);
     let image_type = chosen.or(from_name).unwrap_or_default();
-    let mut notes = String::new();
-    if chosen.is_none() && from_name.is_some() {
-        let name = image_type.name();
-        push_fmt(
-            &mut notes,
-            format_args!("Detected file type from extension: {name}\n"),
-        );
-    }
+    let mut notes = extension_note(chosen, path);
     if let Some(display) = display {
         notes.push_str(&default_display_note(display));
     }
@@ -261,6 +282,11 @@ pub fn screenshot(
                 format_args!("Wrote screenshot to: {}\n", path.display()),
             );
             SimctlOutcome::ok_text(String::new()).with_warnings(&notes)
+        }
+        // As on a Mac, no folder is created.
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let file = path.file_name().unwrap_or_default().display();
+            no_such_folder(&file.to_string()).with_warnings(&notes)
         }
         Err(err) => SimctlOutcome::err(1, format!("write `{}` failed: {err}", path.display())),
     }
@@ -310,7 +336,6 @@ fn convert(png: Vec<u8>, image_type: ImageType) -> Result<Vec<u8>, String> {
 }
 
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    create_parent(path)?;
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".tmp.{}", process::id()));
     let partial = PathBuf::from(name);
@@ -786,12 +811,29 @@ mod tests {
             &["--type=webp", "a.png"],
             &["--mask=round", "a.png"],
             &["--mask"],
-            &["--display=external", "a.png"],
             &["--typed=png", "a.png"],
             &["-x"],
             &["a.png", "b.png"],
         ] {
             assert!(parse_screenshot(&args(bad)).is_err(), "{bad:?}");
+        }
+        for (list, note) in [
+            (
+                &["--display=external", "a.png"][..],
+                "Detected file type from extension: PNG\n",
+            ),
+            (
+                &["--display", "external", "a.txt"],
+                "Detected file type from extension: TXT\n",
+            ),
+            (&["--display=external", "a"], ""),
+            (&["--display=external", "--type=png", "a.png"], ""),
+        ] {
+            let expected = IoAction::NoSuchDisplay {
+                name: "external".to_owned(),
+                note: note.to_owned(),
+            };
+            assert_eq!(parse_screenshot(&args(list)), Ok(expected), "{list:?}");
         }
     }
 

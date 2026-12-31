@@ -39,6 +39,14 @@ pub enum SimctlParseError {
     OutOfRange(String),
     /// A value that the tool itself refuses, with exit code 1 and only this message.
     WrongValue(String),
+    /// A word that an option doesn't take. Apple's tool names both before its help.
+    WrongWord {
+        subcommand: &'static str,
+        option: String,
+        value: String,
+    },
+    /// A value that the simulator doesn't take, which counts as success on a Mac.
+    IgnoredValue,
     /// A valid option of Apple's tool that xsim doesn't have.
     Unsupported(&'static str),
 }
@@ -64,6 +72,8 @@ impl fmt::Display for SimctlParseError {
             Self::MissingDevice => write!(f, "Missing device"),
             Self::MissingSet(path) => write!(f, "Provided set path does not exist: {path}"),
             Self::OutOfRange(message) | Self::WrongValue(message) => f.write_str(message),
+            Self::WrongWord { option, value, .. } => write!(f, "Invalid {option}: {value}"),
+            Self::IgnoredValue => f.write_str("Invalid argument"),
             Self::Unsupported(option) => write!(f, "{option} is not supported"),
         }
     }
@@ -86,6 +96,7 @@ impl SimctlParseError {
             } => SimctlOutcome::err(EXIT_USAGE, command_help("diagnose").unwrap_or_default()),
             Self::UnknownFlag { subcommand, .. }
             | Self::UnknownAction { subcommand, .. }
+            | Self::WrongWord { subcommand, .. }
             | Self::MissingArg { subcommand, .. } => wrong_usage(subcommand, &self.to_string()),
             Self::NoSuchDevice { .. } | Self::MissingDevice => {
                 SimctlOutcome::err(EXIT_INVALID_DEVICE, self.to_string())
@@ -95,6 +106,7 @@ impl SimctlParseError {
                 message,
                 "Invalid argument",
             ),
+            Self::IgnoredValue => SimctlOutcome::err(0, self.to_string()),
             Self::MissingSet(_) | Self::Unsupported(_) | Self::WrongValue(_) => {
                 SimctlOutcome::err(1, self.to_string())
             }
@@ -208,6 +220,52 @@ mod tests {
             assert_eq!(outcome.exit_code, 148, "{args:?}");
             assert_eq!(outcome.stderr, message, "{args:?}");
             assert_eq!(outcome.stdout, "", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_word_is_named_with_its_option() {
+        for (option, word) in [
+            ("dataNetwork", "frobnicate"),
+            ("wifiMode", "Active"),
+            ("cellularMode", ""),
+            ("batteryState", "full"),
+        ] {
+            let flag = format!("--{option}");
+            let outcome = refused(&["status_bar", "x", "override", &flag, word]);
+            assert_eq!(outcome.exit_code, 117, "{option}");
+            let first = outcome.stderr.lines().next();
+            assert_eq!(first, Some(format!("Invalid {option}: {word}").as_str()));
+        }
+    }
+
+    #[test]
+    fn wrong_values_have_the_exit_codes_of_a_mac() {
+        for (args, code, message) in [
+            (
+                &["ui", "x", "content_size", "huge"][..],
+                0,
+                "Invalid argument\n",
+            ),
+            (
+                &["ui", "x", "increase_contrast", "yes"],
+                0,
+                "Invalid argument\n",
+            ),
+            (
+                &["location", "x", "start", "1,1", "home"],
+                1,
+                "Invalid latitude,longitude pair: home\n",
+            ),
+            (
+                &["location", "x", "start", "--speed=x", "1,1", "2,2"],
+                1,
+                "Invalid speed value: x\n",
+            ),
+        ] {
+            let outcome = refused(args);
+            assert_eq!(outcome.exit_code, code, "{args:?}");
+            assert_eq!(outcome.stderr, message, "{args:?}");
         }
     }
 

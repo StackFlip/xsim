@@ -276,7 +276,7 @@ fn full_offline_device_and_app_lifecycle_enforces_apple_exit_codes() {
 
     let shut_err = execute_simctl(
         &SimctlCommand::Shutdown {
-            device: udid.clone(),
+            devices: vec![udid.clone()],
             standby: false,
         },
         &ctx,
@@ -285,7 +285,7 @@ fn full_offline_device_and_app_lifecycle_enforces_apple_exit_codes() {
 
     let booted_err = execute_simctl(
         &SimctlCommand::Shutdown {
-            device: "booted".to_owned(),
+            devices: vec!["booted".to_owned()],
             standby: false,
         },
         &ctx,

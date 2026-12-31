@@ -54,7 +54,8 @@ pub fn changed_by(command: &SimctlCommand) -> Changed<'_> {
             target: EraseTarget::All,
         }
         | C::Device(DeviceCommand::LogVerbose { device: None, .. }) => Changed::All,
-        C::Delete {
+        C::Shutdown { devices, .. }
+        | C::Delete {
             target: DeleteTarget::Devices(devices),
         }
         | C::Erase {
@@ -97,7 +98,6 @@ fn changed_device(command: &SimctlCommand) -> Option<&str> {
         C::Boot { device, .. }
         | C::Prewarm { device }
         | C::Standby { device }
-        | C::Shutdown { device, .. }
         | C::Preset { device, .. }
         | C::Spawn { device, .. }
         | C::Launch { device, .. }

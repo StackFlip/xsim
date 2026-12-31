@@ -19,7 +19,7 @@ use crate::boot_status::{Report, Step};
 use crate::dates::utc_seconds;
 use crate::disk_usage::DiskUsage;
 use crate::ns_error::{self, NsError, wrong_state};
-use crate::parse_error::invalid_device;
+use crate::parse_error::{SimctlParseError, invalid_device, wrong_usage};
 use crate::session::{
     SessionState, inspect_session_state, inspect_standby_fast, resume_device, resume_device_fast,
     shutdown_device, spawn_in_device_with_env, standby_device, wait_for_boot_ready_since,
@@ -32,8 +32,8 @@ use crate::store::{
 use crate::{
     AppContainerKind, DeleteTarget, DeviceEntry, DeviceListJson, DeviceTypeEntry,
     DeviceTypeListJson, EXIT_INVALID_DEVICE, EXIT_INVALID_DEVICE_TYPE, EXIT_INVALID_RUNTIME,
-    EXIT_INVALID_STATE, EXIT_OK, EXIT_UNSUPPORTED, EXIT_USAGE, EraseTarget, FullListJson, IoAction,
-    ListFilter, RuntimeEntry, RuntimeListJson, SimctlCommand, TemplateAction,
+    EXIT_INVALID_STATE, EXIT_OK, EXIT_UNSUPPORTED, EraseTarget, FullListJson, IoAction, ListFilter,
+    RuntimeEntry, RuntimeListJson, SimctlCommand, TemplateAction,
 };
 
 /// Host execution context passed by `xsim cli` into [`execute_simctl`].
@@ -221,7 +221,7 @@ fn execute_simctl_with_stdio(
         SimctlCommand::Boot { device, fresh } => exec_boot(ctx, device, *fresh, stream_stdio),
         SimctlCommand::Prewarm { device } => exec_prewarm(ctx, device),
         SimctlCommand::Standby { device } => exec_standby(ctx, device),
-        SimctlCommand::Shutdown { device, standby } => exec_shutdown(ctx, device, *standby),
+        SimctlCommand::Shutdown { devices, standby } => shutdown(ctx, devices, *standby),
         SimctlCommand::Template { action } => exec_template(ctx, action),
         SimctlCommand::Runtime { action } => {
             crate::runtime_cmd::exec_runtime(ctx, action, stream_stdio)
@@ -607,9 +607,6 @@ pub(crate) fn exec_create(
     no_template: bool,
     locale: Option<&str>,
 ) -> SimctlOutcome {
-    if name.trim().is_empty() {
-        return SimctlOutcome::err(1, "device name cannot be empty");
-    }
     let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -1583,6 +1580,56 @@ fn shutdown_all_devices(ctx: &SimctlContext, state: &LoadedState, standby: bool)
     outcome
 }
 
+/// The answer to arguments that make no sense. These two commands look for the device before the rest.
+#[must_use]
+pub fn refuse(error: &SimctlParseError, args: &[String], paths: &XsimPaths) -> SimctlOutcome {
+    let unknown_device = |device: &String| {
+        let set = load_device_set(paths).ok()?;
+        let flags = booted_flags_for_selector(paths, &set.devices, device).ok()?;
+        resolve_device(&set.devices, &flags, device).err()
+    };
+    if let [command, device, _action, ..] = args
+        && matches!(command.as_str(), "location" | "status_bar")
+        && let Some((code, message)) = unknown_device(device)
+    {
+        return SimctlOutcome::err(code, message);
+    }
+    error.outcome()
+}
+
+/// Every device has to exist before the first one stops. Then all are tried, also after a failure.
+fn shutdown(ctx: &SimctlContext, selectors: &[String], standby: bool) -> SimctlOutcome {
+    if let [selector] = selectors {
+        return exec_shutdown(ctx, selector, standby);
+    }
+    let set = match load_device_set(&ctx.paths) {
+        Ok(set) => set,
+        Err(err) => return SimctlOutcome::err(1, err),
+    };
+    let devices = match named_devices(ctx, &set, selectors) {
+        Ok(devices) => devices,
+        Err(refused) => return refused,
+    };
+    let mut warnings = String::new();
+    let mut failed = false;
+    for device in devices {
+        let outcome = exec_shutdown(ctx, &device.udid, standby);
+        if outcome.exit_code == 0 {
+            warnings.push_str(&outcome.stderr);
+        } else {
+            failed = true;
+        }
+    }
+    if failed {
+        // Apple's words, also for this command.
+        let reason = "Errors encountered while erasing multiple devices.";
+        return NsError::sim(405)
+            .outcome(&[reason])
+            .with_warnings(&warnings);
+    }
+    SimctlOutcome::ok_text(String::new()).with_warnings(&warnings)
+}
+
 pub(crate) fn exec_shutdown(ctx: &SimctlContext, selector: &str, standby: bool) -> SimctlOutcome {
     let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
@@ -2218,9 +2265,12 @@ fn exec_uninstall(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> Simct
         && let Ok(bundle) = find_app_bundle(Some(rt_ref), &data_dir, bundle_id)
         && bundle.is_system
     {
-        return SimctlOutcome::err(
-            1,
-            format!("cannot uninstall system application `{bundle_id}`"),
+        return NsError::new("IXErrorDomain", 22).request(
+            &format!("Simulator device failed to uninstall {bundle_id}."),
+            &format!(
+                "App with identity [{bundle_id}/Invalid/[system-defined]] cannot be uninstalled"
+            ),
+            "Uninstall prohibited.",
         );
     }
     if let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt)) {
@@ -2286,9 +2336,13 @@ fn exec_get_app_container_booted(
         bundle_id.to_owned(),
         kind_str.to_owned(),
     ];
-    let Ok((0, stdout, _)) = spawn_in_device_with_env(record, appctl, &args, &BTreeMap::new())
-    else {
-        return None;
+    let stdout = match spawn_in_device_with_env(record, appctl, &args, &BTreeMap::new()) {
+        Ok((0, stdout, _)) => stdout,
+        // Some of Apple's apps have no container. A Mac prints the missing value.
+        Ok((_, _, stderr)) if stderr.contains("container (data) unavailable") => {
+            return Some(SimctlOutcome::ok_text("(null)\n".to_owned()));
+        }
+        _ => return None,
     };
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -2330,9 +2384,9 @@ fn exec_get_app_container_offline(
             match crate::app_groups::containers(data_dir, &bundle.app_dir).remove(name) {
                 Some(path) => path,
                 None => {
-                    return SimctlOutcome::err(
-                        1,
-                        format!("`{bundle_id}` has no container for the app group `{name}`"),
+                    return wrong_usage(
+                        "get_app_container",
+                        &format!("`{bundle_id}` has no container for the app group `{name}`"),
                     );
                 }
             }
@@ -2422,6 +2476,9 @@ fn exec_io(
     action: &IoAction,
     interactive: bool,
 ) -> SimctlOutcome {
+    if *action == IoAction::Enumerate {
+        return crate::io_ports::enumerate(ctx, selector);
+    }
     let (dev, record, _runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err(out) => return out,
@@ -2429,6 +2486,14 @@ fn exec_io(
     let socket = record.socket_dir.join("serve.sock");
     match action {
         IoAction::Enumerate => crate::io_ports::enumerate(ctx, &dev.udid),
+        IoAction::NoSuchDisplay { name, note } => {
+            let reason = format!("Device does not have a '{name}' display port");
+            let mut refused = NsError::posix(22).outcome(&[&reason, "Invalid argument"]);
+            refused
+                .stderr
+                .insert_str(0, &format!("{note}Error: {reason}\n\n"));
+            refused
+        }
         IoAction::Screenshot {
             output_path,
             image_type,
@@ -2543,16 +2608,18 @@ fn wait_podman_loopback_port_ready(container_name: &str, port: u16) {
 fn exec_openurl(ctx: &SimctlContext, selector: &str, url: &str) -> SimctlOutcome {
     const MAX_ATTEMPTS: usize = 3;
     const RETRY_DELAY: Duration = Duration::from_secs(2);
-    if !is_valid_openurl_scheme(url) {
-        return SimctlOutcome::err(
-            EXIT_USAGE,
-            format!("simctl openurl: invalid URL `{url}` (missing URL scheme)"),
-        );
-    }
     let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err(out) => return out,
     };
+    if !is_valid_openurl_scheme(url) {
+        let error = NsError::new("NSOSStatusErrorDomain", -50);
+        return error.outcome_from(
+            &[&format!("Simulator device failed to open {url}.")],
+            error,
+            &["The operation couldn’t be completed. (OSStatus error -50.)"],
+        );
+    }
     let rt = find_device_runtime(&runtimes, &dev);
     let Some(appctl) = appctl_darwin_path(rt) else {
         return SimctlOutcome::err(
@@ -2664,6 +2731,8 @@ pub(crate) fn json_outcome<T: Serialize>(val: &T) -> SimctlOutcome {
 
 #[cfg(test)]
 mod tests {
+    use crate::EXIT_USAGE;
+
     use super::*;
     use xsim_runtime::{CatalogMeta, CoreSimMeta, OverlayMeta, PreparedRuntimeManifest};
 
@@ -2783,7 +2852,7 @@ mod tests {
     }
 
     #[test]
-    fn openurl_validates_scheme_and_requires_booted_device() {
+    fn openurl_requires_a_booted_device() {
         let nanos = now_epoch_secs();
         let state_dir = PathBuf::from(format!("/tmp/xsim-exec-openurl-{nanos}"));
         let ctx = SimctlContext {
@@ -2804,7 +2873,8 @@ mod tests {
             },
             &ctx,
         );
-        assert_eq!(bad.exit_code, EXIT_USAGE);
+        // The device comes first, as on a Mac.
+        assert_eq!(bad.exit_code, EXIT_INVALID_DEVICE);
         let no_dev = execute_simctl(
             &SimctlCommand::OpenUrl {
                 device: "booted".to_owned(),
@@ -4041,7 +4111,7 @@ mod tests {
         let (stop, server) = spawn_mock_serve_health(&sock_dir.join("serve.sock"));
         let out = execute_simctl(
             &SimctlCommand::Shutdown {
-                device: udid,
+                devices: vec![udid],
                 standby: false,
             },
             ctx,
@@ -4188,7 +4258,7 @@ mod tests {
         let ctx = setup_template_exec_ctx(&root);
         let empty = execute_simctl(
             &SimctlCommand::Shutdown {
-                device: "all".to_owned(),
+                devices: vec!["all".to_owned()],
                 standby: false,
             },
             &ctx,
@@ -4227,7 +4297,7 @@ mod tests {
 
         let all = execute_simctl(
             &SimctlCommand::Shutdown {
-                device: "all".to_owned(),
+                devices: vec!["all".to_owned()],
                 standby: false,
             },
             &ctx,

@@ -504,7 +504,7 @@ fn a_device_set_keeps_its_simulators_apart() {
 
 /// A stand-in for the clipboard tool, so that the clipboard of whoever runs the tests stays as it is.
 #[test]
-fn pbsync_reads_and_writes_the_clipboard_of_the_computer() {
+fn pbsync_explains_what_is_wrong_with_the_clipboard_of_the_computer() {
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
     use std::{fs, process};
@@ -512,47 +512,32 @@ fn pbsync_reads_and_writes_the_clipboard_of_the_computer() {
     let tools = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pbsync-{}", process::id()));
     fs::create_dir_all(&tools).unwrap();
     let pbsync = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_xsim"))
+        let out = Command::new(env!("CARGO_BIN_EXE_xsim"))
             .args(["simctl", "pbsync"])
             .args(args)
             .env("PATH", &tools)
-            .env("CLIPBOARD", &tools)
             .env("XSIM_STATE_DIR", tools.join("state"))
             .env("XSIM_RUNTIMES_DIR", tools.join("runtimes"))
             .env_remove("WAYLAND_DISPLAY")
             .output()
-            .unwrap()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), stderr)
     };
-    let none = pbsync(&["host", "host"]);
-    assert_eq!(none.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&none.stderr).contains("wl-clipboard"));
+    let (code, stderr) = pbsync(&["host", "phone"]);
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("wl-clipboard"), "{stderr}");
 
     let tool = tools.join("xclip");
-    let script = "#!/bin/sh\ncase \"$*\" in\n *TARGETS) echo UTF8_STRING;;\n -o*) printf 'Grüße\\n';;\n -i*) /bin/cat >\"$CLIPBOARD/written\";;\nesac\n";
-    fs::write(&tool, script).unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
-    let copied = pbsync(&["-v", "host", "host"]);
-    assert_eq!(copied.status.code(), Some(0), "{copied:?}");
-    assert_eq!(copied.stderr, b"public.utf8-plain-text\n");
-    assert_eq!(copied.stdout, b"");
-    assert_eq!(
-        fs::read_to_string(tools.join("written")).unwrap(),
-        "Grüße\n"
-    );
-    assert_ne!(pbsync(&["host", "booted"]).status.code(), Some(0));
-
-    // A picture, as a browser offers it. Its bytes are not UTF-8.
-    let script = "#!/bin/sh\ncase \"$*\" in\n *TARGETS) printf 'text/html\\nimage/png\\n';;\n -o*'-t image/png') printf '\\211PNG\\377';;\n -i*'-t image/png') /bin/cat >\"$CLIPBOARD/written\";;\nesac\n";
-    fs::write(&tool, script).unwrap();
-    let copied = pbsync(&["-v", "host", "host"]);
-    assert_eq!(copied.status.code(), Some(0), "{copied:?}");
-    assert_eq!(copied.stderr, b"public.png\n");
-    assert_eq!(fs::read(tools.join("written")).unwrap(), b"\x89PNG\xff");
-
     fs::write(&tool, "#!/bin/sh\necho application/x-color\n").unwrap();
-    let neither = pbsync(&["host", "host"]);
-    assert_eq!(neither.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&neither.stderr).contains("neither text nor a picture"));
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, stderr) = pbsync(&["host", "phone"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("neither text nor a picture"), "{stderr}");
+
+    let (code, stderr) = pbsync(&["host", "host"]);
+    assert_eq!(code, Some(117));
+    assert!(stderr.starts_with("Source and destination device must not be the same.\n"));
     fs::remove_dir_all(&tools).unwrap();
 }
 

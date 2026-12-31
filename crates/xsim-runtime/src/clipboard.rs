@@ -268,6 +268,52 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "runs as the child of the next test, with a stand-in for the clipboard tool"]
+    fn write_back_what_was_read() {
+        let (kind, bytes) = ClipboardTool::Xclip.read().unwrap();
+        ClipboardTool::Xclip.write(kind, &bytes).unwrap();
+        println!("kind={}", kind.uti());
+    }
+
+    /// The clipboard of whoever runs the tests stays as it is.
+    #[test]
+    fn text_and_pictures_pass_through_unchanged() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tools = std::path::PathBuf::from(format!("/tmp/xsim-xclip-{}", std::process::id()));
+        fs::create_dir_all(&tools).unwrap();
+        let tool = tools.join("xclip");
+        for (script, uti, content) in [
+            (
+                "case \"$*\" in *TARGETS) echo UTF8_STRING;; -o*) printf 'Grüße\\n';; -i*) /bin/cat >\"$CLIPBOARD/written\";; esac",
+                "public.utf8-plain-text",
+                "Grüße\n".as_bytes(),
+            ),
+            // A picture, as a browser offers it. Its bytes are not UTF-8.
+            (
+                "case \"$*\" in *TARGETS) printf 'text/html\\nimage/png\\n';; -o*'-t image/png') printf '\\211PNG\\377';; -i*'-t image/png') /bin/cat >\"$CLIPBOARD/written\";; esac",
+                "public.png",
+                b"\x89PNG\xff",
+            ),
+        ] {
+            fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
+            fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["clipboard::tests::write_back_what_was_read", "--exact"])
+                .args(["--ignored", "--nocapture"])
+                .env("PATH", &tools)
+                .env("CLIPBOARD", &tools)
+                .output()
+                .unwrap();
+            let printed = String::from_utf8_lossy(&child.stdout);
+            assert!(printed.contains(&format!("kind={uti}\n")), "{child:?}");
+            assert_eq!(fs::read(tools.join("written")).unwrap(), content);
+        }
+        fs::remove_dir_all(&tools).unwrap();
+    }
+
+    #[test]
     fn broken_pipe_reaps_writer() {
         use std::io::Read;
         let mut child = Command::new("sh")

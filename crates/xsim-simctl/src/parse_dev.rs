@@ -527,10 +527,7 @@ fn parse_ui_content_size(args: &[String]) -> Result<UiAction, SimctlParseError> 
     }
     UiContentSize::from_token(val)
         .map(|size| UiAction::ContentSize(Some(size)))
-        .ok_or_else(|| SimctlParseError::UnknownFlag {
-            subcommand: "ui",
-            flag: val.clone(),
-        })
+        .ok_or(SimctlParseError::IgnoredValue)
 }
 
 fn parse_ui_increase_contrast(args: &[String]) -> Result<UiAction, SimctlParseError> {
@@ -546,10 +543,7 @@ fn parse_ui_increase_contrast(args: &[String]) -> Result<UiAction, SimctlParseEr
     match val.as_str() {
         "enabled" => Ok(UiAction::IncreaseContrast(Some(true))),
         "disabled" => Ok(UiAction::IncreaseContrast(Some(false))),
-        _ => Err(SimctlParseError::UnknownFlag {
-            subcommand: "ui",
-            flag: val.clone(),
-        }),
+        _ => Err(SimctlParseError::IgnoredValue),
     }
 }
 
@@ -639,6 +633,25 @@ fn parse_sb_overrides(args: &[String]) -> Result<StatusBarOverrides, SimctlParse
     Ok(ov)
 }
 
+const DATA_NETWORKS: [&str; 11] = [
+    "hide", "wifi", "3g", "4g", "lte", "lte-a", "lte+", "5g", "5g+", "5g-uwb", "5g-uc",
+];
+const WIFI_MODES: [&str; 3] = ["searching", "failed", "active"];
+const CELLULAR_MODES: [&str; 4] = ["notSupported", "searching", "failed", "active"];
+const BATTERY_STATES: [&str; 3] = ["charging", "charged", "discharging"];
+
+/// The value of a status bar option that takes certain words only.
+fn one_of(flag: &str, value: &str, words: &[&str]) -> Result<String, SimctlParseError> {
+    if words.contains(&value) {
+        return Ok(value.to_owned());
+    }
+    Err(SimctlParseError::WrongWord {
+        subcommand: "status_bar",
+        option: flag.trim_start_matches('-').to_owned(),
+        value: value.to_owned(),
+    })
+}
+
 fn apply_sb_flag(
     ov: &mut StatusBarOverrides,
     flag: &str,
@@ -646,15 +659,16 @@ fn apply_sb_flag(
 ) -> Result<(), SimctlParseError> {
     match flag {
         "--time" => ov.time = Some(val.to_owned()),
-        "--dataNetwork" => ov.data_network = Some(val.to_owned()),
-        "--wifiMode" => ov.wifi_mode = Some(val.to_owned()),
-        "--wifiBars" => ov.wifi_bars = Some(parse_bounded_u8(flag, "Wi-Fi bars", val, 3)?),
-        "--cellularMode" => ov.cellular_mode = Some(val.to_owned()),
+        "--dataNetwork" => ov.data_network = Some(one_of(flag, val, &DATA_NETWORKS)?),
+        "--wifiMode" => ov.wifi_mode = Some(one_of(flag, val, &WIFI_MODES)?),
+        // Apple's spelling.
+        "--wifiBars" => ov.wifi_bars = Some(parse_bounded_u8(flag, "wiFiBars", val, 3)?),
+        "--cellularMode" => ov.cellular_mode = Some(one_of(flag, val, &CELLULAR_MODES)?),
         "--cellularBars" => {
             ov.cellular_bars = Some(parse_bounded_u8(flag, "cellular bars", val, 4)?);
         }
         "--operatorName" => ov.operator_name = Some(val.to_owned()),
-        "--batteryState" => ov.battery_state = Some(val.to_owned()),
+        "--batteryState" => ov.battery_state = Some(one_of(flag, val, &BATTERY_STATES)?),
         "--batteryLevel" => {
             ov.battery_level = Some(parse_bounded_u8(flag, "battery level", val, 100)?);
         }
@@ -772,6 +786,11 @@ fn parse_location_start(args: &[String]) -> Result<LocationAction, SimctlParseEr
             None => (tok.as_str(), None),
         };
         let slot = match name {
+            word if !word.starts_with('-') => {
+                return Err(SimctlParseError::WrongValue(format!(
+                    "Invalid latitude,longitude pair: {tok}"
+                )));
+            }
             "--rate" | "--interval" => &mut interval_secs,
             "--speed" => &mut speed_mps,
             "--distance" => &mut distance_m,
@@ -786,7 +805,11 @@ fn parse_location_start(args: &[String]) -> Result<LocationAction, SimctlParseEr
                 arg: "option-value",
             },
         )?;
-        *slot = Some(location_option(name, raw).ok_or_else(invalid)?);
+        let value = location_option(name, raw).ok_or_else(|| {
+            let option = name.trim_start_matches('-');
+            SimctlParseError::WrongValue(format!("Invalid {option} value: {raw}"))
+        });
+        *slot = Some(value?);
     }
     if from_stdin && waypoints.is_empty() {
         return Ok(LocationAction::StartFromStdin {
@@ -795,7 +818,8 @@ fn parse_location_start(args: &[String]) -> Result<LocationAction, SimctlParseEr
             distance_m,
         });
     }
-    if from_stdin || waypoints.len() < MIN_WAYPOINTS {
+    // A single waypoint is refused later, by the simulator.
+    if from_stdin || waypoints.is_empty() {
         return Err(SimctlParseError::MissingArg {
             subcommand: "location",
             arg: "waypoints",

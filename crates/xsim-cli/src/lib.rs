@@ -34,7 +34,7 @@ use xsim_runtime::{
     probe_filesystem_type, resolve_engine,
 };
 use xsim_serve::{FRAME_MAGIC, VideoCodec};
-use xsim_simctl::execute::{SimctlContext, execute_simctl, execute_simctl_streaming};
+use xsim_simctl::execute::{SimctlContext, execute_simctl, execute_simctl_streaming, refuse};
 use xsim_simctl::runtime_cmd::is_outdated_runtime;
 use xsim_simctl::session::{SessionState, inspect_session_state};
 use xsim_simctl::store::{SessionRecord, StoredDevice, load_device_set, load_session_record};
@@ -163,7 +163,7 @@ impl<'a> CliInvocation<'a> {
         let mut env_vars = Cow::Borrowed(env_vars);
         if cmd == "simctl" {
             let changed = device_set::take_options(&mut rest, &env_vars);
-            let changed = changed.map_err(|err| refused(&err))?;
+            let changed = changed.map_err(|err| refused(&err, &[], &env_vars))?;
             env_vars = changed.map_or(env_vars, Cow::Owned);
         }
         Ok(Self {
@@ -978,8 +978,15 @@ fn format_doctor_text(report: &DoctorReport) -> String {
     out
 }
 
-fn refused(err: &SimctlParseError) -> CliOutcome {
-    let outcome = err.outcome();
+fn refused(
+    err: &SimctlParseError,
+    args: &[String],
+    env_vars: &BTreeMap<String, String>,
+) -> CliOutcome {
+    let outcome = match XsimPaths::from_env_map(env_vars) {
+        Ok(paths) => refuse(err, args, &paths),
+        Err(_) => err.outcome(),
+    };
     CliOutcome {
         exit_code: outcome.exit_code,
         stdout: outcome.stdout,
@@ -995,7 +1002,7 @@ fn handle_simctl(
 ) -> CliOutcome {
     let parsed = match parse_simctl_args(args) {
         Ok(cmd) => cmd,
-        Err(err) => return refused(&err),
+        Err(err) => return refused(&err, args, env_vars),
     };
     let paths = match XsimPaths::from_env_map(env_vars) {
         Ok(p) => p,

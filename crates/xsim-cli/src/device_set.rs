@@ -23,12 +23,19 @@ pub(crate) fn take_options(
             None => (arg.as_str(), None),
         };
         match name {
-            "--set" => {}
-            "--profiles" => return Err(SimctlParseError::Unsupported("--profiles")),
+            "--set" | "--profiles" => {}
             _ => break,
         }
         let value = inline.or_else(|| rest.get(used + 1).map(String::as_str));
         let value = value.filter(|value| !value.is_empty());
+        if name == "--profiles" {
+            return Err(match value {
+                Some(folder) if !Path::new(folder).exists() => SimctlParseError::WrongValue(
+                    format!("Provided profiles path does not exist: {folder}"),
+                ),
+                _ => SimctlParseError::Unsupported("--profiles"),
+            });
+        }
         let no_folder = || SimctlParseError::UnknownSubcommand("--set".to_owned());
         set = Some(value.ok_or_else(no_folder)?.to_owned());
         used += if inline.is_some() { 1 } else { 2 };
@@ -108,7 +115,12 @@ mod tests {
                 1,
                 "Provided set path does not exist: /no/such/set\n",
             ),
-            ("--profiles /p list", 1, "--profiles is not supported\n"),
+            ("--profiles / list", 1, "--profiles is not supported\n"),
+            (
+                "--profiles /p list",
+                1,
+                "Provided profiles path does not exist: /p\n",
+            ),
         ] {
             let outcome = taken(args).unwrap_err().outcome();
             assert_eq!(

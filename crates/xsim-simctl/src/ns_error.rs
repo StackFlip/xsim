@@ -74,6 +74,19 @@ pub(crate) fn not_booted(state: &str) -> SimctlOutcome {
     wrong_state("lookup", state)
 }
 
+/// A folder that isn't there, for a file that was to be written into it. Apple names the file.
+pub(crate) fn no_such_folder(file: &str) -> SimctlOutcome {
+    let reason = "No such file or directory";
+    NsError::new("NSCocoaErrorDomain", 4).outcome_from(
+        &[
+            &format!("The folder “{file}” doesn’t exist."),
+            "The folder doesn’t exist.",
+        ],
+        NsError::posix(2),
+        &[&format!("{NOT_COMPLETED} {reason}"), reason],
+    )
+}
+
 /// A file or app that isn't there.
 pub(crate) fn no_such_file() -> SimctlOutcome {
     let reason = "No such file or directory";

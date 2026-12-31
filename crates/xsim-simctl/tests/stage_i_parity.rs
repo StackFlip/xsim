@@ -14,7 +14,7 @@ use serde_json::Value;
 use xsim_core::env::XsimPaths;
 use xsim_runtime::ContainerEngine;
 use xsim_runtime::manifest::SpawnEnv;
-use xsim_simctl::execute::{SimctlContext, SimctlOutcome, execute_simctl};
+use xsim_simctl::execute::{SimctlContext, SimctlOutcome, execute_simctl, refuse};
 use xsim_simctl::session::read_proc_starttime;
 use xsim_simctl::store::{
     DeviceSet, SessionRecord, StoredDevice, device_layout, load_device_set, save_device_set,
@@ -973,7 +973,7 @@ fn verify_group_containers(ctx: &SimctlContext, udid: &str, data_dir: &Path) {
     assert_eq!(run_cmd(ctx, &one).stdout, format!("{}\n", shared.display()));
     let other = ["get_app_container", udid, app, "group.com.example.other"];
     let refused = run_cmd(ctx, &other);
-    assert_eq!((refused.exit_code, refused.stdout.as_str()), (1, ""));
+    assert_eq!((refused.exit_code, refused.stdout.as_str()), (117, ""));
     assert!(refused.stderr.contains("group.com.example.other"));
     let listed = parse_json(&run_cmd(ctx, &["listapps", udid, "--json"]).stdout);
     let listed = listed.pointer("/com.example.SampleApp/GroupContainers");
@@ -998,7 +998,6 @@ fn rejects_invalid_args_and_negative_space_states_across_stage_i_verbs() {
         &["rename", "dev", "  "],
         &["rename", "dev", "name", "extra"],
         &["appinfo", "dev"],
-        &["appinfo", "dev", "app", "extra"],
         &["pair", "watch"],
         &["pair", "w", "p", "extra"],
         &["unpair"],
@@ -1006,7 +1005,6 @@ fn rejects_invalid_args_and_negative_space_states_across_stage_i_verbs() {
         &["pair_activate"],
         &["keychain", "dev"],
         &["keychain", "dev", "add-root-cert"],
-        &["keychain", "dev", "reset", "extra"],
         &["keychain", "dev", "bogus"],
         &["listapps", "dev", "--unknown"],
         &["getenv", "dev"],
@@ -1161,4 +1159,107 @@ fn sdk_framework_matrix_and_stage_i_contracts_fixtures_match_runtime() {
             .and_then(Value::as_array)
             .is_some_and(|v| v.len() >= 9)
     );
+}
+
+fn two_stopped_devices(label: &str) -> (PathBuf, SimctlContext) {
+    let root = fresh_temp_dir(label);
+    let ctx = make_ctx(&root);
+    let device = |udid: &str, name: &str| StoredDevice {
+        udid: udid.to_owned(),
+        name: name.to_owned(),
+        device_type_identifier: "com.apple.CoreSimulator.SimDeviceType.iPhone-17e".to_owned(),
+        runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
+        created_at_epoch_s: 0,
+        last_booted_at: None,
+    };
+    let set = DeviceSet {
+        devices: vec![
+            device("0BADC0DE-0000-4000-8000-000000000001", "One"),
+            device("0BADC0DE-0000-4000-8000-000000000002", ""),
+        ],
+        ..DeviceSet::default()
+    };
+    assert!(save_device_set(&ctx.paths, &set).is_ok());
+    (root, ctx)
+}
+
+#[test]
+fn stopped_devices_answer_as_on_a_mac() {
+    let (root, ctx) = two_stopped_devices("stopped");
+    let second = "0BADC0DE-0000-4000-8000-000000000002";
+    for (args, code, text) in [
+        (
+            &["getenv", "One", "TZ"][..],
+            149,
+            "Unable to getenv(\"TZ\") while not booting or booted.  Current state: Shutdown",
+        ),
+        (
+            &["logverbose", "One", "enable"],
+            149,
+            "Device One is not booted!\n",
+        ),
+        (
+            &["shutdown", "One", second],
+            149,
+            "Errors encountered while erasing multiple devices.",
+        ),
+        (&["shutdown", "One", "Two"], 148, "Invalid device: Two\n"),
+        (&["erase", "One", "all"], 148, "Invalid device: all\n"),
+        (
+            &["delete", "all", "unavailable"],
+            148,
+            "Invalid device: all\n",
+        ),
+        // The second device has no name, and an empty variable in a script must not delete it.
+        (&["delete", ""], 148, "Invalid device: \n"),
+        (
+            &["pbsync", "host", "host"],
+            117,
+            "Source and destination device must not be the same.\n",
+        ),
+    ] {
+        let outcome = run_cmd(&ctx, args);
+        assert_eq!(outcome.exit_code, code, "{args:?}: {}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains(text),
+            "{args:?}: {}",
+            outcome.stderr
+        );
+    }
+    for setting in ["appearance", "content_size", "increase_contrast"] {
+        let outcome = run_cmd(&ctx, &["ui", "One", setting]);
+        assert_eq!(
+            (outcome.exit_code, outcome.stdout.as_str()),
+            (EXIT_OK, "unknown\n")
+        );
+    }
+    assert_eq!(load_device_set(&ctx.paths).unwrap().devices.len(), 2);
+    let help = run_cmd(&ctx, &["help", "help"]);
+    assert_eq!(help.exit_code, EXIT_OK);
+    assert!(help.stderr.contains("Usage: simctl help <subcommand>"));
+    assert!(fs::remove_dir_all(root).is_ok());
+}
+
+#[test]
+fn an_unknown_device_is_named_before_a_wrong_action() {
+    let (root, ctx) = two_stopped_devices("refuse");
+    for (command, device, code) in [
+        ("location", "None", EXIT_INVALID_DEVICE),
+        ("status_bar", "None", EXIT_INVALID_DEVICE),
+        ("location", "One", 117),
+        ("status_bar", "One", 117),
+        ("rename", "None", 117),
+    ] {
+        let args: Vec<String> = [command, device, "frobnicate", "x"]
+            .map(str::to_owned)
+            .to_vec();
+        let args = if command == "rename" {
+            &args[..2]
+        } else {
+            &args[..]
+        };
+        let error = parse_simctl_args(args).unwrap_err();
+        assert_eq!(refuse(&error, args, &ctx.paths).exit_code, code, "{args:?}");
+    }
+    assert!(fs::remove_dir_all(root).is_ok());
 }

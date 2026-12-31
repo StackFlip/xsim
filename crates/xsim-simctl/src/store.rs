@@ -532,7 +532,9 @@ pub fn resolve_device<'a>(
     {
         return Ok(dev);
     }
-    let matches: Vec<&StoredDevice> = devices.iter().filter(|d| d.name == selector).collect();
+    // A device can have an empty name. A script with an empty variable must not reach it.
+    let named = |dev: &&StoredDevice| !selector.is_empty() && dev.name == selector;
+    let matches: Vec<&StoredDevice> = devices.iter().filter(named).collect();
     match matches.as_slice() {
         [only] => Ok(only),
         [] => Err((

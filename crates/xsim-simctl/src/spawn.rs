@@ -67,7 +67,7 @@ pub(crate) fn exec_spawn(
     };
     let runtime = find_device_runtime(&runtimes, &dev);
     if let Some(reason) = refuse_arch(options.arch, runtime) {
-        return SimctlOutcome::err(EXIT_UNSUPPORTED, format!("simctl spawn {binary}: {reason}"));
+        return not_a_program().with_warnings(&format!("{reason}\n"));
     }
     let root = runtime.map(|rt| {
         if rt.manifest.runtime_root.is_dir() {
@@ -89,6 +89,7 @@ pub(crate) fn exec_spawn(
             notice = Some(dev.udid.clone());
         }
         return match stream(&record, &program, args, child_env, notice) {
+            Ok((_, report)) if is_no_program(&report) => not_a_program(),
             Ok((exit_code, stderr)) => SimctlOutcome {
                 exit_code,
                 stdout: String::new(),
@@ -99,6 +100,7 @@ pub(crate) fn exec_spawn(
         };
     }
     match spawn_in_device_with_env(&record, &program.guest_path, args, &child_env) {
+        Ok((_, _, report)) if is_no_program(&report) => not_a_program(),
         Ok((exit_code, stdout, stderr)) => SimctlOutcome {
             exit_code,
             stdout,
@@ -107,6 +109,20 @@ pub(crate) fn exec_spawn(
         },
         Err(err) => SimctlOutcome::err(1, err),
     }
+}
+
+/// Whether iOS refused the file, as it does with a program of this computer.
+fn is_no_program(report: &str) -> bool {
+    report.contains("launch_sim_spawn result=45 actual_child_pid=-1")
+}
+
+/// The answer for a file that iOS can't run.
+fn not_a_program() -> SimctlOutcome {
+    NsError::new("com.apple.CoreSimulator.LaunchdSimError", 111).outcome_from(
+        &["Process spawn via launchd failed."],
+        NsError::new("SimXPCErrorDomain", 111),
+        &["Invalid or missing Program/ProgramArguments"],
+    )
 }
 
 /// A program that the guest can run.
