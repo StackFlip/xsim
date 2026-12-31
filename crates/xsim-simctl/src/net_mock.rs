@@ -967,27 +967,6 @@ pub fn matches_url_glob(pattern: &str, text: &str) -> bool {
     p_idx == pat.len()
 }
 
-// Split Unix days into Gregorian 400-year eras starting in March, keeping
-// leap days at the end of the year. 719468 days separate that epoch and 1970.
-fn utc_timestamp(ms: u64) -> String {
-    let days = ms / 86_400_000 + 719_468;
-    let era = days / 146_097;
-    let day = days % 146_097;
-    let year = (day - day / 1460 + day / 36524 - day / 146_096) / 365;
-    let ordinal = day - (365 * year + year / 4 - year / 100);
-    let march_month = (5 * ordinal + 2) / 153;
-    let date = ordinal - (153 * march_month + 2) / 5 + 1;
-    let month = (march_month + 2) % 12 + 1;
-    let year = era * 400 + year + u64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}.{:03}Z",
-        ms / 3_600_000 % 24,
-        ms / 60_000 % 60,
-        ms / 1000 % 60,
-        ms % 1000
-    )
-}
-
 /// Build a HAR 1.2 archive JSON object from captured transactions.
 #[must_use]
 pub fn build_har_json(entries: &[NetCaptureEntry]) -> serde_json::Value {
@@ -995,7 +974,7 @@ pub fn build_har_json(entries: &[NetCaptureEntry]) -> serde_json::Value {
         .iter()
         .map(|ev| {
             json!({
-                "startedDateTime": utc_timestamp(ev.timestamp_ms),
+                "startedDateTime": crate::dates::utc_millis(ev.timestamp_ms),
                 "time": ev.latency_ms,
                 "cache": {},
                 "timings": {"send": 0, "wait": ev.latency_ms, "receive": 0},

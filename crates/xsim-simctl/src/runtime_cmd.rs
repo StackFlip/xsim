@@ -1,8 +1,12 @@
 //! Apple `simctl runtime <list|add|delete>` parser and execution handler.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
 use xsim_core::oci_pin::OciImagePin;
 use xsim_runtime::guest_abi::AbiHostArch;
 use xsim_runtime::host_check::{check_image_platform, current_host_arch};
@@ -11,15 +15,14 @@ use xsim_runtime::{
     discover_prepared_runtimes, refresh_runtime, remove_prepared_runtime_tree,
 };
 
+use crate::disk_usage::{DiskUsage, short_size};
 use crate::execute::{
-    LoadedState, SimctlContext, SimctlOutcome, build_runtime_entries, json_outcome,
-    load_reconciled_state,
+    LoadedState, SimctlContext, SimctlOutcome, json_outcome, last_used, load_reconciled_state,
+    push_fmt,
 };
 use crate::session::SessionState;
-use crate::store::StoredDevice;
-use crate::{
-    EXIT_INVALID_STATE, EXIT_OK, RuntimeAction, RuntimeListJson, SimctlCommand, SimctlParseError,
-};
+use crate::store::{StoredDevice, named_uuid, now_epoch_secs};
+use crate::{EXIT_INVALID_STATE, EXIT_OK, RuntimeAction, SimctlCommand, SimctlParseError};
 
 const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
 
@@ -49,14 +52,12 @@ pub(crate) fn parse_runtime(args: &[String]) -> Result<SimctlCommand, SimctlPars
 }
 
 fn parse_runtime_list(args: &[String]) -> Result<RuntimeAction, SimctlParseError> {
-    let mut available_only = false;
     let mut json = false;
     for tok in args {
         match tok.as_str() {
-            "available" => available_only = true,
             "--json" | "-j" => json = true,
-            // The list always has all it knows.
-            "-v" => {}
+            // The list always has all it knows, and every prepared runtime works.
+            "-v" | "available" => {}
             _ => {
                 return Err(SimctlParseError::UnknownFlag {
                     subcommand: "runtime list",
@@ -65,10 +66,7 @@ fn parse_runtime_list(args: &[String]) -> Result<RuntimeAction, SimctlParseError
             }
         }
     }
-    Ok(RuntimeAction::List {
-        available_only,
-        json,
-    })
+    Ok(RuntimeAction::List { json })
 }
 
 fn parse_runtime_add(args: &[String]) -> Result<RuntimeAction, SimctlParseError> {
@@ -195,10 +193,7 @@ pub(crate) fn exec_runtime(
     stream_stdio: bool,
 ) -> SimctlOutcome {
     match action {
-        RuntimeAction::List {
-            available_only,
-            json,
-        } => exec_runtime_list(ctx, *available_only, *json),
+        RuntimeAction::List { json } => exec_runtime_list(ctx, *json),
         RuntimeAction::Add {
             path,
             coresim_root,
@@ -216,35 +211,115 @@ pub(crate) fn exec_runtime(
     }
 }
 
-fn exec_runtime_list(ctx: &SimctlContext, available_only: bool, json: bool) -> SimctlOutcome {
-    let discovered = match discover_prepared_runtimes(&ctx.paths.runtimes_dir) {
-        Ok(list) => list,
+/// One entry of `simctl runtime list --json`, in Apple's form.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeImage {
+    build: String,
+    deletable: bool,
+    identifier: String,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_used_at: Option<String>,
+    mount_path: String,
+    path: String,
+    platform_identifier: &'static str,
+    runtime_bundle_path: String,
+    runtime_identifier: String,
+    signature_state: &'static str,
+    size_bytes: u64,
+    state: &'static str,
+    supported_architectures: Vec<&'static str>,
+    version: String,
+}
+
+/// The UUID that Apple's commands use for an installed runtime. It stays when a runtime is prepared again.
+fn runtime_uuid(runtime: &DiscoveredRuntime) -> String {
+    named_uuid(&[
+        "runtime",
+        &runtime.runtime_identifier,
+        &runtime.build_version,
+        runtime.manifest.simulator_arch.as_str(),
+    ])
+}
+
+/// Describe a runtime. Its files are all in one folder, so every path names that one.
+fn runtime_image(
+    state: &LoadedState,
+    runtime: &DiscoveredRuntime,
+    usage: &mut DiskUsage,
+) -> RuntimeImage {
+    let folder = runtime.prepared_dir.display().to_string();
+    // A preparation writes the manifest last.
+    let manifest = fs::metadata(runtime.prepared_dir.join("prepared-manifest.json"));
+    let version = manifest.map_or_else(
+        |_| String::new(),
+        |meta| format!("{}.{} {}", meta.mtime(), meta.mtime_nsec(), meta.len()),
+    );
+    RuntimeImage {
+        build: runtime.build_version.clone(),
+        deletable: true,
+        identifier: runtime_uuid(runtime),
+        kind: "Disk Image",
+        last_used_at: last_used(state, runtime),
+        mount_path: folder.clone(),
+        path: folder.clone(),
+        platform_identifier: "com.apple.platform.iphonesimulator",
+        runtime_bundle_path: folder,
+        runtime_identifier: runtime.runtime_identifier.clone(),
+        signature_state: "Unknown",
+        size_bytes: usage
+            .fixed(&runtime.prepared_dir, &version)
+            .unwrap_or_default(),
+        state: "Ready",
+        supported_architectures: vec![runtime.manifest.simulator_arch.as_str()],
+        version: runtime.version.clone(),
+    }
+}
+
+fn exec_runtime_list(ctx: &SimctlContext, json: bool) -> SimctlOutcome {
+    let state = match load_reconciled_state(ctx) {
+        Ok(state) => state,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let mut entries = build_runtime_entries(&discovered);
-    if available_only {
-        entries.retain(|r| r.is_available);
-    }
+    let mut usage = DiskUsage::load(&ctx.paths.state_dir, now_epoch_secs());
+    let images: Vec<_> = state
+        .runtimes
+        .iter()
+        .map(|runtime| (runtime, runtime_image(&state, runtime, &mut usage)))
+        .collect();
+    usage.save();
     if json {
-        return json_outcome(&RuntimeListJson { runtimes: entries });
+        let by_uuid: BTreeMap<_, _> = images
+            .iter()
+            .map(|(_, image)| (image.identifier.as_str(), image))
+            .collect();
+        return json_outcome(&by_uuid);
     }
-    let mut out = String::from("== Runtimes ==\n");
-    for rt in &entries {
-        let status = if rt.is_available {
-            ""
-        } else {
-            " (unavailable)"
-        };
-        out.push_str(&rt.name);
-        out.push_str(" (");
-        out.push_str(&rt.version);
-        out.push_str(" - ");
-        out.push_str(&rt.buildversion);
-        out.push_str(") - ");
-        out.push_str(&rt.identifier);
-        out.push_str(status);
-        out.push('\n');
+    let mut out = String::from("== Disk Images ==\n");
+    if !images.is_empty() {
+        out.push_str("-- iOS --\n");
     }
+    for (runtime, image) in &images {
+        push_fmt(
+            &mut out,
+            format_args!(
+                "{} ({}) - {} ({})\n",
+                runtime.runtime_name, image.build, image.identifier, image.state
+            ),
+        );
+    }
+    let total = images.iter().fold(0_u64, |sum, (_, image)| {
+        sum.saturating_add(image.size_bytes)
+    });
+    push_fmt(
+        &mut out,
+        format_args!(
+            "\nTotal Disk Images: {} ({})\n",
+            images.len(),
+            short_size(total)
+        ),
+    );
     SimctlOutcome::ok_text(out)
 }
 
@@ -442,6 +517,7 @@ fn find_runtime_match<'a>(
             || rt.version.eq_ignore_ascii_case(needle)
             || short_id.eq_ignore_ascii_case(needle)
             || rt.build_version.eq_ignore_ascii_case(needle)
+            || runtime_uuid(rt).eq_ignore_ascii_case(needle)
             || rt.prepared_dir == needle_path
             || needle_canon.as_ref().is_some_and(|c| c == &rt.prepared_dir)
     })
@@ -449,8 +525,6 @@ fn find_runtime_match<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -562,10 +636,7 @@ mod tests {
         assert_eq!(
             parse_simctl_args(&vecs(&["runtime", "list", "-v", "--json"])).unwrap(),
             SimctlCommand::Runtime {
-                action: RuntimeAction::List {
-                    available_only: false,
-                    json: true,
-                }
+                action: RuntimeAction::List { json: true }
             }
         );
         assert_eq!(
@@ -721,6 +792,24 @@ mod tests {
         assert_eq!(added.exit_code, EXIT_OK, "{}", added.stderr);
         let planned = run(&["runtime", "delete", "--dry-run", "26.5"]);
         assert!(planned.stdout.contains("iOS-26-5"), "{}", planned.stderr);
+
+        // Apple's commands know a runtime by its UUID.
+        let images: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&run(&["runtime", "list", "-j"]).stdout).unwrap();
+        let (uuid, image) = images.first_key_value().unwrap();
+        assert_eq!(image["identifier"], uuid.as_str());
+        assert_eq!(image["supportedArchitectures"][0], "x86_64");
+        let size = image["sizeBytes"].as_u64().unwrap();
+        assert!(size > 0);
+        assert_eq!(
+            run(&["runtime", "list"]).stdout,
+            format!(
+                "== Disk Images ==\n-- iOS --\niOS 26.5 (23F77) - {uuid} (Ready)\n\nTotal Disk Images: 1 ({})\n",
+                short_size(size)
+            )
+        );
+        let by_uuid = run(&["runtime", "delete", "--dry-run", uuid]);
+        assert_eq!(by_uuid.stdout, planned.stdout);
         assert!(ctx.paths.runtimes_dir.join("ios/26.5").exists());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -802,12 +891,12 @@ mod tests {
             &parse_simctl_args(&vecs(&["runtime", "list", "--json"])).unwrap(),
             &ctx,
         );
-        let sim_list = execute_simctl(
-            &parse_simctl_args(&vecs(&["list", "runtimes", "--json"])).unwrap(),
-            &ctx,
-        );
         assert_eq!(rt_list.exit_code, EXIT_OK);
-        assert_eq!(rt_list.stdout, sim_list.stdout);
+        assert!(
+            rt_list
+                .stdout
+                .contains("\"runtimeIdentifier\": \"com.apple.CoreSimulator.SimRuntime.iOS-26-5\"")
+        );
 
         let udid = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
         seed_live_device_for_runtime(&ctx, &root, udid);

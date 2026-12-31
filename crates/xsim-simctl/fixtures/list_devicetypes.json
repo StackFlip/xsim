@@ -3,6 +3,11 @@
     {
       "bundlePath": "/var/lib/xsim/coresim",
       "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+      "maxRuntimeVersion": 4294967295,
+      "maxRuntimeVersionString": "65535.255.255",
+      "minRuntimeVersion": 1705216,
+      "minRuntimeVersionString": "26.5.0",
+      "modelIdentifier": "iPhone18,5",
       "name": "iPhone 17e",
       "productFamily": "iPhone"
     }

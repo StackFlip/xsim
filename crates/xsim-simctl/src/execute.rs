@@ -15,6 +15,8 @@ use xsim_runtime::{
     ensure_runtimes_dir_complete_for_pruning,
 };
 
+use crate::dates::utc_seconds;
+use crate::disk_usage::DiskUsage;
 use crate::ns_error::{self, NsError, wrong_state};
 use crate::parse_error::invalid_device;
 use crate::session::{
@@ -52,7 +54,7 @@ pub struct SimctlOutcome {
 }
 
 impl SimctlOutcome {
-    fn with_warnings(mut self, warnings: &str) -> Self {
+    pub(crate) fn with_warnings(mut self, warnings: &str) -> Self {
         self.stderr.insert_str(0, warnings);
         self
     }
@@ -317,9 +319,12 @@ fn exec_list(
         Ok(s) => s,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let runtimes = build_runtime_entries(&state.runtimes);
-    let mut devicetypes = build_device_type_entries(&runtimes);
+    let runtimes = build_runtime_entries(&state);
+    let mut devicetypes = build_device_type_entries(&state.runtimes);
     let mut devices = build_device_map(ctx, &state, &runtimes, available_only);
+    if json && matches!(filter, ListFilter::All | ListFilter::Devices) {
+        add_sizes(ctx, devices.values_mut().flatten());
+    }
     let mut pair_entries = crate::extra_cmds::build_pair_map(&state);
     let mut runtimes = runtimes;
     if let Some(term) = search {
@@ -367,27 +372,58 @@ fn exec_list(
     }
 }
 
-fn build_device_type_entries(runtimes: &[RuntimeEntry]) -> Vec<DeviceTypeEntry> {
+fn build_device_type_entries(runtimes: &[DiscoveredRuntime]) -> Vec<DeviceTypeEntry> {
     let mut out: Vec<_> = runtimes
         .iter()
-        .flat_map(|rt| rt.supported_device_types.iter().cloned())
+        .flat_map(crate::device_types::installed)
         .collect();
     out.sort_by(|a, b| a.identifier.cmp(&b.identifier));
     out.dedup_by(|a, b| a.identifier == b.identifier);
     out
 }
 
-pub(crate) fn build_runtime_entries(runtimes: &[DiscoveredRuntime]) -> Vec<RuntimeEntry> {
+/// Add how much disk space each simulator takes.
+fn add_sizes<'a>(ctx: &SimctlContext, devices: impl Iterator<Item = &'a mut DeviceEntry>) {
+    let mut usage = DiskUsage::load(&ctx.paths.state_dir, now_epoch_secs());
+    for device in devices {
+        let mut size = |path: &Option<String>| usage.recent(Path::new(path.as_ref()?));
+        device.data_path_size = size(&device.data_path);
+        device.log_path_size = size(&device.log_path);
+    }
+    usage.save();
+}
+
+/// When a simulator last started with this runtime.
+pub(crate) fn last_used(state: &LoadedState, runtime: &DiscoveredRuntime) -> Option<String> {
+    let devices = state.set.devices.iter();
+    devices
+        .filter(|dev| dev.runtime_identifier == runtime.runtime_identifier)
+        .filter_map(|dev| dev.last_booted_at.as_deref()?.parse().ok())
+        .max()
+        .map(utc_seconds)
+}
+
+fn build_runtime_entries(state: &LoadedState) -> Vec<RuntimeEntry> {
+    let runtimes = state.runtimes.iter();
     runtimes
-        .iter()
         .map(|rt| RuntimeEntry {
             bundle_path: rt.prepared_dir.display().to_string(),
             buildversion: rt.build_version.clone(),
             identifier: rt.runtime_identifier.clone(),
             is_available: true,
+            is_internal: false,
+            last_usage: last_used(state, rt)
+                .map(|date| (rt.manifest.simulator_arch.as_str().to_owned(), date))
+                .into_iter()
+                .collect(),
             name: rt.runtime_name.clone(),
             platform: "iOS".to_owned(),
-            supported_device_types: crate::device_types::installed(rt),
+            runtime_root: rt.manifest.runtime_root.display().to_string(),
+            supported_architectures: vec![rt.manifest.simulator_arch.as_str().to_owned()],
+            supported_device_types: crate::device_types::installed(rt)
+                .into_iter()
+                .map(crate::device_types::summary)
+                .collect(),
             version: rt.version.clone(),
         })
         .collect()
@@ -421,8 +457,14 @@ fn build_device_map(
                 .then(|| "runtime profile not found in XSIM_RUNTIMES_DIR".to_owned()),
             device_type_identifier: Some(dev.device_type_identifier.clone()),
             data_path: Some(layout.data_dir.display().to_string()),
+            data_path_size: None,
             log_path: Some(layout.logs_dir.display().to_string()),
-            last_booted_at: dev.last_booted_at.clone(),
+            log_path_size: None,
+            // Stored as seconds since 1970.
+            last_booted_at: dev.last_booted_at.as_ref().map(|stored| {
+                let seconds = stored.parse().ok();
+                seconds.map_or_else(|| stored.clone(), utc_seconds)
+            }),
         };
         map.entry(dev.runtime_identifier.clone())
             .or_default()
@@ -473,18 +515,20 @@ fn device_type_line(entry: &DeviceTypeEntry) -> String {
 
 fn runtime_line(entry: &RuntimeEntry) -> String {
     format!(
-        "{} ({} - {}) - {}{}",
+        "{} ({} - {}) - {}{}{}",
         entry.name,
         entry.version,
         entry.buildversion,
         entry.identifier,
+        if entry.is_available { "" } else { " " },
         availability(entry.is_available)
     )
 }
 
+/// Apple puts a space after the state, also when nothing follows.
 fn device_line(entry: &DeviceEntry) -> String {
     format!(
-        "{} ({}) ({}){}",
+        "{} ({}) ({}) {}",
         entry.name,
         entry.udid,
         entry.state,
@@ -493,7 +537,7 @@ fn device_line(entry: &DeviceEntry) -> String {
 }
 
 fn availability(is_available: bool) -> &'static str {
-    if is_available { "" } else { " (unavailable)" }
+    if is_available { "" } else { "(unavailable)" }
 }
 
 fn push_line(out: &mut String, line: &str) {
@@ -531,6 +575,12 @@ fn create_device_data(
     Ok(())
 }
 
+fn chosen_runtime_note(rt: &DiscoveredRuntime) -> String {
+    let (name, id) = (&rt.runtime_name, &rt.runtime_identifier);
+    let (version, build) = (&rt.version, &rt.build_version);
+    format!("No runtime specified, using '{name} ({version} - {build}) - {id}'\n")
+}
+
 pub(crate) fn exec_create(
     ctx: &SimctlContext,
     name: &str,
@@ -565,6 +615,7 @@ pub(crate) fn exec_create(
             format!("Invalid device type: {device_type}"),
         );
     };
+    let note = runtime.map_or_else(|| chosen_runtime_note(&rt), |_| String::new());
     let udid = match generate_uuid_v4_upper() {
         Ok(u) => u,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -604,7 +655,7 @@ pub(crate) fn exec_create(
         ));
         return SimctlOutcome::err(1, err);
     }
-    SimctlOutcome::ok_text(format!("{udid}\n"))
+    SimctlOutcome::ok_text(format!("{udid}\n")).with_warnings(&note)
 }
 
 // Keep the entire selection locked through the mutation and registry update.
@@ -2238,7 +2289,7 @@ fn exec_io(
     action: &IoAction,
     interactive: bool,
 ) -> SimctlOutcome {
-    let (_dev, record, _runtimes) = match resolve_booted_session(ctx, selector) {
+    let (dev, record, _runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err(out) => return out,
     };
@@ -2248,7 +2299,12 @@ fn exec_io(
             output_path,
             image_type,
             mask,
-        } => crate::capture::screenshot(&socket, output_path, *image_type, *mask),
+            display_named,
+        } => {
+            let display = (!display_named).then(|| crate::capture::display_uuid(&dev.udid));
+            let options = (*image_type, *mask, display.as_deref());
+            crate::capture::screenshot(&socket, output_path, options)
+        }
         IoAction::RecordVideo {
             output_path,
             force,

@@ -5,8 +5,14 @@
       "bundlePath": "/var/lib/xsim/runtimes/ios-26.5",
       "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
       "isAvailable": true,
+      "isInternal": false,
+      "lastUsage": {},
       "name": "iOS 26.5",
       "platform": "iOS",
+      "runtimeRoot": "/var/lib/xsim/runtimes/ios-26.5/RuntimeRoot",
+      "supportedArchitectures": [
+        "x86_64"
+      ],
       "supportedDeviceTypes": [
         {
           "bundlePath": "/var/lib/xsim/coresim",

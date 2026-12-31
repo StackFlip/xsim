@@ -789,9 +789,12 @@ fn verify_appinfo(ctx: &SimctlContext, udid: &str) {
             .contains("        \"group.com.example.shared\" = ")
     );
     let unknown = run_cmd(ctx, &["appinfo", udid, "com.example.Absent"]);
-    assert_eq!(unknown.exit_code, 1);
-    assert_eq!(unknown.stdout, "");
-    assert!(unknown.stderr.contains("com.example.Absent"));
+    assert_eq!(unknown.exit_code, EXIT_OK);
+    assert_eq!(
+        unknown.stdout,
+        "{\n    CFBundleIdentifier = \"com.example.Absent\";\n}\n"
+    );
+    assert_eq!(unknown.stderr, "");
 }
 
 fn verify_listapps_and_env(ctx: &SimctlContext, udid: &str, session_dir: &Path) {
@@ -826,6 +829,14 @@ fn verify_listapps_and_env(ctx: &SimctlContext, udid: &str, session_dir: &Path) 
             .contains("\"com.example.SampleApp\" =     {")
     );
     assert!(list_plist.stdout.contains("ApplicationType = User;"));
+    // Every line begins like the one in the recording.
+    let keys = |text: &str| -> Vec<String> {
+        let lines = text.lines();
+        lines
+            .map(|line| line.split(" = ").next().unwrap_or(line).to_owned())
+            .collect()
+    };
+    assert_eq!(keys(&list_plist.stdout), keys(fixture_plist));
     assert!(
         list_plist
             .stdout

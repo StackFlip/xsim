@@ -3,21 +3,22 @@
 use std::path::Path;
 use xsim_runtime::{DiscoveredRuntime, device_type_identifier_for_name};
 
-use crate::DeviceTypeEntry;
+use crate::{DeviceTypeEntry, SupportedDeviceTypeEntry};
 
 const PROFILES: &str = "Library/Developer/CoreSimulator/Profiles/DeviceTypes";
-const IPHONES: &[&str] = &[
-    "iPhone 11",
-    "iPhone 13",
-    "iPhone 14",
-    "iPhone 15",
-    "iPhone 16",
-    "iPhone 16 Pro",
-    "iPhone 16 Pro Max",
-    "iPhone 17",
-    "iPhone 17 Pro",
-    "iPhone 17e",
-    "iPhone SE (3rd generation)",
+/// Each iPhone with the first iOS version that it came with.
+const IPHONES: &[(&str, [u8; 3])] = &[
+    ("iPhone 11", [13, 0, 0]),
+    ("iPhone 13", [15, 0, 0]),
+    ("iPhone 14", [16, 0, 0]),
+    ("iPhone 15", [17, 0, 0]),
+    ("iPhone 16", [18, 0, 0]),
+    ("iPhone 16 Pro", [18, 0, 0]),
+    ("iPhone 16 Pro Max", [18, 0, 0]),
+    ("iPhone 17", [26, 0, 0]),
+    ("iPhone 17 Pro", [26, 0, 0]),
+    ("iPhone 17e", [26, 3, 0]),
+    ("iPhone SE (3rd generation)", [15, 4, 0]),
 ];
 
 /// The iPhones whose screen Apple describes as `ProMotion`: up to 120 Hz instead of 60.
@@ -30,26 +31,58 @@ const PROMOTION: &[&str] = &[
 
 /// Whether this is an iPhone whose real screen shows at most 60 pictures per second.
 pub(crate) fn has_60hz_screen(name: &str) -> bool {
-    IPHONES.contains(&name) && !PROMOTION.contains(&name)
+    IPHONES.iter().any(|(phone, _)| *phone == name) && !PROMOTION.contains(&name)
 }
 
-fn valid_profile(bundle: &Path) -> bool {
+/// The model of a device type whose description is complete.
+fn valid_model(bundle: &Path) -> Option<String> {
     let path = bundle.join("Contents/Resources/profile.plist");
     let Ok(plist::Value::Dictionary(profile)) = plist::Value::from_file(path) else {
-        return false;
+        return None;
     };
     let positive = |key: &str| match profile.get(key) {
         Some(plist::Value::Integer(n)) => n.as_unsigned().is_some_and(|n| n > 0),
         Some(plist::Value::Real(n)) => n.is_finite() && *n > 0.0 && n.fract() == 0.0,
         _ => false,
     };
-    ["mainScreenWidth", "mainScreenHeight", "mainScreenScale"]
+    let model = profile
+        .get("modelIdentifier")
+        .and_then(plist::Value::as_string)?;
+    let complete = ["mainScreenWidth", "mainScreenHeight", "mainScreenScale"]
         .into_iter()
-        .all(positive)
-        && profile
-            .get("modelIdentifier")
-            .and_then(plist::Value::as_string)
-            .is_some_and(|s| !s.is_empty())
+        .all(positive);
+    (complete && !model.is_empty()).then(|| model.to_owned())
+}
+
+/// One device type that every iOS from version `first` on supports.
+fn entry(
+    rt: &DiscoveredRuntime,
+    bundle: &Path,
+    (name, identifier, model): (&str, String, String),
+    first: [u8; 3],
+) -> DeviceTypeEntry {
+    let [major, minor, patch] = first;
+    DeviceTypeEntry {
+        bundle_path: bundle.display().to_string(),
+        identifier,
+        max_runtime_version: u32::MAX,
+        max_runtime_version_string: "65535.255.255".to_owned(),
+        min_runtime_version: u32::from_be_bytes([0, major, minor, patch]),
+        min_runtime_version_string: format!("{major}.{minor}.{patch}"),
+        model_identifier: model,
+        name: name.to_owned(),
+        product_family: rt.product_family.clone(),
+    }
+}
+
+/// The form of a device type in the list of runtimes.
+pub(crate) fn summary(entry: DeviceTypeEntry) -> SupportedDeviceTypeEntry {
+    SupportedDeviceTypeEntry {
+        bundle_path: entry.bundle_path,
+        identifier: entry.identifier,
+        name: entry.name,
+        product_family: entry.product_family,
+    }
 }
 
 pub(crate) fn installed(rt: &DiscoveredRuntime) -> Vec<DeviceTypeEntry> {
@@ -59,11 +92,11 @@ pub(crate) fn installed(rt: &DiscoveredRuntime) -> Vec<DeviceTypeEntry> {
     let sources = [rt.prepared_dir.join("devices"), root.clone()];
     let mut entries = Vec::new();
     if rt.product_family == "iPhone" {
-        for &name in IPHONES {
-            let Some(bundle) = sources
+        for &(name, first) in IPHONES {
+            let Some((bundle, model)) = sources
                 .iter()
                 .map(|source| source.join(PROFILES).join(format!("{name}.simdevicetype")))
-                .find(|bundle| valid_profile(bundle))
+                .find_map(|bundle| valid_model(&bundle).map(|model| (bundle, model)))
             else {
                 continue;
             };
@@ -79,12 +112,7 @@ pub(crate) fn installed(rt: &DiscoveredRuntime) -> Vec<DeviceTypeEntry> {
                 })
                 .filter(|id| id.starts_with("com.apple.CoreSimulator.SimDeviceType.iPhone-"))
                 .unwrap_or_else(|| device_type_identifier_for_name(name));
-            entries.push(DeviceTypeEntry {
-                bundle_path: bundle.display().to_string(),
-                identifier,
-                name: name.to_owned(),
-                product_family: rt.product_family.clone(),
-            });
+            entries.push(entry(rt, &bundle, (name, identifier, model), first));
         }
     }
     // Older and custom manifests can point at a profile outside DeviceTypes.
@@ -92,15 +120,23 @@ pub(crate) fn installed(rt: &DiscoveredRuntime) -> Vec<DeviceTypeEntry> {
         .iter()
         .any(|entry| entry.name == rt.device_type_name)
     {
-        entries.push(DeviceTypeEntry {
-            bundle_path: root.display().to_string(),
-            identifier: rt.device_type_identifier.clone(),
-            name: rt.device_type_name.clone(),
-            product_family: rt.product_family.clone(),
-        });
+        let model = rt.manifest.coresim.model_identifier.clone();
+        let names = (
+            rt.device_type_name.as_str(),
+            rt.device_type_identifier.clone(),
+            model.unwrap_or_default(),
+        );
+        // Nobody says which versions it supports, but it works with this one.
+        entries.push(entry(rt, root, names, version_parts(&rt.version)));
     }
     entries.sort_by(|a, b| a.identifier.cmp(&b.identifier));
     entries
+}
+
+/// The parts of a version such as `26.5`.
+fn version_parts(version: &str) -> [u8; 3] {
+    let mut parts = version.split('.').map(|part| part.parse().unwrap_or(0));
+    std::array::from_fn(|_| parts.next().unwrap_or(0))
 }
 
 pub(crate) fn select(rt: &DiscoveredRuntime, selector: &str) -> Option<DiscoveredRuntime> {

@@ -15,7 +15,7 @@ use crate::command_table::{find_by_cli, render_command_help, render_simctl_help}
 use crate::dev_ops::{BootedSession, invoke_appctl, nonce_tag, stage_log_file};
 use crate::execute::{
     LoadedState, SimctlContext, SimctlOutcome, active_state_label, booted_flags_for_selector,
-    find_device_runtime, json_outcome, load_reconciled_state, resolve_device_and_session,
+    find_device_runtime, json_outcome, load_reconciled_state, push_fmt, resolve_device_and_session,
 };
 use crate::ns_error::{NsError, not_booted};
 use crate::parse_error::wrong_usage;
@@ -70,6 +70,8 @@ pub(crate) struct PairsListJson {
 pub(crate) struct ListedAppEntry {
     pub application_type: String,
     pub bundle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_container: Option<String>,
     #[serde(rename = "CFBundleDisplayName")]
     pub cf_bundle_display_name: String,
     #[serde(rename = "CFBundleExecutable")]
@@ -84,6 +86,11 @@ pub(crate) struct ListedAppEntry {
     pub data_container: Option<String>,
     pub group_containers: BTreeMap<String, String>,
     pub path: String,
+    #[serde(rename = "SBAppTags")]
+    pub sb_app_tags: Vec<String>,
+    /// Whether the system hides this app, so that `listapps` leaves it out.
+    #[serde(skip)]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -635,8 +642,13 @@ fn apply_keychain(
 /// Execute `simctl listapps <device> [--json]`.
 pub(crate) fn exec_listapps(ctx: &SimctlContext, device_sel: &str, json: bool) -> SimctlOutcome {
     match booted_device_apps(ctx, device_sel) {
-        Ok(apps) if json => json_outcome(&apps),
-        Ok(apps) => SimctlOutcome::ok_text(format_openstep_apps_plist(&apps)),
+        Ok(mut apps) => {
+            apps.retain(|_, app| !app.hidden);
+            if json {
+                return json_outcome(&apps);
+            }
+            SimctlOutcome::ok_text(format_openstep_apps_plist(&apps))
+        }
         Err(err) => err,
     }
 }
@@ -647,14 +659,12 @@ fn exec_appinfo(ctx: &SimctlContext, device_sel: &str, bundle_id: &str) -> Simct
         Ok(apps) => apps,
         Err(err) => return err,
     };
-    let Some(app) = apps.get(bundle_id) else {
-        return SimctlOutcome::err(
-            1,
-            format!("No app with identifier {bundle_id} is installed"),
-        );
-    };
     let mut out = String::from("{\n");
-    push_plist_app(&mut out, "    ", app);
+    match apps.get(bundle_id) {
+        Some(app) => push_plist_app(&mut out, "    ", app),
+        // Apple describes an app that isn't there by its name alone.
+        None => push_plist_kv(&mut out, "    ", "CFBundleIdentifier", bundle_id),
+    }
     out.push_str("}\n");
     SimctlOutcome::ok_text(out)
 }
@@ -1305,14 +1315,22 @@ fn collect_installed_apps(
     let user_apps_root = data_dir.join("Containers/Bundle/Application");
     if let Ok(entries) = fs::read_dir(&user_apps_root) {
         for container in entries.flatten() {
-            scan_app_dir(&container.path(), "User", Some(&mut containers), &mut apps);
+            scan_app_dir(&container.path(), "User", &mut containers, &mut apps);
         }
     }
     if let Some(rt) = runtime_root {
-        scan_app_dir(&rt.join("Applications"), "System", None, &mut apps);
+        scan_app_dir(
+            &rt.join("Applications"),
+            "System",
+            &mut containers,
+            &mut apps,
+        );
         let springboard = rt.join("System/Library/CoreServices/SpringBoard.app");
         if springboard.is_dir() {
-            record_app_bundle(&springboard, "System", None, &mut apps);
+            record_app_bundle(&springboard, "System", &mut containers, &mut apps);
+            if let Some(app) = apps.get_mut("com.apple.springboard") {
+                app.hidden = true;
+            }
         }
     }
     apps
@@ -1321,7 +1339,7 @@ fn collect_installed_apps(
 fn scan_app_dir(
     dir: &Path,
     app_type: &str,
-    mut containers: Option<&mut DataContainers<'_>>,
+    containers: &mut DataContainers<'_>,
     out: &mut BTreeMap<String, ListedAppEntry>,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1330,7 +1348,7 @@ fn scan_app_dir(
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) == Some("app") && path.is_dir() {
-            record_app_bundle(&path, app_type, containers.as_deref_mut(), out);
+            record_app_bundle(&path, app_type, containers, out);
         }
     }
 }
@@ -1338,7 +1356,7 @@ fn scan_app_dir(
 fn record_app_bundle(
     app_path: &Path,
     app_type: &str,
-    containers: Option<&mut DataContainers<'_>>,
+    containers: &mut DataContainers<'_>,
     out: &mut BTreeMap<String, ListedAppEntry>,
 ) {
     let plist_path = app_path.join("Info.plist");
@@ -1362,7 +1380,7 @@ fn dict_str(dict: &plist::Dictionary, key: &str) -> Option<String> {
 fn build_listed_app_entry(
     app_path: &Path,
     app_type: &str,
-    containers: Option<&mut DataContainers<'_>>,
+    containers: &mut DataContainers<'_>,
     bundle_id: &str,
     dict: &plist::Dictionary,
 ) -> ListedAppEntry {
@@ -1372,25 +1390,31 @@ fn build_listed_app_entry(
         .unwrap_or("App")
         .to_owned();
     let bundle_name = dict_str(dict, "CFBundleName").unwrap_or_else(|| stem.clone());
-    let display_name = dict_str(dict, "CFBundleDisplayName").unwrap_or_else(|| bundle_name.clone());
+    let display_name = localized_name(app_path)
+        .or_else(|| dict_str(dict, "CFBundleDisplayName"))
+        .unwrap_or_else(|| bundle_name.clone());
     let executable = dict_str(dict, "CFBundleExecutable").unwrap_or(stem);
     let version = dict_str(dict, "CFBundleVersion")
         .or_else(|| dict_str(dict, "CFBundleShortVersionString"))
         .unwrap_or_else(|| "1".to_owned());
-    let data_dir = containers.as_ref().map(|index| index.device_data_dir);
-    let data_container = containers
-        .map(|index| index.resolve(bundle_id))
+    let data_container = Some(containers.resolve(bundle_id))
         .filter(|p| p.exists())
-        .map(|p| path_file_url(&p, true));
-    let group_containers = data_dir
-        .map(|root| crate::app_groups::containers(root, app_path))
+        .map(|p| folder_url(&p));
+    let group_containers = crate::app_groups::containers(containers.device_data_dir, app_path)
         .into_iter()
-        .flatten()
-        .map(|(name, path)| (name, path_file_url(&path, true)))
+        .map(|(name, path)| (name, folder_url(&path)))
         .collect();
+    let user_folder = app_path.parent().filter(|_| app_type == "User");
+    let sb_app_tags = app_tags(dict);
+    let hidden = sb_app_tags.iter().any(|tag| tag == "hidden")
+        || dict
+            .get("LSApplicationLaunchProhibited")
+            .and_then(plist::Value::as_boolean)
+            .unwrap_or(false);
     ListedAppEntry {
         application_type: app_type.to_owned(),
-        bundle: path_file_url(app_path, true),
+        bundle: folder_url(app_path),
+        bundle_container: user_folder.map(folder_url),
         cf_bundle_display_name: display_name,
         cf_bundle_executable: executable,
         cf_bundle_identifier: bundle_id.to_owned(),
@@ -1399,16 +1423,32 @@ fn build_listed_app_entry(
         data_container,
         group_containers,
         path: app_path.display().to_string(),
+        sb_app_tags,
+        hidden,
     }
 }
 
-fn path_file_url(path: &Path, dir_slash: bool) -> String {
-    let raw = path.display().to_string();
-    if dir_slash && !raw.ends_with('/') {
-        format!("file://{raw}/")
-    } else {
-        format!("file://{raw}")
-    }
+fn app_tags(dict: &plist::Dictionary) -> Vec<String> {
+    let tags = dict.get("SBAppTags").and_then(plist::Value::as_array);
+    tags.into_iter()
+        .flatten()
+        .filter_map(|tag| tag.as_string().map(str::to_owned))
+        .collect()
+}
+
+/// The English name of an app, which can differ from the one in its `Info.plist`.
+fn localized_name(app_path: &Path) -> Option<String> {
+    let name = |path: &Path| {
+        let strings = read_app_plist(path).ok()?;
+        dict_str(strings.as_dictionary()?, "CFBundleDisplayName")
+    };
+    name(&app_path.join("en.lproj/InfoPlist.strings"))
+        .or_else(|| name(&app_path.join("Base.lproj/InfoPlist.strings")))
+}
+
+fn folder_url(path: &Path) -> String {
+    let url = url::Url::from_directory_path(path);
+    url.map_or_else(|()| format!("file://{}/", path.display()), String::from)
 }
 
 fn format_openstep_apps_plist(apps: &BTreeMap<String, ListedAppEntry>) -> String {
@@ -1428,6 +1468,9 @@ fn push_plist_app(out: &mut String, indent: &str, app: &ListedAppEntry) {
     let mut push = |key, value: &str| push_plist_kv(out, indent, key, value);
     push("ApplicationType", &app.application_type);
     push("Bundle", &app.bundle);
+    if let Some(folder) = &app.bundle_container {
+        push("BundleContainer", folder);
+    }
     push("CFBundleDisplayName", &app.cf_bundle_display_name);
     push("CFBundleExecutable", &app.cf_bundle_executable);
     push("CFBundleIdentifier", &app.cf_bundle_identifier);
@@ -1438,6 +1481,22 @@ fn push_plist_app(out: &mut String, indent: &str, app: &ListedAppEntry) {
     }
     push_plist_groups(out, indent, &app.group_containers);
     push_plist_kv(out, indent, "Path", &app.path);
+    push_plist_tags(out, indent, &app.sb_app_tags);
+}
+
+fn push_plist_tags(out: &mut String, indent: &str, tags: &[String]) {
+    for part in [indent, "SBAppTags = ", indent, "(\n"] {
+        out.push_str(part);
+    }
+    for (index, tag) in tags.iter().enumerate() {
+        let comma = if index + 1 < tags.len() { "," } else { "" };
+        push_fmt(
+            out,
+            format_args!("{indent}    {}{comma}\n", format_openstep_atom(tag)),
+        );
+    }
+    out.push_str(indent);
+    out.push_str(");\n");
 }
 
 fn push_plist_kv(out: &mut String, indent: &str, key: &str, value: &str) {
@@ -1484,5 +1543,63 @@ mod trust_store_tests {
         let untouched = !target.exists();
         fs::remove_dir_all(dir).unwrap();
         assert!(result.is_err() && untouched);
+    }
+}
+
+#[cfg(test)]
+mod app_list_tests {
+    use super::*;
+
+    fn seed_app(app: &Path, keys: &str) {
+        fs::create_dir_all(app.join("en.lproj")).unwrap();
+        fs::write(
+            app.join("Info.plist"),
+            format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>{keys}</dict></plist>"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn system_apps_have_their_shown_name_and_know_whether_they_are_hidden() {
+        let dir = PathBuf::from(format!("/tmp/apps {}", nonce_tag()));
+        let (data, runtime) = (dir.join("data"), dir.join("runtime"));
+        let apps = runtime.join("Applications");
+        seed_app(
+            &apps.join("Bridge.app"),
+            "<key>CFBundleIdentifier</key><string>a.watch</string><key>CFBundleDisplayName</key><string>Old</string><key>SBAppTags</key><array><string>watch-companion</string><string>b</string></array>",
+        );
+        fs::write(
+            apps.join("Bridge.app/en.lproj/InfoPlist.strings"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleDisplayName</key><string>Watch</string></dict></plist>",
+        )
+        .unwrap();
+        seed_app(
+            &apps.join("Service.app"),
+            "<key>CFBundleIdentifier</key><string>a.service</string><key>SBAppTags</key><array><string>hidden</string></array>",
+        );
+        seed_app(
+            &apps.join("Stickers.app"),
+            "<key>CFBundleIdentifier</key><string>a.stickers</string><key>LSApplicationLaunchProhibited</key><true/>",
+        );
+        seed_app(
+            &runtime.join("System/Library/CoreServices/SpringBoard.app"),
+            "<key>CFBundleIdentifier</key><string>com.apple.springboard</string>",
+        );
+        let found = collect_installed_apps(&data, Some(&runtime));
+        let hidden: Vec<_> = found.values().map(|app| app.hidden).collect();
+        assert_eq!(hidden, [true, true, false, true]);
+        let watch = &found["a.watch"];
+        assert_eq!(watch.cf_bundle_display_name, "Watch");
+        assert_eq!(watch.bundle_container, None);
+        // A space in a path is not a space in a URL.
+        assert!(watch.bundle.starts_with("file:///"), "{}", watch.bundle);
+        assert!(watch.bundle.contains("/apps%20"), "{}", watch.bundle);
+        let mut text = String::new();
+        push_plist_tags(&mut text, "  ", &watch.sb_app_tags);
+        assert_eq!(
+            text,
+            "  SBAppTags =   (\n      \"watch-companion\",\n      b\n  );\n"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

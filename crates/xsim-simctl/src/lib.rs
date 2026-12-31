@@ -7,9 +7,11 @@ mod app_groups;
 pub mod capture;
 pub mod command_table;
 pub mod control;
+mod dates;
 pub(crate) mod dev_ops;
 mod device_types;
 pub mod diagnose;
+mod disk_usage;
 pub mod execute;
 pub mod extra_cmds;
 mod first_start;
@@ -121,7 +123,6 @@ pub enum TemplateAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeAction {
     List {
-        available_only: bool,
         json: bool,
     },
     Add {
@@ -373,8 +374,11 @@ pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
 pub enum IoAction {
     Screenshot {
         output_path: PathBuf,
-        image_type: capture::ImageType,
+        /// `None` leaves the choice to the name of the file.
+        image_type: Option<capture::ImageType>,
         mask: screen_mask::Mask,
+        /// Whether the caller chose the display with `--display`.
+        display_named: bool,
     },
     RecordVideo {
         output_path: PathBuf,
@@ -398,8 +402,13 @@ pub struct DeviceEntry {
     pub device_type_identifier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_path: Option<String>,
+    /// Disk space of `data_path` in bytes, at most some minutes old.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_path_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_path_size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_booted_at: Option<String>,
 }
@@ -411,7 +420,14 @@ pub struct DeviceListJson {
 }
 
 /// Device type summary nested under `RuntimeEntry.supportedDeviceTypes`.
-pub type SupportedDeviceTypeEntry = DeviceTypeEntry;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupportedDeviceTypeEntry {
+    pub bundle_path: String,
+    pub identifier: String,
+    pub name: String,
+    pub product_family: String,
+}
 
 /// One runtime record matching Apple `xcrun simctl list runtimes --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -421,8 +437,13 @@ pub struct RuntimeEntry {
     pub buildversion: String,
     pub identifier: String,
     pub is_available: bool,
+    pub is_internal: bool,
+    /// When a simulator last started with this runtime, for each architecture.
+    pub last_usage: BTreeMap<String, String>,
     pub name: String,
     pub platform: String,
+    pub runtime_root: String,
+    pub supported_architectures: Vec<String>,
     pub supported_device_types: Vec<SupportedDeviceTypeEntry>,
     pub version: String,
 }
@@ -439,6 +460,12 @@ pub struct RuntimeListJson {
 pub struct DeviceTypeEntry {
     pub bundle_path: String,
     pub identifier: String,
+    /// The first and last iOS version for this device, as `major << 16 | minor << 8 | patch`.
+    pub max_runtime_version: u32,
+    pub max_runtime_version_string: String,
+    pub min_runtime_version: u32,
+    pub min_runtime_version_string: String,
+    pub model_identifier: String,
     pub name: String,
     pub product_family: String,
 }
@@ -1063,8 +1090,9 @@ mod tests {
                 device: "booted".to_owned(),
                 action: IoAction::Screenshot {
                     output_path: PathBuf::from("/tmp/out.png"),
-                    image_type: capture::ImageType::Png,
+                    image_type: None,
                     mask: screen_mask::Mask::Ignored,
+                    display_named: false,
                 },
             }
         );

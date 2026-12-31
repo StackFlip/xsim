@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
-use crate::execute::SimctlOutcome;
+use crate::execute::{SimctlOutcome, push_fmt};
 use crate::ns_error::NsError;
 use crate::screen_mask::{self, Mask};
 use crate::session::{unix_http_get, unix_http_post};
@@ -58,6 +58,26 @@ impl ImageType {
         })
     }
 
+    /// The type that the name of a file asks for.
+    fn from_file_name(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_lowercase();
+        match extension.as_str() {
+            "jpg" => Some(Self::Jpeg),
+            "tif" => Some(Self::Tiff),
+            other => Self::parse(other),
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Tiff => "TIFF",
+            Self::Bmp => "BMP",
+            Self::Gif => "GIF",
+            Self::Jpeg => "JPEG",
+        }
+    }
+
     /// Arguments that make `ffmpeg` write this type.
     const fn ffmpeg_args(self) -> &'static [&'static str] {
         match self {
@@ -77,12 +97,14 @@ impl ImageType {
 
 /// Parse the arguments after `io <device> screenshot`.
 pub(crate) fn parse_screenshot(args: &[String]) -> Result<IoAction, SimctlParseError> {
-    let (mut image_type, mut mask) = (ImageType::default(), Mask::default());
-    let mut path = None;
+    let (mut image_type, mut mask) = (None, Mask::default());
+    let (mut path, mut display_named) = (None, false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if let Some(name) = option_value(arg, "--type", &mut args)? {
-            image_type = ImageType::parse(name).ok_or_else(|| unknown(arg, name))?;
+            image_type = Some(ImageType::parse(name).ok_or_else(|| unknown(arg, name))?);
+        } else if arg.starts_with("--display") && is_shared_option(arg, &mut mask, &mut args)? {
+            display_named = true;
         } else if !is_shared_option(arg, &mut mask, &mut args)? {
             take_path(&mut path, arg)?;
         }
@@ -91,6 +113,7 @@ pub(crate) fn parse_screenshot(args: &[String]) -> Result<IoAction, SimctlParseE
         output_path: path.ok_or_else(|| missing("path"))?,
         image_type,
         mask,
+        display_named,
     })
 }
 
@@ -185,9 +208,37 @@ fn unknown(option: &str, value: &str) -> SimctlParseError {
     }
 }
 
-/// Save the screen to `path`. `-` returns the image for standard output.
+/// The UUID of the screen of a simulator.
+pub(crate) fn display_uuid(udid: &str) -> String {
+    crate::store::named_uuid(&["display", udid])
+}
+
+/// Save the screen to `path`. `-` returns the image for standard output. The options are the type of the
+/// image, if the caller chose one, what happens with the corners, and the UUID of the display to tell about.
 #[must_use]
-pub fn screenshot(socket: &Path, path: &Path, image_type: ImageType, mask: Mask) -> SimctlOutcome {
+pub fn screenshot(
+    socket: &Path,
+    path: &Path,
+    (chosen, mask, display): (Option<ImageType>, Mask, Option<&str>),
+) -> SimctlOutcome {
+    let from_name = ImageType::from_file_name(path);
+    let image_type = chosen.or(from_name).unwrap_or_default();
+    let mut notes = String::new();
+    if chosen.is_none() && from_name.is_some() {
+        let name = image_type.name();
+        push_fmt(
+            &mut notes,
+            format_args!("Detected file type from extension: {name}\n"),
+        );
+    }
+    if let Some(display) = display {
+        push_fmt(
+            &mut notes,
+            format_args!(
+                "Note: No display specified. Defaulting to display: {display} (screenID: 1, name: LCD)\n"
+            ),
+        );
+    }
     let image = match screenshot_image(socket, image_type, mask) {
         Ok(image) => image,
         Err(err) => return SimctlOutcome::err(1, err),
@@ -195,10 +246,17 @@ pub fn screenshot(socket: &Path, path: &Path, image_type: ImageType, mask: Mask)
     if path == Path::new("-") {
         let mut outcome = SimctlOutcome::ok_text(String::new());
         outcome.raw_stdout = Some(image);
-        return outcome;
+        return outcome.with_warnings(&notes);
     }
     match write_whole(path, &image) {
-        Ok(()) => SimctlOutcome::ok_text(format!("Wrote screenshot to: {}\n", path.display())),
+        Ok(()) => {
+            let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+            push_fmt(
+                &mut notes,
+                format_args!("Wrote screenshot to: {}\n", path.display()),
+            );
+            SimctlOutcome::ok_text(String::new()).with_warnings(&notes)
+        }
         Err(err) => SimctlOutcome::err(1, format!("write `{}` failed: {err}", path.display())),
     }
 }
@@ -684,25 +742,30 @@ mod tests {
     #[test]
     fn screenshot_takes_apples_options() {
         for (list, image_type, mask) in [
-            (&["a.png"][..], ImageType::Png, Mask::Ignored),
-            (&["--type", "jpeg", "a.png"], ImageType::Jpeg, Mask::Ignored),
+            (&["a.png"][..], None, Mask::Ignored),
+            (
+                &["--type", "jpeg", "a.png"],
+                Some(ImageType::Jpeg),
+                Mask::Ignored,
+            ),
             (
                 &["--type=tiff", "--display=internal", "a.png"],
-                ImageType::Tiff,
+                Some(ImageType::Tiff),
                 Mask::Ignored,
             ),
             (
                 &["a.png", "--mask", "ignored", "--type=gif"],
-                ImageType::Gif,
+                Some(ImageType::Gif),
                 Mask::Ignored,
             ),
-            (&["--mask=alpha", "a.png"], ImageType::Png, Mask::Alpha),
-            (&["--mask", "black", "a.png"], ImageType::Png, Mask::Black),
+            (&["--mask=alpha", "a.png"], None, Mask::Alpha),
+            (&["--mask", "black", "a.png"], None, Mask::Black),
         ] {
             let expected = IoAction::Screenshot {
                 output_path: "a.png".into(),
                 image_type,
                 mask,
+                display_named: list.contains(&"--display=internal"),
             };
             assert_eq!(parse_screenshot(&args(list)), Ok(expected), "{list:?}");
         }
@@ -718,6 +781,20 @@ mod tests {
             &["a.png", "b.png"],
         ] {
             assert!(parse_screenshot(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_file_chooses_the_image_type() {
+        for (name, expected) in [
+            ("a.png", Some(ImageType::Png)),
+            ("a.JPG", Some(ImageType::Jpeg)),
+            ("/b.tiff/c.tif", Some(ImageType::Tiff)),
+            ("/b.tiff/c", None),
+            ("-", None),
+            ("a.txt", None),
+        ] {
+            assert_eq!(ImageType::from_file_name(name.as_ref()), expected, "{name}");
         }
     }
 

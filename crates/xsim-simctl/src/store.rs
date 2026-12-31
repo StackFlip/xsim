@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use xsim_core::env::XsimPaths;
 use xsim_runtime::DiscoveredRuntime;
 
@@ -359,6 +360,23 @@ pub fn generate_uuid_v4_upper() -> Result<String, String> {
     let mut f = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom failed: {e}"))?;
     f.read_exact(&mut bytes)
         .map_err(|e| format!("read /dev/urandom failed: {e}"))?;
+    Ok(format_uuid(bytes, 4))
+}
+
+/// A UUID that is always the same for the same parts, for things that have a UUID on a Mac but none here.
+pub(crate) fn named_uuid(parts: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    let digest: [u8; 32] = hash.finalize().into();
+    let bytes = digest.first_chunk::<16>().copied().unwrap_or_default();
+    // Version 8 is for UUIDs with a meaning of their own.
+    format_uuid(bytes, 8)
+}
+
+fn format_uuid(bytes: [u8; 16], version: u8) -> String {
     let [
         b0,
         b1,
@@ -377,11 +395,11 @@ pub fn generate_uuid_v4_upper() -> Result<String, String> {
         b14,
         b15,
     ] = bytes;
-    let ver_octet = (b6 & 0x0F) | 0x40;
+    let ver_octet = (b6 & 0x0F) | (version << 4);
     let clock_seq_hi = (b8 & 0x3F) | 0x80;
-    Ok(format!(
+    format!(
         "{b0:02X}{b1:02X}{b2:02X}{b3:02X}-{b4:02X}{b5:02X}-{ver_octet:02X}{b7:02X}-{clock_seq_hi:02X}{b9:02X}-{b10:02X}{b11:02X}{b12:02X}{b13:02X}{b14:02X}{b15:02X}",
-    ))
+    )
 }
 
 /// Current UNIX epoch timestamp in seconds.

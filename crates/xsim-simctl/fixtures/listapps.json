@@ -1,7 +1,8 @@
 {
   "com.example.SampleApp": {
     "ApplicationType": "User",
-    "Bundle": "file:///tmp/Containers/Bundle/Application/SampleApp.app/",
+    "Bundle": "file:///tmp/Containers/Bundle/Application/11111111-2222-4333-8444-555555555555/SampleApp.app/",
+    "BundleContainer": "file:///tmp/Containers/Bundle/Application/11111111-2222-4333-8444-555555555555/",
     "CFBundleDisplayName": "SampleApp",
     "CFBundleExecutable": "SampleApp",
     "CFBundleIdentifier": "com.example.SampleApp",
@@ -11,6 +12,7 @@
     "GroupContainers": {
       "group.com.example.shared": "file:///tmp/Containers/Shared/AppGroup/33333333-3333-4333-8333-333333333333/"
     },
-    "Path": "/tmp/Containers/Bundle/Application/SampleApp.app"
+    "Path": "/tmp/Containers/Bundle/Application/11111111-2222-4333-8444-555555555555/SampleApp.app",
+    "SBAppTags": []
   }
 }

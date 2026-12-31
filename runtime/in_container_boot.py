@@ -489,7 +489,7 @@ def build_base_environment(
         "SIMULATOR_SHARED_RESOURCES_DIRECTORY": data_darwin,
         "IPHONE_SHARED_RESOURCES_DIRECTORY": data_darwin,
         "TMPDIR": f"{data_darwin}/tmp/",
-        "SIMULATOR_UDID": udid,
+        "SIMULATOR_UDID": udid.upper(),
         "SIMULATOR_ARCHS": str(manifest.get("simulator_arch", "x86_64")),
         "SIMULATOR_LOG_ROOT": f"{data_darwin}/Library/Logs",
         "SIMULATOR_HOST_HOME": host_home_darwin,

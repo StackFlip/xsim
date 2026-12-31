@@ -3,6 +3,7 @@
     "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
       {
         "dataPath": "/var/lib/xsim/state/devices/AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE/session/device/data",
+        "dataPathSize": 16384,
         "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
         "isAvailable": true,
         "logPath": "/var/lib/xsim/state/devices/AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE/session/logs",
@@ -16,6 +17,11 @@
     {
       "bundlePath": "/var/lib/xsim/coresim",
       "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+      "maxRuntimeVersion": 4294967295,
+      "maxRuntimeVersionString": "65535.255.255",
+      "minRuntimeVersion": 1705216,
+      "minRuntimeVersionString": "26.5.0",
+      "modelIdentifier": "iPhone18,5",
       "name": "iPhone 17e",
       "productFamily": "iPhone"
     }
@@ -23,12 +29,18 @@
   "pairs": {},
   "runtimes": [
     {
-      "bundlePath": "/var/lib/xsim/runtimes/ios-26.5",
       "buildversion": "23F77",
+      "bundlePath": "/var/lib/xsim/runtimes/ios-26.5",
       "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
       "isAvailable": true,
+      "isInternal": false,
+      "lastUsage": {},
       "name": "iOS 26.5",
       "platform": "iOS",
+      "runtimeRoot": "/var/lib/xsim/runtimes/ios-26.5/RuntimeRoot",
+      "supportedArchitectures": [
+        "x86_64"
+      ],
       "supportedDeviceTypes": [
         {
           "bundlePath": "/var/lib/xsim/coresim",

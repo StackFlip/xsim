@@ -362,16 +362,19 @@ fn captures_live_png_screenshot_from_xsim_serve() {
             let outcome = screenshot(
                 &serve,
                 &out_png,
-                ImageType::Png,
-                xsim_simctl::screen_mask::Mask::Ignored,
+                (None, xsim_simctl::screen_mask::Mask::Ignored, Some("ID")),
             );
             assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
+            assert_screenshot_notes(&outcome, &out_png);
             assert!(out_png.is_file());
             let raw = screenshot(
                 &serve,
                 Path::new("-"),
-                ImageType::Png,
-                xsim_simctl::screen_mask::Mask::Ignored,
+                (
+                    Some(ImageType::Png),
+                    xsim_simctl::screen_mask::Mask::Ignored,
+                    None,
+                ),
             )
             .raw_stdout;
             assert!(raw.is_some_and(|png| !png.is_empty()));
@@ -379,6 +382,18 @@ fn captures_live_png_screenshot_from_xsim_serve() {
         drop(handle);
     }
     assert!(fs::remove_dir_all(root).is_ok());
+}
+
+/// Apple tells about the type, the display and the file on standard error.
+fn assert_screenshot_notes(outcome: &xsim_simctl::execute::SimctlOutcome, path: &Path) {
+    let path = path.display();
+    assert_eq!(outcome.stdout, "");
+    assert_eq!(
+        outcome.stderr,
+        format!(
+            "Detected file type from extension: PNG\nNote: No display specified. Defaulting to display: ID (screenID: 1, name: LCD)\nWrote screenshot to: {path}\n"
+        )
+    );
 }
 
 fn read_mock_request(conn: &mut UnixStream, path: &Path) -> std::io::Result<()> {
@@ -1031,8 +1046,14 @@ fn installed_iphone_profiles_match_runtime_and_create_by_name_or_id()
         list.runtimes
             .first()
             .ok_or("missing runtime")?
-            .supported_device_types,
+            .supported_device_types
+            .iter()
+            .map(|entry| (&entry.name, &entry.identifier, &entry.bundle_path))
+            .collect::<Vec<_>>(),
         entries
+            .iter()
+            .map(|entry| (&entry.name, &entry.identifier, &entry.bundle_path))
+            .collect::<Vec<_>>()
     );
     for entry in &entries {
         for selector in [&entry.name, &entry.identifier] {

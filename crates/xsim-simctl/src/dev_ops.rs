@@ -936,11 +936,11 @@ pub(crate) fn exec_push(
         Ok(p) => p,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let args = ["push".to_owned(), bundle_id, darwin_path];
+    let args = ["push".to_owned(), bundle_id.clone(), darwin_path];
     let res = spawn_in_device_with_env(&record, &appctl, &args, &BTreeMap::new());
     drop(fs::remove_file(&host_path));
     match res {
-        Ok((0, _, _)) => SimctlOutcome::ok_text(String::new()),
+        Ok((0, _, _)) => SimctlOutcome::ok_text(format!("Notification sent to '{bundle_id}'\n")),
         Ok((code, stdout, stderr)) => appctl_failure_outcome(code, "push", &stdout, &stderr),
         Err(err) => SimctlOutcome::err(1, err),
     }
