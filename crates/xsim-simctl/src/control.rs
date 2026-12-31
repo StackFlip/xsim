@@ -25,7 +25,9 @@ use crate::snapshot::SnapshotAction;
 use crate::store::{FileLock, generate_uuid_v4_upper, lock_file};
 use crate::web_inspector::WebInspectorAction;
 use crate::xctest::XctestAction;
-use crate::{DeleteTarget, EraseTarget, LocationAction, SimctlCommand, TemplateAction};
+use crate::{
+    DeleteTarget, EraseTarget, LocationAction, SimctlCommand, StatusBarAction, TemplateAction,
+};
 
 /// How long an agent keeps a simulator after its last change.
 pub const IDLE_LIMIT: Duration = Duration::from_mins(5);
@@ -86,6 +88,10 @@ fn changed_device(command: &SimctlCommand) -> Option<&str> {
     match command {
         C::Location {
             action: LocationAction::List,
+            ..
+        }
+        | C::StatusBar {
+            action: StatusBarAction::List,
             ..
         } => None,
         C::Boot { device, .. }
@@ -468,6 +474,8 @@ mod tests {
             ("ui A appearance dark", "A"),
             ("location A run Apple", "A"),
             ("location A list", ""),
+            ("status_bar A list", ""),
+            ("status_bar A clear", "A"),
             ("upgrade A 26.5", "A"),
             ("notify_post A com.example.changed", "A"),
             ("logverbose A enable", "A"),

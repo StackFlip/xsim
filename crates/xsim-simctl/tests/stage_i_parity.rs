@@ -903,10 +903,9 @@ fn listapps_and_getenv_enforce_booted_state_and_match_fixtures() {
         run_cmd(&ctx, &["appinfo", udid, "com.example.SampleApp"]).exit_code,
         EXIT_INVALID_STATE
     );
-    assert_eq!(
-        run_cmd(&ctx, &["getenv", udid, "XSIM_VAR"]).exit_code,
-        EXIT_INVALID_STATE
-    );
+    let home = run_cmd(&ctx, &["getenv", udid, "HOME"]);
+    let data = device_layout(&ctx.paths, udid).data_dir;
+    assert_eq!(home.stdout, format!("{}\n", data.display()));
 
     let (stop, handle, session_dir) = seed_booted_session(&ctx, &root, udid);
     let data_dir = device_layout(&ctx.paths, udid).data_dir;

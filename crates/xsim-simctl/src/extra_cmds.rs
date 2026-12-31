@@ -688,19 +688,42 @@ fn booted_device_apps(
 }
 
 /// Execute `simctl getenv <device> <variable name>`.
+/// What is known of the environment before the start.
+fn stopped_env(
+    ctx: &SimctlContext,
+    device: &StoredDevice,
+    runtime: Option<&xsim_runtime::DiscoveredRuntime>,
+) -> BTreeMap<String, String> {
+    let home = device_layout(&ctx.paths, &device.udid).data_dir;
+    let mut env = vec![
+        ("HOME", home.display().to_string()),
+        ("CFFIXED_USER_HOME", home.display().to_string()),
+        ("SIMULATOR_DEVICE_NAME", device.name.clone()),
+        ("SIMULATOR_UDID", device.udid.to_ascii_uppercase()),
+    ];
+    if let Some(runtime) = runtime {
+        let build = &runtime.build_version;
+        env.push(("SIMULATOR_RUNTIME_BUILD_VERSION", build.clone()));
+        env.push(("SIMULATOR_RUNTIME_VERSION", runtime.version.clone()));
+    }
+    env.into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
+}
+
 pub(crate) fn exec_getenv(ctx: &SimctlContext, device_sel: &str, variable: &str) -> SimctlOutcome {
-    let (_device, maybe_rec, sess_state, _runtimes) =
+    let (device, maybe_rec, sess_state, runtimes) =
         match resolve_device_and_session(ctx, device_sel) {
             Ok(tuple) => tuple,
             Err((code, msg)) => return SimctlOutcome::err(code, msg),
         };
-    if sess_state != SessionState::Booted {
-        let state_label = active_state_label(sess_state).unwrap_or("Shutdown");
-        return not_booted(state_label);
-    }
-    let env_map = maybe_rec
-        .as_ref()
-        .map_or_else(BTreeMap::new, |rec| read_spawn_env_map(&rec.session_dir));
+    let env_map = match (sess_state, &maybe_rec) {
+        (SessionState::Booted, Some(rec)) => read_spawn_env_map(&rec.session_dir),
+        (SessionState::Dead, _) => {
+            stopped_env(ctx, &device, find_device_runtime(&runtimes, &device))
+        }
+        _ => return not_booted(active_state_label(sess_state).unwrap_or("Shutdown")),
+    };
     match env_map.get(variable) {
         Some(val) => SimctlOutcome::ok_text(format!("{val}\n")),
         None => SimctlOutcome {

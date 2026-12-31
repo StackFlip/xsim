@@ -15,6 +15,7 @@ use xsim_runtime::{
     ensure_runtimes_dir_complete_for_pruning,
 };
 
+use crate::boot_status::{Report, Step};
 use crate::dates::utc_seconds;
 use crate::disk_usage::DiskUsage;
 use crate::ns_error::{self, NsError, wrong_state};
@@ -225,7 +226,7 @@ fn execute_simctl_with_stdio(
         SimctlCommand::BootStatus {
             device,
             boot_if_needed,
-        } => exec_bootstatus(ctx, device, *boot_if_needed),
+        } => exec_bootstatus(ctx, device, *boot_if_needed, stream_stdio),
         SimctlCommand::Spawn {
             device,
             binary,
@@ -754,6 +755,37 @@ fn select_devices_for_delete<'a>(
     }
 }
 
+/// Lock the devices to delete. A running one is stopped first, as on a Mac, but only when none of them is busy.
+fn stop_and_lock(
+    ctx: &SimctlContext,
+    selected: Vec<&StoredDevice>,
+) -> Result<Vec<(String, FileLock)>, SimctlOutcome> {
+    const OPERATION: &str = "delete device";
+    let failure = |err: String| SimctlOutcome::err(1, err);
+    let mut running = Vec::new();
+    let mut stopped = Vec::with_capacity(selected.len());
+    for dev in selected {
+        let record = load_session_record(&ctx.paths, &dev.udid).map_err(failure)?;
+        match record.filter(|rec| inspect_session_state(rec) != SessionState::Dead) {
+            Some(record) => {
+                let lock = crate::template::try_device_lock(&device_layout(&ctx.paths, &dev.udid));
+                if lock.map_err(failure)?.is_none() {
+                    return Err(wrong_state(OPERATION, "Busy"));
+                }
+                running.push((dev, record));
+            }
+            None => stopped.push(dev),
+        }
+    }
+    let mut locked = lock_selection(ctx, stopped.into_iter(), OPERATION)?;
+    for (_, record) in &running {
+        shutdown_device(&ctx.paths, record).map_err(failure)?;
+    }
+    let running = running.into_iter().map(|(dev, _)| dev);
+    locked.extend(lock_selection(ctx, running, OPERATION)?);
+    Ok(locked)
+}
+
 fn delete_devices(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
     let set = match load_device_set(&ctx.paths) {
         Ok(s) => s,
@@ -763,7 +795,7 @@ fn delete_devices(ctx: &SimctlContext, target: &DeleteTarget) -> SimctlOutcome {
         Ok(devices) => devices,
         Err(err) => return err,
     };
-    let locked = match lock_selection(ctx, selected.into_iter(), "delete device") {
+    let locked = match stop_and_lock(ctx, selected) {
         Ok(locked) => locked,
         Err(err) => return err,
     };
@@ -1551,6 +1583,9 @@ pub(crate) fn exec_shutdown(ctx: &SimctlContext, selector: &str, standby: bool) 
     if standby {
         return exec_standby(ctx, selector);
     }
+    if selector == "booted" && !state.booted_flags.contains(&true) {
+        return SimctlOutcome::ok_text(String::new());
+    }
     let dev = match resolve_device(&state.set.devices, &state.booted_flags, selector) {
         Ok(d) => d.clone(),
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
@@ -1807,14 +1842,7 @@ fn bootstatus_session(
     ctx: &SimctlContext,
     selector: &str,
     boot_if_needed: bool,
-) -> Result<
-    (
-        StoredDevice,
-        SessionRecord,
-        Option<crate::session::BootWatch>,
-    ),
-    SimctlOutcome,
-> {
+) -> Result<(SessionRecord, Option<crate::session::BootWatch>), SimctlOutcome> {
     let failure = |err: String| SimctlOutcome::err(1, err);
     let state = load_reconciled_state(ctx).map_err(failure)?;
     let dev = resolve_device(&state.set.devices, &state.booted_flags, selector)
@@ -1849,7 +1877,7 @@ fn bootstatus_session(
             let launch = bootstatus_launch_context(ctx);
             let (record, watch) =
                 boot_and_flush(&launch, rt, dev, false, &mut |_| {}).map_err(failure)?;
-            return Ok((dev.clone(), record, Some(watch)));
+            return Ok((record, Some(watch)));
         }
         SessionState::Dead => {
             return Err(SimctlOutcome::err(
@@ -1858,7 +1886,7 @@ fn bootstatus_session(
             ));
         }
     };
-    Ok((dev.clone(), record, None))
+    Ok((record, None))
 }
 
 fn wait_for_bootstatus_ready(
@@ -1866,12 +1894,14 @@ fn wait_for_bootstatus_ready(
     session_dir: &Path,
     start: Instant,
     timeout: Duration,
-    warnings: &mut String,
+    (warnings, report): (&mut String, &mut Report),
 ) -> Result<(), String> {
+    report.step(Step::BackBoard);
     let display = wait_for_boot_ready_since(record, start, timeout);
     if display.is_err() && start.elapsed() < timeout {
         return display;
     }
+    report.step(Step::SystemApp);
     // At the deadline, probe Home once even if transport readiness failed.
     let home = wait_for_bootstatus_home(record, session_dir, start, timeout, warnings);
     match (display, home) {
@@ -1880,36 +1910,115 @@ fn wait_for_bootstatus_ready(
     }
 }
 
+/// Wait until a stopped simulator starts to boot. For a caller that can't press Ctrl-C, `timeout` is the limit.
+fn wait_for_a_start(
+    ctx: &SimctlContext,
+    dev: &StoredDevice,
+    (timeout, interactive): (Duration, bool),
+    report: &mut Report,
+) -> Result<(), SimctlOutcome> {
+    const TICK: Duration = Duration::from_millis(200);
+    let failure = |err: String| SimctlOutcome::err(1, err);
+    let start = Instant::now();
+    let mut waiting = false;
+    loop {
+        let (.., state, _) = resolve_device_and_session(ctx, &dev.udid)
+            .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
+        if state != SessionState::Dead {
+            return Ok(());
+        }
+        if !waiting {
+            waiting = true;
+            if interactive {
+                // Ending the wait with Ctrl-C is no failure on a Mac.
+                let always = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                signal_hook::flag::register_conditional_shutdown(
+                    signal_hook::consts::SIGINT,
+                    0,
+                    always,
+                )
+                .map_err(|err| failure(format!("cannot watch for Ctrl-C: {err}")))?;
+            }
+            report.print("Device is shutdown or shutting down. Waiting for boot to begin...\n");
+        }
+        if !interactive && start.elapsed() >= timeout {
+            let seconds = timeout.as_secs();
+            return Err(failure(format!(
+                "Device {} did not begin to boot within {seconds}s (pass -b to boot it)",
+                dev.udid
+            )));
+        }
+        thread::sleep(TICK);
+    }
+}
+
 pub(crate) fn exec_bootstatus(
     ctx: &SimctlContext,
     selector: &str,
     boot_if_needed: bool,
+    interactive: bool,
 ) -> SimctlOutcome {
-    let start = Instant::now();
     let mut warnings = String::new();
     let timeout = bootstatus_timeout(&ctx.env_vars, &mut warnings);
-    let (dev, record, watch) = match bootstatus_session(ctx, selector, boot_if_needed) {
-        Ok(session) => session,
-        Err(outcome) => return outcome.with_warnings(&warnings),
+    let (dev, _, state, _) = match resolve_device_and_session(ctx, selector) {
+        Ok(found) => found,
+        Err((code, msg)) => return SimctlOutcome::err(code, msg).with_warnings(&warnings),
     };
+    let mut report = Report::new(&dev, interactive);
+    let done = if boot_if_needed {
+        if state == SessionState::Dead {
+            report.print("Booting device...\n");
+            report.step(Step::Booting);
+        }
+        Ok(())
+    } else {
+        wait_for_a_start(ctx, &dev, (timeout, interactive), &mut report)
+    };
+    let done = done.and_then(|()| {
+        follow_boot(
+            ctx,
+            &dev,
+            (boot_if_needed, timeout),
+            (&mut warnings, &mut report),
+        )
+    });
+    let mut outcome = match done {
+        Ok(()) => {
+            report.step(Step::Finished);
+            SimctlOutcome::ok_text(String::new())
+        }
+        Err(outcome) => outcome,
+    };
+    outcome.stdout = report.rest();
+    outcome.with_warnings(&warnings)
+}
+
+/// Follow the start of `dev` until the Home screen is there. With `boot`, start it first.
+fn follow_boot(
+    ctx: &SimctlContext,
+    dev: &StoredDevice,
+    (boot, timeout): (bool, Duration),
+    (warnings, report): (&mut String, &mut Report),
+) -> Result<(), SimctlOutcome> {
+    let start = Instant::now();
+    let (record, watch) = bootstatus_session(ctx, &dev.udid, boot)?;
     let layout = device_layout(&ctx.paths, &record.udid);
-    let ready =
-        wait_for_bootstatus_ready(&record, &layout.session_dir, start, timeout, &mut warnings);
+    let ready = wait_for_bootstatus_ready(
+        &record,
+        &layout.session_dir,
+        start,
+        timeout,
+        (&mut *warnings, report),
+    );
     warnings.extend(crate::memory_kills::take_warning(&layout));
-    if let Err(err) = ready {
+    ready.map_err(|err| {
         let err = if watch.is_some() {
             rollback_boot(ctx, &record, err)
         } else {
             err
         };
-        return SimctlOutcome::err(1, err).with_warnings(&warnings);
-    }
-    let frames = bootstatus_frames(&record);
-    SimctlOutcome::ok_text(format!(
-        "Monitoring Device: {} ({})\nDevice appears ready (frames={frames}).\n",
-        dev.name, dev.udid
-    ))
-    .with_warnings(&warnings)
+        SimctlOutcome::err(1, err)
+    })
 }
 
 pub(crate) fn collect_simctl_child_env(
@@ -2950,12 +3059,12 @@ mod tests {
         );
         // Standalone boot still accepts this transport state without a Home marker.
         crate::session::wait_for_boot_ready(&rec, Duration::ZERO).unwrap();
-        let result = exec_bootstatus(&ctx, &rec.udid, false);
+        let result = exec_bootstatus(&ctx, &rec.udid, false, false);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         server.join().unwrap();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(result.exit_code, 1);
-        assert_eq!(result.stdout, "");
+        assert!(!result.stdout.contains("Finished"), "{}", result.stdout);
         assert_eq!(result.stderr.matches("Home UI unseen").count(), 1);
         for detail in [
             "xsim: warning: Home UI unseen after 90001.25ms (boot-phases.json)",
@@ -2970,12 +3079,13 @@ mod tests {
 
     #[test]
     fn bootstatus_reports_both_failed_gates_with_the_full_timeout() {
-        let (root, _, rec) = selector_fixture();
+        let (root, ctx, rec) = selector_fixture();
         let timeout = Duration::from_secs(180);
         let start = Instant::now().checked_sub(timeout).unwrap();
+        let mut report = Report::new(&load_device_set(&ctx.paths).unwrap().devices[0], false);
+        let texts = (&mut String::new(), &mut report);
         let err =
-            wait_for_bootstatus_ready(&rec, &rec.session_dir, start, timeout, &mut String::new())
-                .unwrap_err();
+            wait_for_bootstatus_ready(&rec, &rec.session_dir, start, timeout, texts).unwrap_err();
         fs::remove_dir_all(root).unwrap();
         assert!(
             err.contains("timed out after 180s waiting for simulator readiness"),
@@ -3048,13 +3158,13 @@ mod tests {
             &root.join("serve.sock"),
             r#"{"ok":true,"frames_received":4,"input_connected":false}"#,
         );
-        let result = exec_bootstatus(&ctx, &rec.udid, false);
+        let result = exec_bootstatus(&ctx, &rec.udid, false, false);
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         server.join().unwrap();
         fs::remove_dir_all(root).unwrap();
         assert_eq!(result.exit_code, 1);
         assert!(result.stderr.contains("1s waiting for simulator readiness"));
-        assert_eq!(result.stdout, "");
+        assert!(!result.stdout.contains("Finished"), "{}", result.stdout);
     }
 
     #[test]
@@ -3079,16 +3189,17 @@ mod tests {
             ),
         ] {
             fs::write(rec.session_dir.join("boot-phases.json"), json).unwrap();
-            let result = exec_bootstatus(&ctx, &rec.udid, false);
+            let result = exec_bootstatus(&ctx, &rec.udid, false, false);
             assert_eq!(result.exit_code, 0, "{}", result.stderr);
             assert_eq!(result.stderr, warning);
+            let (first, rest) = result.stdout.split_once('\n').unwrap();
             assert_eq!(
-                result.stdout,
-                format!(
-                    "Monitoring Device: StandbyPhone ({})\nDevice appears ready (frames=5).\n",
-                    rec.udid
-                )
+                first,
+                format!("Monitoring boot status for StandbyPhone ({}).", rec.udid)
             );
+            let (before, last) = rest.rsplit_once("\n[").unwrap();
+            assert!(before.contains("Status=4, isTerminal=NO"), "{before}");
+            assert!(last.contains("isTerminal=YES") && last.ends_with("\tFinished\n\n"));
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         server.join().unwrap();
@@ -3139,9 +3250,10 @@ mod tests {
         rec.udid = "second".to_owned();
         rec.session_dir = device_layout(&ctx.paths, &rec.udid).session_dir;
         crate::store::save_session_record(&ctx.paths, &rec).unwrap();
-        let delete = exec_delete(&ctx, &DeleteTarget::Devices(vec![rec.udid]));
-        assert_eq!(delete.exit_code, EXIT_INVALID_STATE);
-        assert_eq!(delete, wrong_state("delete device", "Booted"));
+        let delete = exec_delete(&ctx, &DeleteTarget::Devices(vec![rec.udid.clone()]));
+        // A running device is stopped first.
+        assert_eq!(delete, SimctlOutcome::ok_text(String::new()));
+        assert!(!rec.session_dir.exists());
         let third = device_layout(&ctx.paths, "third");
         fs::create_dir_all(&third.device_dir).unwrap();
         let guard = crate::template::try_device_lock(&third).unwrap().unwrap();
@@ -3469,9 +3581,6 @@ mod tests {
         assert!(del_no_booted.stderr.contains("No devices are booted."));
 
         let (stop, server) = spawn_mock_serve_health(&root.join("serve.sock"));
-        let del_booted = exec_delete(&ctx, &DeleteTarget::Devices(vec!["booted".to_owned()]));
-        assert_eq!(del_booted.exit_code, EXIT_INVALID_STATE);
-        assert_eq!(del_booted, wrong_state("delete device", "Booted"));
         let erase_booted = exec_erase(&ctx, &EraseTarget::Devices(vec!["booted".to_owned()]));
         assert_eq!(
             erase_booted,
@@ -3615,9 +3724,6 @@ mod tests {
         for cmd in [
             SimctlCommand::Standby {
                 device: udid.clone(),
-            },
-            SimctlCommand::Delete {
-                target: DeleteTarget::Devices(vec![udid.clone()]),
             },
             SimctlCommand::Spawn {
                 device: udid.clone(),

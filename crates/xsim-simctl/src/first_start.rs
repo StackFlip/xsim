@@ -105,7 +105,7 @@ fn start_once(
 
 /// The recording is useful without an app that does not start.
 fn use_apps(ctx: &SimctlContext, udid: &str) {
-    if checked(exec_bootstatus(ctx, udid, true)).is_err() {
+    if checked(exec_bootstatus(ctx, udid, true, false)).is_err() {
         return;
     }
     for app in RECORDED_APPS {

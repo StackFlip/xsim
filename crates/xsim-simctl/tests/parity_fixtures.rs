@@ -24,9 +24,7 @@ use xsim_serve::server::ServeHandle;
 use xsim_simctl::capture::{ImageType, screenshot};
 use xsim_simctl::execute::{SimctlContext, execute_simctl};
 use xsim_simctl::store::{DeviceSet, device_layout};
-use xsim_simctl::{
-    EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_OK, SimctlCommand, parse_simctl_args,
-};
+use xsim_simctl::{EXIT_INVALID_STATE, EXIT_OK, SimctlCommand, parse_simctl_args};
 
 const SAMPLE_UDID: &str = "AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE";
 
@@ -292,7 +290,8 @@ fn full_offline_device_and_app_lifecycle_enforces_apple_exit_codes() {
         },
         &ctx,
     );
-    assert_eq!(booted_err.exit_code, EXIT_INVALID_DEVICE);
+    // Nothing to stop is no failure for a Mac either.
+    assert_eq!(booted_err.exit_code, 0);
 
     let erased = execute_simctl(
         &SimctlCommand::Erase {

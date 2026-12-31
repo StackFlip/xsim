@@ -434,10 +434,10 @@ fn check_presets(ctx: &SimctlContext, root: &Path) {
         "ui-content-size large",
         "status-bar-override --time 9:41",
         "--wifiMode active",
-        "--cellularMode active",
-        "--batteryState charged",
         "--wifiBars 3",
+        "--cellularMode active",
         "--cellularBars 4",
+        "--batteryState charged",
         "--batteryLevel 100",
         "location-clear",
     ] {
@@ -732,8 +732,10 @@ fn mark_live(ctx: &SimctlContext, root: &Path) {
     let pid = std::process::id();
     let freeze = root.join("cgroup.freeze");
     fs::write(&freeze, "0").unwrap();
+    // An engine that doesn't answer, so no test asks a real one to stop something.
+    let engine = root.join("missing-engine");
     let rec: SessionRecord = serde_json::from_value(json!({
-        "udid": ID, "engine":"docker", "container_name":"mock",
+        "udid": ID, "engine": engine, "container_name":"mock",
         "session_dir":device_layout(&ctx.paths,ID).session_dir, "socket_dir": root,
         "container_pid":pid, "container_starttime":xsim_simctl::session::read_proc_starttime(pid),
         "cgroup_freeze_path":freeze,
@@ -770,7 +772,13 @@ fn bulk_preflight_leaves_first_device_intact_on_busy_or_live_second_device() {
             "delete Phone",
         ] {
             let out = run(&ctx, line);
-            assert_eq!(out.exit_code, EXIT_INVALID_STATE, "{line}: {}", out.stderr);
+            // `delete` stops a running device, which fails here: this test is its container.
+            let expected = if busy || line.starts_with("erase") {
+                EXIT_INVALID_STATE
+            } else {
+                1
+            };
+            assert_eq!(out.exit_code, expected, "{line}: {}", out.stderr);
             assert!(marker.is_file());
             assert_eq!(load_device_set(&ctx.paths).unwrap(), set);
             fs::File::open(&first.device_dir).unwrap().lock().unwrap();

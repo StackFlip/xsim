@@ -7,8 +7,7 @@ use serde_json::json;
 use xsim_runtime::{CONTAINER_PREFIX_MOUNT, DiscoveredRuntime, tz::is_valid_timezone_name};
 
 use crate::dev_ops::{
-    BootedSession, exec_location_resolved, exec_privacy_resolved, exec_status_bar_resolved,
-    exec_ui_resolved, nonce_tag,
+    BootedSession, exec_location_resolved, exec_privacy_resolved, exec_ui_resolved, nonce_tag,
 };
 use crate::execute::{SimctlContext, SimctlOutcome, json_outcome, resolve_booted_session};
 use crate::extra_cmds::{KeychainAction, exec_keychain_resolved};
@@ -224,7 +223,7 @@ impl Preset {
             &UiAction::ContentSize(Some(self.content_size)),
         ))?;
         if self.status_bar {
-            check(exec_status_bar_resolved(session, &self.status()))?;
+            check(crate::status_bar::execute(session, &self.status()))?;
         }
         check(exec_location_resolved(session, &self.location))?;
         for service in &self.resets {

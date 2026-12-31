@@ -4,6 +4,7 @@
 pub mod a11y;
 pub(crate) mod a11y_ocr;
 mod app_groups;
+mod boot_status;
 pub mod capture;
 pub mod command_table;
 pub mod control;
@@ -41,6 +42,7 @@ pub mod session;
 pub mod snapshot;
 mod spawn;
 mod spawn_input;
+mod status_bar;
 pub mod store;
 pub mod template;
 #[cfg(test)]
@@ -392,6 +394,7 @@ pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
     matches!(
         cmd,
         SimctlCommand::Boot { .. }
+            | SimctlCommand::BootStatus { .. }
             | SimctlCommand::Spawn { .. }
             | SimctlCommand::JsonTo { .. }
             | SimctlCommand::Device(device_cmds::DeviceCommand::Monitor)

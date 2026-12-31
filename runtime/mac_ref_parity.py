@@ -516,9 +516,11 @@ def _verify_booted_listapps_getenv_and_rpc_mcp(
         _run_xsim(xsim_bin, env, ["simctl", "listapps", udid]).returncode == 149,
         "listapps on shutdown expected 149",
     )
+    # A Mac also knows the home folder of a stopped simulator.
+    home = _run_xsim(xsim_bin, env, ["simctl", "getenv", udid, "HOME"])
     _assert(
-        _run_xsim(xsim_bin, env, ["simctl", "getenv", udid, "XSIM_PARITY_VAR"]).returncode == 149,
-        "getenv on shutdown expected 149",
+        home.returncode == 0 and f"/{udid}/" in home.stdout and home.stdout.endswith("/data\n"),
+        f"getenv HOME on shutdown mismatch: {home}",
     )
 
     session_dir = _seed_sample_app_and_env(state, udid)

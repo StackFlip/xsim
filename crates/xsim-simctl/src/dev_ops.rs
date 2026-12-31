@@ -18,8 +18,7 @@ use crate::execute::{
 use crate::ns_error::NsError;
 use crate::parse_dev::{
     BiometricAction, BiometricOp, LocationAction, LogAction, Predicate, PrivacyAction,
-    StatusBarAction, StatusBarOverrides, UiAction, UiContentSize, UiKeyboardMode, UiOrientation,
-    valid_locale,
+    StatusBarAction, UiAction, UiContentSize, UiKeyboardMode, UiOrientation, valid_locale,
 };
 use crate::parse_error::wrong_usage;
 use crate::session::{
@@ -231,7 +230,7 @@ impl<'a> BootedSession<'a> {
         })
     }
 
-    fn run(&self, label: &str, args: &[String]) -> Result<String, SimctlOutcome> {
+    pub(crate) fn run(&self, label: &str, args: &[String]) -> Result<String, SimctlOutcome> {
         invoke_appctl(self.record, &self.appctl(label)?, label, args)
     }
 }
@@ -267,6 +266,11 @@ pub(crate) fn exec_ui(ctx: &SimctlContext, selector: &str, action: &UiAction) ->
             }
             _ => SimctlOutcome::err(EXIT_INVALID_STATE, "simctl ui locale: session unavailable"),
         };
+    }
+    if *action == UiAction::Appearance(None)
+        && let Ok((_, _, SessionState::Dead, _)) = resolve_device_and_session(ctx, selector)
+    {
+        return SimctlOutcome::ok_text("unknown\n".to_owned());
     }
     let before_health = if matches!(action, UiAction::Orientation(_)) {
         resolve_booted_session(ctx, selector)
@@ -660,22 +664,8 @@ pub(crate) fn exec_status_bar(
     action: &StatusBarAction,
 ) -> SimctlOutcome {
     with_booted_session(ctx, selector, |session| {
-        exec_status_bar_resolved(session, action)
+        crate::status_bar::execute(session, action)
     })
-}
-
-pub(crate) fn exec_status_bar_resolved(
-    session: &BootedSession<'_>,
-    action: &StatusBarAction,
-) -> SimctlOutcome {
-    let args = match action {
-        StatusBarAction::Clear => vec!["status-bar-clear".to_owned()],
-        StatusBarAction::Override(ov) => build_status_bar_args(ov),
-    };
-    match session.run("status_bar", &args) {
-        Ok(_) => SimctlOutcome::ok_text(String::new()),
-        Err(out) => out,
-    }
 }
 
 fn run_appctl(
@@ -726,35 +716,6 @@ pub(crate) fn nonce_tag() -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     format!("{}-{nanos}", process::id())
-}
-
-fn build_status_bar_args(ov: &StatusBarOverrides) -> Vec<String> {
-    let mut args = vec!["status-bar-override".to_owned()];
-    let str_pairs = [
-        ("--time", &ov.time),
-        ("--dataNetwork", &ov.data_network),
-        ("--wifiMode", &ov.wifi_mode),
-        ("--cellularMode", &ov.cellular_mode),
-        ("--operatorName", &ov.operator_name),
-        ("--batteryState", &ov.battery_state),
-    ];
-    for (flag, val) in str_pairs {
-        if let Some(s) = val {
-            args.push(flag.to_owned());
-            args.push(s.clone());
-        }
-    }
-    for (flag, val) in [
-        ("--wifiBars", ov.wifi_bars),
-        ("--cellularBars", ov.cellular_bars),
-        ("--batteryLevel", ov.battery_level),
-    ] {
-        if let Some(n) = val {
-            args.push(flag.to_owned());
-            args.push(n.to_string());
-        }
-    }
-    args
 }
 
 pub(crate) fn exec_location(

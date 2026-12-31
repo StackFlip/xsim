@@ -192,7 +192,8 @@ pub enum UiAction {
 }
 
 /// Overrides accepted by `simctl status_bar <device> override`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct StatusBarOverrides {
     pub time: Option<String>,
     pub data_network: Option<String>,
@@ -208,6 +209,8 @@ pub struct StatusBarOverrides {
 /// Sub-operation accepted by `simctl status_bar <device> ...`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusBarAction {
+    /// Print the overrides.
+    List,
     Override(StatusBarOverrides),
     Clear,
 }
@@ -587,14 +590,18 @@ pub(crate) fn parse_status_bar(args: &[String]) -> Result<SimctlCommand, SimctlP
         });
     };
     let action = match verb.as_str() {
-        "clear" => {
+        "clear" | "list" => {
             if let Some(extra) = tail.first() {
                 return Err(SimctlParseError::UnknownFlag {
                     subcommand: "status_bar",
                     flag: extra.clone(),
                 });
             }
-            StatusBarAction::Clear
+            if verb == "list" {
+                StatusBarAction::List
+            } else {
+                StatusBarAction::Clear
+            }
         }
         "override" => StatusBarAction::Override(parse_sb_overrides(tail)?),
         _ => {
