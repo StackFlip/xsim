@@ -15,10 +15,11 @@ use xsim_runtime::{
     discover_prepared_runtimes, refresh_runtime, remove_prepared_runtime_tree,
 };
 
+use crate::apple_json::{self, Slashes};
 use crate::disk_usage::{DiskUsage, short_size};
 use crate::execute::{
-    LoadedState, SimctlContext, SimctlOutcome, json_outcome, last_used, last_used_seconds,
-    load_reconciled_state, push_fmt,
+    LoadedState, SimctlContext, SimctlOutcome, last_used, last_used_seconds, load_reconciled_state,
+    push_fmt,
 };
 use crate::parse_dev::require_single_arg;
 use crate::session::SessionState;
@@ -341,7 +342,7 @@ fn exec_runtime_list(ctx: &SimctlContext, json: bool) -> SimctlOutcome {
             .iter()
             .map(|(_, image)| (image.identifier.as_str(), image))
             .collect();
-        return json_outcome(&by_uuid);
+        return apple_json::outcome(&by_uuid, Slashes::Escaped);
     }
     let mut out = String::from("== Disk Images ==\n");
     if !images.is_empty() {
@@ -570,7 +571,7 @@ fn list_matches(ctx: &SimctlContext, json: bool) -> SimctlOutcome {
         })
         .collect();
     if json {
-        return json_outcome(&matches);
+        return apple_json::outcome(&matches, Slashes::Escaped);
     }
     let mut out = String::new();
     for (sdk, found) in &matches {
@@ -1148,9 +1149,9 @@ mod tests {
         );
         assert_eq!(rt_list.exit_code, EXIT_OK);
         assert!(
-            rt_list
-                .stdout
-                .contains("\"runtimeIdentifier\": \"com.apple.CoreSimulator.SimRuntime.iOS-26-5\"")
+            rt_list.stdout.contains(
+                "\"runtimeIdentifier\" : \"com.apple.CoreSimulator.SimRuntime.iOS-26-5\""
+            )
         );
 
         let udid = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";

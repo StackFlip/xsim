@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use xsim_runtime::ContainerEngine;
+use xsim_simctl::apple_json::Slashes;
 use xsim_simctl::execute::{SimctlContext, execute_simctl, prepare_app};
 use xsim_simctl::launch::LaunchOptions;
 use xsim_simctl::session::{remove_dir_tree, unix_http_request};
@@ -214,7 +215,7 @@ impl Simulators for HostSimulators {
             filter: ListFilter::Devices,
             search: None,
             available_only: true,
-            json: true,
+            json: Some(Slashes::Plain),
         })?)
     }
 

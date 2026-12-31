@@ -4,6 +4,7 @@
 pub mod a11y;
 pub(crate) mod a11y_ocr;
 mod app_groups;
+pub mod apple_json;
 mod boot_status;
 pub mod capture;
 pub mod command_table;
@@ -61,6 +62,7 @@ pub use parse_error::SimctlParseError;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use crate::apple_json::Slashes;
 use serde::{Deserialize, Serialize};
 
 /// Success exit code matching `xcrun simctl`.
@@ -180,7 +182,8 @@ pub enum SimctlCommand {
         /// Only entries whose line in the plain list contains this text, in any case.
         search: Option<String>,
         available_only: bool,
-        json: bool,
+        /// JSON with this form of slashes, or the plain list.
+        json: Option<Slashes>,
     },
     /// `simctl create [--no-template] [--locale <id>] <name> <device-type> [<runtime>]`
     Create {
@@ -640,6 +643,7 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let mut search = None;
     let mut available_only = false;
     let mut json = false;
+    let mut slashes = Slashes::Escaped;
     for tok in &args {
         let section = match tok.as_str() {
             "devices" => Some(ListFilter::Devices),
@@ -651,8 +655,9 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         match tok.as_str() {
             "available" => available_only = true,
             "--json" | "-j" => json = true,
-            // There is nothing more to say, and slashes are never escaped.
-            "-v" | "--no-escape-slashes" | "-e" => {}
+            "--no-escape-slashes" | "-e" => slashes = Slashes::Plain,
+            // There is nothing more to say.
+            "-v" => {}
             _ if section.is_some() && filter.is_none() && search.is_none() => filter = section,
             term if !term.starts_with('-') && !term.is_empty() && search.is_none() => {
                 search = Some(term.to_owned());
@@ -676,7 +681,7 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         filter: filter.unwrap_or_default(),
         search,
         available_only,
-        json,
+        json: json.then_some(slashes),
     };
     Ok(list.json_to(target))
 }
@@ -1103,26 +1108,26 @@ mod tests {
     #[test]
     fn list_takes_a_section_and_a_search_term() {
         let list = |args: &[&str]| parse_simctl_args(&vecs(&[&["list"], args].concat()));
-        let expected = |filter, search: Option<&str>| {
+        let expected = |filter, search: Option<&str>, slashes| {
             Ok(SimctlCommand::List {
                 filter,
                 search: search.map(str::to_owned),
                 available_only: false,
-                json: true,
+                json: Some(slashes),
             })
         };
         assert_eq!(
             list(&["-j", "devices", "booted"]),
-            expected(ListFilter::Devices, Some("booted"))
+            expected(ListFilter::Devices, Some("booted"), Slashes::Escaped)
         );
         assert_eq!(
             list(&["-v", "-e", "devicetypes", "iPhone 17", "--json"]),
-            expected(ListFilter::DeviceTypes, Some("iPhone 17"))
+            expected(ListFilter::DeviceTypes, Some("iPhone 17"), Slashes::Plain)
         );
         // The section comes first, so a second one is a search term.
         assert_eq!(
             list(&["runtimes", "devices", "-j"]),
-            expected(ListFilter::Runtimes, Some("devices"))
+            expected(ListFilter::Runtimes, Some("devices"), Slashes::Escaped)
         );
         for bad in [
             &["devices", "a", "b"][..],
@@ -1221,7 +1226,7 @@ mod tests {
                 filter: ListFilter::Devices,
                 search: None,
                 available_only: true,
-                json: true,
+                json: Some(Slashes::Escaped),
             }
         );
         assert_eq!(

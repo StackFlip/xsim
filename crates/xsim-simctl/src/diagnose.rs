@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
+use crate::apple_json::Slashes;
 use crate::execute::{
     LoadedState, SimctlContext, SimctlOutcome, execute_simctl, load_reconciled_state,
 };
@@ -155,7 +156,7 @@ fn collect(
         filter: ListFilter::All,
         search: None,
         available_only: false,
-        json: true,
+        json: Some(Slashes::Escaped),
     };
     report.add("list.json", execute_simctl(&list, ctx).stdout.as_bytes())?;
     report.add("host.txt", host_facts(ctx).as_bytes())?;

@@ -15,6 +15,7 @@ use xsim_runtime::{
     ensure_runtimes_dir_complete_for_pruning,
 };
 
+use crate::apple_json::{self, Slashes};
 use crate::boot_status::{Report, Step};
 use crate::dates::utc_seconds;
 use crate::disk_usage::DiskUsage;
@@ -321,7 +322,7 @@ fn exec_list(
     filter: ListFilter,
     search: Option<&str>,
     available_only: bool,
-    json: bool,
+    json: Option<Slashes>,
 ) -> SimctlOutcome {
     let state = match load_reconciled_state(ctx) {
         Ok(s) => s,
@@ -330,7 +331,7 @@ fn exec_list(
     let runtimes = build_runtime_entries(&state);
     let mut devicetypes = build_device_type_entries(&state.runtimes);
     let mut devices = build_device_map(ctx, &state, &runtimes, available_only);
-    if json && matches!(filter, ListFilter::All | ListFilter::Devices) {
+    if json.is_some() && matches!(filter, ListFilter::All | ListFilter::Devices) {
         add_sizes(ctx, devices.values_mut().flatten());
     }
     let mut pair_entries = crate::extra_cmds::build_pair_map(&state);
@@ -352,31 +353,39 @@ fn exec_list(
         });
     }
 
-    if !json {
+    let Some(slashes) = json else {
         let mut text =
             format_plain_list(filter, &devicetypes, &runtimes, &devices, &state.runtimes);
         if matches!(filter, ListFilter::All | ListFilter::Pairs) {
             crate::extra_cmds::append_plain_pairs(&mut text, &pair_entries);
         }
         return SimctlOutcome::ok_text(text);
-    }
+    };
     let pairs_json: BTreeMap<String, serde_json::Value> = pair_entries
         .iter()
         .filter_map(|(k, v)| serde_json::to_value(v).ok().map(|jv| (k.clone(), jv)))
         .collect();
     match filter {
-        ListFilter::All => json_outcome(&FullListJson {
-            devicetypes,
-            runtimes,
-            devices,
-            pairs: pairs_json,
-        }),
-        ListFilter::Devices => json_outcome(&DeviceListJson { devices }),
-        ListFilter::Runtimes => json_outcome(&RuntimeListJson { runtimes }),
-        ListFilter::DeviceTypes => json_outcome(&DeviceTypeListJson { devicetypes }),
-        ListFilter::Pairs => json_outcome(&crate::extra_cmds::PairsListJson {
-            pairs: pair_entries,
-        }),
+        ListFilter::All => apple_json::outcome(
+            &FullListJson {
+                devicetypes,
+                runtimes,
+                devices,
+                pairs: pairs_json,
+            },
+            slashes,
+        ),
+        ListFilter::Devices => apple_json::outcome(&DeviceListJson { devices }, slashes),
+        ListFilter::Runtimes => apple_json::outcome(&RuntimeListJson { runtimes }, slashes),
+        ListFilter::DeviceTypes => {
+            apple_json::outcome(&DeviceTypeListJson { devicetypes }, slashes)
+        }
+        ListFilter::Pairs => apple_json::outcome(
+            &crate::extra_cmds::PairsListJson {
+                pairs: pair_entries,
+            },
+            slashes,
+        ),
     }
 }
 
@@ -3548,7 +3557,13 @@ mod tests {
             "exit 0",
         ] {
             set_reply(reply);
-            let out = exec_list(&ctx, ListFilter::Devices, None, false, true);
+            let out = exec_list(
+                &ctx,
+                ListFilter::Devices,
+                None,
+                false,
+                Some(Slashes::Escaped),
+            );
             assert_eq!(out.exit_code, 0, "{}", out.stderr);
             let list: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
             assert_eq!(
@@ -3796,7 +3811,7 @@ mod tests {
                 filter: ListFilter::Devices,
                 search: None,
                 available_only: false,
-                json: true,
+                json: Some(Slashes::Escaped),
             },
             ctx,
         );
@@ -3804,7 +3819,7 @@ mod tests {
         assert!(
             listed
                 .stdout
-                .contains(&format!(r#""state": "{expected_state}""#))
+                .contains(&format!(r#""state" : "{expected_state}""#))
         );
     }
 
