@@ -161,7 +161,8 @@ pub(crate) fn exec_launch(
     }
 }
 
-/// A simulator runs programs of one processor type, that of its runtime.
+/// A simulator runs programs of one processor type, that of its runtime. Like a Mac's `simctl`,
+/// this ignores a name it doesn't know.
 pub(crate) fn refuse_arch(
     requested: Option<&str>,
     runtime: Option<&DiscoveredRuntime>,
@@ -169,7 +170,8 @@ pub(crate) fn refuse_arch(
     let own = runtime
         .map_or(AbiGuestArch::X86_64, |rt| rt.manifest.simulator_arch)
         .as_str();
-    (requested? != own).then(|| format!("--arch: this simulator runs only {own} programs"))
+    let requested = requested.filter(|arch| matches!(*arch, "arm64" | "x86_64"))?;
+    (requested != own).then(|| format!("--arch: this simulator runs only {own} programs"))
 }
 
 fn refuse_options(
@@ -594,6 +596,7 @@ mod tests {
     fn a_program_type_other_than_the_simulators_is_refused() {
         assert_eq!(refuse_arch(None, None), None);
         assert_eq!(refuse_arch(Some("x86_64"), None), None);
+        assert_eq!(refuse_arch(Some("frobnicate"), None), None);
         let refused = refuse_arch(Some("arm64"), None).unwrap();
         assert!(refused.contains("only x86_64"), "{refused}");
     }
