@@ -97,7 +97,7 @@ fn start_once(
         }
         checked(exec_shutdown(ctx, &udid, false))
     });
-    let deleted = checked(exec_delete(ctx, &DeleteTarget::Device(udid)));
+    let deleted = checked(exec_delete(ctx, &DeleteTarget::Devices(vec![udid])));
     stopped?;
     deleted?;
     Ok(())

@@ -62,11 +62,12 @@ pub(crate) fn parse_diagnose(args: &[String]) -> Result<SimctlCommand, SimctlPar
             None => (arg.as_str(), None),
         };
         match (name, &joined) {
-            // Do not open a file manager at the end: this never does.
-            ("-b", None) => {}
+            // No file manager at the end, and no time limit: there never is one.
+            ("-b" | "-X", None) => {}
             ("--no-archive", None) => options.no_archive = true,
             ("--all-logs", None) => options.all_logs = true,
-            ("--data-container", None) => options.data_container = true,
+            ("--timeout", Some(limit)) if limit.parse::<f64>().is_ok_and(|limit| limit >= 0.0) => {}
+            ("--data-container" | "--data-containers", None) => options.data_container = true,
             ("--output" | "--udid", _) => {
                 let value = joined
                     .or_else(|| iter.next().cloned())

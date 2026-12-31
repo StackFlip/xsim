@@ -15,6 +15,7 @@ use xsim_runtime::jetsam::read_proc_start_ticks;
 use xsim_runtime::supervisor::{now_unix_ms, read_json_file, write_json_atomic};
 
 use crate::a11y::A11yAction;
+use crate::device_cmds::DeviceCommand;
 use crate::execute::{SimctlContext, resolve_device_and_session};
 use crate::gdb_stub::DebugServerAction;
 use crate::net_mock::NetAction;
@@ -24,7 +25,7 @@ use crate::snapshot::SnapshotAction;
 use crate::store::{FileLock, generate_uuid_v4_upper, lock_file};
 use crate::web_inspector::WebInspectorAction;
 use crate::xctest::XctestAction;
-use crate::{DeleteTarget, EraseTarget, SimctlCommand, TemplateAction};
+use crate::{DeleteTarget, EraseTarget, LocationAction, SimctlCommand, TemplateAction};
 
 /// How long an agent keeps a simulator after its last change.
 pub const IDLE_LIMIT: Duration = Duration::from_mins(5);
@@ -49,8 +50,12 @@ pub fn changed_by(command: &SimctlCommand) -> Changed<'_> {
         }
         | C::Erase {
             target: EraseTarget::All,
-        } => Changed::All,
-        C::Erase {
+        }
+        | C::Device(DeviceCommand::LogVerbose { device: None, .. }) => Changed::All,
+        C::Delete {
+            target: DeleteTarget::Devices(devices),
+        }
+        | C::Erase {
             target: EraseTarget::Devices(devices),
         } => Changed::Devices(devices.iter().map(String::as_str).collect()),
         C::XcTest {
@@ -79,10 +84,11 @@ pub fn changed_by(command: &SimctlCommand) -> Changed<'_> {
 fn changed_device(command: &SimctlCommand) -> Option<&str> {
     use SimctlCommand as C;
     match command {
-        C::Delete {
-            target: DeleteTarget::Device(device),
-        }
-        | C::Boot { device, .. }
+        C::Location {
+            action: LocationAction::List,
+            ..
+        } => None,
+        C::Boot { device, .. }
         | C::Prewarm { device }
         | C::Standby { device }
         | C::Shutdown { device, .. }
@@ -102,7 +108,17 @@ fn changed_device(command: &SimctlCommand) -> Option<&str> {
         | C::Push { device, .. }
         | C::Privacy { device, .. }
         | C::Rename { device, .. }
-        | C::Keychain { device, .. } => Some(device),
+        | C::Keychain { device, .. }
+        | C::Device(
+            DeviceCommand::Upgrade { device, .. }
+            | DeviceCommand::NotifyPost { device, .. }
+            | DeviceCommand::ICloudSync { device }
+            | DeviceCommand::InstallAppData { device, .. }
+            | DeviceCommand::LogVerbose {
+                device: Some(device),
+                ..
+            },
+        ) => Some(device),
         _ => None,
     }
 }
@@ -450,6 +466,13 @@ mod tests {
             ("io A recordVideo x.mov", ""),
             ("ui A appearance", ""),
             ("ui A appearance dark", "A"),
+            ("location A run Apple", "A"),
+            ("location A list", ""),
+            ("upgrade A 26.5", "A"),
+            ("notify_post A com.example.changed", "A"),
+            ("logverbose A enable", "A"),
+            ("list devices --json-output=/tmp/list.json", ""),
+            ("monitor", ""),
             ("a11y tap A 10,20", "A"),
             ("a11y snapshot A", ""),
             ("pbpaste A", ""),

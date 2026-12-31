@@ -4,7 +4,7 @@
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::execute::{SimctlContext, SimctlOutcome, execute_simctl};
+use crate::execute::{SimctlContext, SimctlOutcome, execute_simctl, push_fmt};
 use crate::pbsync::HOST;
 use crate::{
     EXIT_INVALID_DEVICE, EXIT_INVALID_STATE, EXIT_UNSUPPORTED, EXIT_USAGE, SimctlCommand,
@@ -235,6 +235,54 @@ const PARAMS_RENAME: &[ParamSpec] = &[
         kind: ParamKind::String,
         required: true,
         enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+];
+
+const PARAMS_UPGRADE: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "runtime",
+        description: "Identifier or version of an installed runtime that is not older",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+];
+
+const PARAMS_NOTIFY: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "name",
+        description: "Name of the Darwin notification",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+];
+
+const PARAMS_APP_DATA: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "path",
+        description: "Path of the .xcappdata package",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &[],
+        binding: CliBinding::Positional,
+    },
+];
+
+const PARAMS_LOGVERBOSE: &[ParamSpec] = &[
+    P_DEVICE_REQ,
+    ParamSpec {
+        name: "mode",
+        description: "Whether to keep debug messages",
+        kind: ParamKind::String,
+        required: true,
+        enum_values: &["enable", "disable"],
         binding: CliBinding::Positional,
     },
 ];
@@ -661,10 +709,10 @@ const PARAMS_LOCATION: &[ParamSpec] = &[
     P_DEVICE_REQ,
     ParamSpec {
         name: "operation",
-        description: "Location simulation action (clear, set, or start)",
+        description: "Location simulation action (list, clear, set, run, or start)",
         kind: ParamKind::String,
         required: true,
-        enum_values: &["clear", "set", "start"],
+        enum_values: &["list", "clear", "set", "run", "start"],
         binding: CliBinding::Positional,
     },
     P_ARGS_OPT,
@@ -824,7 +872,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_list",
         category: "inventory",
         summary: "List available device types, runtimes, devices, and device pairs",
-        usage: "list [-j|--json] [-v] [devicetypes|runtimes|devices|pairs] [<search term>|available]",
+        usage: "list [-j|--json] [--json-output=<path>] [--json-fd=<fd>] [-v] [devicetypes|runtimes|devices|pairs] [<search term>|available]",
         fixed_prefix: &["list"],
         fixed_suffix: &["--json"],
         is_primary_cli: true,
@@ -929,7 +977,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_diagnose",
         category: "lifecycle",
         summary: "Collect the logs of simulators in an archive for a bug report",
-        usage: "diagnose [-b] [--no-archive] [--all-logs] [--data-container] [--output=<path>] [--udid=<device>]",
+        usage: "diagnose [-bX] [--timeout=<seconds>] [--no-archive] [--all-logs] [--data-container] [--output=<path>] [--udid=<device>]",
         fixed_prefix: &["diagnose"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -959,7 +1007,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_delete",
         category: "lifecycle",
         summary: "Delete a simulator device, all devices, or unavailable devices",
-        usage: "delete <device|unavailable|all>",
+        usage: "delete <device> [<device>...] | unavailable | all",
         fixed_prefix: &["delete"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1079,7 +1127,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_runtime",
         category: "lifecycle",
         summary: "List, stage or prepare, and delete iOS simulator runtimes",
-        usage: "runtime <list [available] [--json]|add <path> [--coresim-root <path>] [--catalog-dir <dir>] [--dyld-cache-dir <dir>]|delete [--dry-run] <id|version>>",
+        usage: "runtime <list [available] [-j|--json] [--json-output=<path>] [--json-fd=<fd>]|match list [-j|--json]|add <path> [--coresim-root <path>] [--catalog-dir <dir>] [--dyld-cache-dir <dir>]|verify <id>|delete [-n|--dry-run] [-k|--keep-asset] <id|version|all|-d <days>|--notUsedSinceDays <days>>>",
         fixed_prefix: &["runtime"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1299,6 +1347,81 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         result_key: None,
     },
     CommandSpec {
+        cli_verb: "upgrade",
+        rpc_method: "sim.upgrade",
+        mcp_name: "sim_upgrade",
+        category: "lifecycle",
+        summary: "Give a stopped simulator a newer runtime",
+        usage: "upgrade <device> <runtime id>",
+        fixed_prefix: &["upgrade"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: IDEMPOTENT_MUT,
+        params: PARAMS_UPGRADE,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "notify_post",
+        rpc_method: "sim.notify_post",
+        mcp_name: "sim_notify_post",
+        category: "system",
+        summary: "Post a Darwin notification on a booted simulator",
+        usage: "notify_post <device> <name>",
+        fixed_prefix: &["notify_post"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: PARAMS_NOTIFY,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "icloud_sync",
+        rpc_method: "sim.icloud_sync",
+        mcp_name: "sim_icloud_sync",
+        category: "system",
+        summary: "Ask iCloud to sync. It fails, because a simulator has no iCloud account",
+        usage: "icloud_sync <device>",
+        fixed_prefix: &["icloud_sync"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: MUTATING,
+        params: PARAMS_DEVICE_ONLY,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "install_app_data",
+        rpc_method: "sim.install_app_data",
+        mcp_name: "sim_install_app_data",
+        category: "apps",
+        summary: "Replace the data of an app with an .xcappdata package, and end the app",
+        usage: "install_app_data <device> <path to xcappdata package>",
+        fixed_prefix: &["install_app_data"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: DESTRUCTIVE,
+        params: PARAMS_APP_DATA,
+        result_key: None,
+    },
+    CommandSpec {
+        cli_verb: "logverbose",
+        rpc_method: "sim.logverbose",
+        mcp_name: "sim_logverbose",
+        category: "system",
+        summary: "Keep debug messages in the system log, from the next start on",
+        usage: "logverbose [<device>] <enable|disable>",
+        fixed_prefix: &["logverbose"],
+        fixed_suffix: &[],
+        is_primary_cli: true,
+        reads_stdin: false,
+        safety: IDEMPOTENT_MUT,
+        params: PARAMS_LOGVERBOSE,
+        result_key: None,
+    },
+    CommandSpec {
         cli_verb: "getenv",
         rpc_method: "sim.getenv",
         mcp_name: "sim_getenv",
@@ -1319,7 +1442,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_io",
         category: "media",
         summary: "Capture screenshots, compare PNGs, record video or add Files documents",
-        usage: "io <device> <screenshot [--type=<png|tiff|bmp|gif|jpeg>] [--mask=<ignored|alpha|black>] <path|->|recordVideo [-f] [--codec=<codec>] [--mask=<ignored|alpha|black>] [--duration=<seconds>] <path>> | io addfile <device> <path>... | io diff <before.png> <after.png> [--out <diff.png>] [--threshold <pct>] [--json]",
+        usage: "io <device> <enumerate|screenshot [--type=<png|tiff|bmp|gif|jpeg>] [--mask=<ignored|alpha|black>] <path|->|recordVideo [-f] [--codec=<codec>] [--mask=<ignored|alpha|black>] [--duration=<seconds>] <path>> | io addfile <device> <path>... | io diff <before.png> <after.png> [--out <diff.png>] [--threshold <pct>] [--json]",
         fixed_prefix: &["io"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1478,8 +1601,8 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         rpc_method: "sim.location",
         mcp_name: "sim_location",
         category: "device_io",
-        summary: "Clear, set, or replay simulated GPS coordinates",
-        usage: "location <device> <clear|set <lat,lon>|start [--rate <hz>|--interval <secs>] [--speed <mps>] [--distance <m>] <-|<lat,lon> <lat,lon>...>>",
+        summary: "Clear or set the simulated location, or move it along a route",
+        usage: "location <device> <list|clear|set <lat,lon>|run <scenario>|start [--rate <hz>|--interval <secs>] [--speed <mps>] [--distance <m>] <-|<lat,lon> <lat,lon>...>>",
         fixed_prefix: &["location"],
         fixed_suffix: &[],
         is_primary_cli: true,
@@ -1730,22 +1853,37 @@ pub fn render_simctl_help() -> String {
     let mut out = String::from(
         "usage: simctl [--set <path>] [--profiles <path>] <subcommand>\n\nSubcommands:\n",
     );
-    for spec in COMMAND_TABLE.iter().filter(|s| s.is_primary_cli) {
-        out.push_str("    ");
-        out.push_str(spec.cli_verb);
-        let pad = 19usize.saturating_sub(spec.cli_verb.len());
-        for _ in 0..pad {
-            out.push(' ');
-        }
-        out.push_str(spec.summary);
-        out.push('\n');
+    let table = COMMAND_TABLE.iter().filter(|spec| spec.is_primary_cli);
+    let commands = table
+        .map(|spec| (spec.cli_verb, spec.summary))
+        .chain(CLI_ONLY.iter().map(|(verb, summary, _)| (*verb, *summary)));
+    for (verb, summary) in commands {
+        push_fmt(&mut out, format_args!("    {verb:<19}{summary}\n"));
     }
     out
 }
 
+/// Commands that need a terminal or do nothing useful here, with their summary and usage.
+const CLI_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "darwinup",
+        "Refused: only Apple has folders that this can work with",
+        "darwinup [-fnsv] <platform> <command> [<archive> ...]",
+    ),
+    (
+        "monitor",
+        "Print every simulator, then each change until Ctrl-C",
+        "monitor",
+    ),
+];
+
 /// The help of one command.
-pub(crate) fn render_command_help(spec: &CommandSpec) -> String {
-    format!("{}.\nUsage: simctl {}\n", spec.summary, spec.usage)
+pub(crate) fn command_help(verb: &str) -> Option<String> {
+    let cli_only = CLI_ONLY.iter().find(|(name, ..)| *name == verb);
+    let (summary, usage) = cli_only
+        .map(|(_, summary, usage)| (*summary, *usage))
+        .or_else(|| find_by_cli(verb).map(|spec| (spec.summary, spec.usage)))?;
+    Some(format!("{summary}.\nUsage: simctl {usage}\n"))
 }
 
 /// Convert typed JSON `params` into `simctl` CLI arguments and optional stdin payload.

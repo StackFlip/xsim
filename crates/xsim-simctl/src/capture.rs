@@ -377,7 +377,7 @@ pub(crate) fn record_video(
 }
 
 /// Raise `flag` on the first signal. A second one ends the program as usual.
-fn watch_signals(flag: &Arc<AtomicBool>) -> io::Result<()> {
+pub(crate) fn watch_signals(flag: &Arc<AtomicBool>) -> io::Result<()> {
     for signal in [SIGINT, SIGTERM, SIGHUP] {
         signal_hook::flag::register_conditional_default(signal, Arc::clone(flag))?;
         signal_hook::flag::register(signal, Arc::clone(flag))?;

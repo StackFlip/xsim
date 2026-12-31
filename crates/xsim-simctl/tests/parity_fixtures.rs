@@ -304,7 +304,7 @@ fn full_offline_device_and_app_lifecycle_enforces_apple_exit_codes() {
 
     let deleted = execute_simctl(
         &SimctlCommand::Delete {
-            target: xsim_simctl::DeleteTarget::Device(udid),
+            target: xsim_simctl::DeleteTarget::Devices(vec![udid]),
         },
         &ctx,
     );

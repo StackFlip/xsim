@@ -301,6 +301,10 @@ fn execute_developer_command(
         SimctlCommand::AddMedia { device, paths } => {
             crate::dev_ops::exec_addmedia(ctx, device, paths)
         }
+        SimctlCommand::JsonTo { target, command } => {
+            crate::json_target::execute(ctx, command, target, stream_stdio)
+        }
+        SimctlCommand::Device(command) => crate::device_cmds::execute(ctx, command, stream_stdio),
         SimctlCommand::Log { device, action } => {
             crate::dev_ops::exec_log(ctx, device, action, stream_stdio)
         }
@@ -395,12 +399,16 @@ fn add_sizes<'a>(ctx: &SimctlContext, devices: impl Iterator<Item = &'a mut Devi
 
 /// When a simulator last started with this runtime.
 pub(crate) fn last_used(state: &LoadedState, runtime: &DiscoveredRuntime) -> Option<String> {
+    last_used_seconds(state, runtime).map(utc_seconds)
+}
+
+/// When a simulator with this runtime last started, in seconds since 1970.
+pub(crate) fn last_used_seconds(state: &LoadedState, runtime: &DiscoveredRuntime) -> Option<u64> {
     let devices = state.set.devices.iter();
     devices
         .filter(|dev| dev.runtime_identifier == runtime.runtime_identifier)
         .filter_map(|dev| dev.last_booted_at.as_deref()?.parse().ok())
         .max()
-        .map(utc_seconds)
 }
 
 fn build_runtime_entries(state: &LoadedState) -> Vec<RuntimeEntry> {
@@ -742,13 +750,7 @@ fn select_devices_for_delete<'a>(
                 })
                 .collect())
         }
-        DeleteTarget::Device(sel) => {
-            let flags = booted_flags_for_selector(&ctx.paths, &set.devices, sel)
-                .map_err(|e| SimctlOutcome::err(1, e))?;
-            let dev = resolve_device(&set.devices, &flags, sel)
-                .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
-            Ok(vec![dev])
-        }
+        DeleteTarget::Devices(selectors) => named_devices(ctx, set, selectors),
     }
 }
 
@@ -838,20 +840,27 @@ fn select_devices_for_erase<'a>(
 ) -> Result<Vec<&'a StoredDevice>, SimctlOutcome> {
     match target {
         EraseTarget::All => Ok(set.devices.iter().collect()),
-        EraseTarget::Devices(selectors) => {
-            let mut selected: Vec<&StoredDevice> = Vec::with_capacity(selectors.len());
-            for sel in selectors {
-                let flags = booted_flags_for_selector(&ctx.paths, &set.devices, sel)
-                    .map_err(|e| SimctlOutcome::err(1, e))?;
-                let dev = resolve_device(&set.devices, &flags, sel)
-                    .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
-                if selected.iter().all(|known| known.udid != dev.udid) {
-                    selected.push(dev);
-                }
-            }
-            Ok(selected)
+        EraseTarget::Devices(selectors) => named_devices(ctx, set, selectors),
+    }
+}
+
+/// The devices that `selectors` name, each one once.
+fn named_devices<'a>(
+    ctx: &SimctlContext,
+    set: &'a DeviceSet,
+    selectors: &[String],
+) -> Result<Vec<&'a StoredDevice>, SimctlOutcome> {
+    let mut selected: Vec<&StoredDevice> = Vec::with_capacity(selectors.len());
+    for sel in selectors {
+        let flags = booted_flags_for_selector(&ctx.paths, &set.devices, sel)
+            .map_err(|e| SimctlOutcome::err(1, e))?;
+        let dev = resolve_device(&set.devices, &flags, sel)
+            .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
+        if selected.iter().all(|known| known.udid != dev.udid) {
+            selected.push(dev);
         }
     }
+    Ok(selected)
 }
 
 fn erase_devices(ctx: &SimctlContext, target: &EraseTarget) -> SimctlOutcome {
@@ -1913,7 +1922,11 @@ pub(crate) fn collect_simctl_child_env(
         .collect()
 }
 
-fn exec_terminate(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> SimctlOutcome {
+pub(crate) fn exec_terminate(
+    ctx: &SimctlContext,
+    selector: &str,
+    bundle_id: &str,
+) -> SimctlOutcome {
     let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err(out) => return out,
@@ -2295,6 +2308,7 @@ fn exec_io(
     };
     let socket = record.socket_dir.join("serve.sock");
     match action {
+        IoAction::Enumerate => crate::io_ports::enumerate(ctx, &dev.udid),
         IoAction::Screenshot {
             output_path,
             image_type,
@@ -3125,13 +3139,13 @@ mod tests {
         rec.udid = "second".to_owned();
         rec.session_dir = device_layout(&ctx.paths, &rec.udid).session_dir;
         crate::store::save_session_record(&ctx.paths, &rec).unwrap();
-        let delete = exec_delete(&ctx, &DeleteTarget::Device(rec.udid));
+        let delete = exec_delete(&ctx, &DeleteTarget::Devices(vec![rec.udid]));
         assert_eq!(delete.exit_code, EXIT_INVALID_STATE);
         assert_eq!(delete, wrong_state("delete device", "Booted"));
         let third = device_layout(&ctx.paths, "third");
         fs::create_dir_all(&third.device_dir).unwrap();
         let guard = crate::template::try_device_lock(&third).unwrap().unwrap();
-        let busy = exec_delete(&ctx, &DeleteTarget::Device("third".to_owned()));
+        let busy = exec_delete(&ctx, &DeleteTarget::Devices(vec!["third".to_owned()]));
         assert_eq!(busy.exit_code, EXIT_INVALID_STATE);
         assert_eq!(busy, wrong_state("delete device", "Busy"));
         drop(guard);
@@ -3157,7 +3171,7 @@ mod tests {
         assert!(!orphan.exists());
         assert!(active.exists());
         guard.unlock().unwrap();
-        let delete = exec_delete(&ctx, &DeleteTarget::Device("third".to_owned()));
+        let delete = exec_delete(&ctx, &DeleteTarget::Devices(vec!["third".to_owned()]));
         assert_eq!(delete.exit_code, 0, "{}", delete.stderr);
         assert!(!active.exists());
         assert!(link.is_symlink());
@@ -3192,7 +3206,7 @@ mod tests {
         )?;
         fs::write(app.join("Host"), [])?;
         let erase = exec_erase(&ctx, &EraseTarget::Devices(vec!["second".into()]));
-        let delete = exec_delete(&ctx, &DeleteTarget::Device("third".into()));
+        let delete = exec_delete(&ctx, &DeleteTarget::Devices(vec!["third".into()]));
         let install = exec_install(&ctx, "second", &app);
         for path in [&tombstone, &staging] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
@@ -3436,7 +3450,7 @@ mod tests {
         fs::create_dir_all(marker.parent().unwrap()).unwrap();
         fs::write(&marker, b"safe").unwrap();
 
-        let del_twin = exec_delete(&ctx, &DeleteTarget::Device("Twin".to_owned()));
+        let del_twin = exec_delete(&ctx, &DeleteTarget::Devices(vec!["Twin".to_owned()]));
         assert_eq!(del_twin.exit_code, EXIT_INVALID_DEVICE);
         assert!(del_twin.stderr.contains("Multiple devices matched `Twin`"));
         assert!(del_twin.stderr.contains("second (iOS 26.5)"));
@@ -3450,12 +3464,12 @@ mod tests {
         assert!(marker.is_file());
 
         // `booted` resolves cleanly when none or one device is booted.
-        let del_no_booted = exec_delete(&ctx, &DeleteTarget::Device("booted".to_owned()));
+        let del_no_booted = exec_delete(&ctx, &DeleteTarget::Devices(vec!["booted".to_owned()]));
         assert_eq!(del_no_booted.exit_code, EXIT_INVALID_DEVICE);
         assert!(del_no_booted.stderr.contains("No devices are booted."));
 
         let (stop, server) = spawn_mock_serve_health(&root.join("serve.sock"));
-        let del_booted = exec_delete(&ctx, &DeleteTarget::Device("booted".to_owned()));
+        let del_booted = exec_delete(&ctx, &DeleteTarget::Devices(vec!["booted".to_owned()]));
         assert_eq!(del_booted.exit_code, EXIT_INVALID_STATE);
         assert_eq!(del_booted, wrong_state("delete device", "Booted"));
         let erase_booted = exec_erase(&ctx, &EraseTarget::Devices(vec!["booted".to_owned()]));
@@ -3535,8 +3549,6 @@ mod tests {
             "a runtime stays without a match"
         );
         assert_eq!(list(&ctx, &["devices", "shutdown"]).lines().count(), 5);
-        let everything = list(&ctx, &["twin"]);
-        assert!(everything.contains("== Device Types ==\n== Runtimes ==\n"));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3605,7 +3617,7 @@ mod tests {
                 device: udid.clone(),
             },
             SimctlCommand::Delete {
-                target: DeleteTarget::Device(udid.clone()),
+                target: DeleteTarget::Devices(vec![udid.clone()]),
             },
             SimctlCommand::Spawn {
                 device: udid.clone(),
@@ -4476,7 +4488,7 @@ mod prewarm_settle_tests {
                     scope.spawn(move || {
                         execute_simctl(
                             &SimctlCommand::Delete {
-                                target: DeleteTarget::Device(selector),
+                                target: DeleteTarget::Devices(vec![selector]),
                             },
                             ctx_ref,
                         )

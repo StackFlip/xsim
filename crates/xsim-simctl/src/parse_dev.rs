@@ -220,6 +220,10 @@ pub enum LocationAction {
         lon: String,
     },
     Clear,
+    /// Print the names of the routes.
+    List,
+    /// Start the route with this name.
+    Run(String),
     Start {
         waypoints: Vec<(String, String)>,
         interval_secs: Option<String>,
@@ -269,13 +273,21 @@ pub enum LogAction {
     },
 }
 
+/// `-v` asks for more messages. There are none.
+fn without_verbose(args: &[String]) -> &[String] {
+    match args {
+        [first, rest @ ..] if first == "-v" => rest,
+        _ => args,
+    }
+}
+
 pub(crate) fn parse_pbcopy(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let device = require_single_arg("pbcopy", "device", args)?;
+    let device = require_single_arg("pbcopy", "device", without_verbose(args))?;
     Ok(SimctlCommand::PbCopy { device })
 }
 
 pub(crate) fn parse_pbpaste(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let device = require_single_arg("pbpaste", "device", args)?;
+    let device = require_single_arg("pbpaste", "device", without_verbose(args))?;
     Ok(SimctlCommand::PbPaste { device })
 }
 
@@ -491,10 +503,10 @@ fn parse_ui_appearance(args: &[String]) -> Result<UiAction, SimctlParseError> {
         "light" => UiAppearance::Light,
         "dark" => UiAppearance::Dark,
         _ => {
-            return Err(SimctlParseError::UnknownFlag {
-                subcommand: "ui",
-                flag: val.clone(),
-            });
+            // Apple's spelling.
+            return Err(SimctlParseError::WrongValue(format!(
+                "Unknown apperance: {val}"
+            )));
         }
     };
     Ok(UiAction::Appearance(Some(parsed)))
@@ -673,15 +685,20 @@ pub(crate) fn parse_location(args: &[String]) -> Result<SimctlCommand, SimctlPar
         });
     };
     let action = match verb.as_str() {
-        "clear" => {
+        "clear" | "list" => {
             if let Some(extra) = tail.first() {
                 return Err(SimctlParseError::UnknownFlag {
                     subcommand: "location",
                     flag: extra.clone(),
                 });
             }
-            LocationAction::Clear
+            if verb == "list" {
+                LocationAction::List
+            } else {
+                LocationAction::Clear
+            }
         }
+        "run" => LocationAction::Run(require_single_arg("location", "scenario", tail)?),
         "set" => parse_location_set(tail)?,
         "start" => parse_location_start(tail)?,
         _ => {
@@ -716,10 +733,10 @@ fn parse_location_set(args: &[String]) -> Result<LocationAction, SimctlParseErro
             lon: second.clone(),
         });
     }
-    Err(SimctlParseError::UnknownFlag {
-        subcommand: "location",
-        flag: first.clone(),
-    })
+    Err(SimctlParseError::WrongValue(format!(
+        "Invalid latitude,longitude pair: {}",
+        args.join(" ")
+    )))
 }
 
 fn parse_location_start(args: &[String]) -> Result<LocationAction, SimctlParseError> {
@@ -1019,7 +1036,7 @@ pub(crate) fn take_device<'a>(
     Ok((dev.clone(), rest))
 }
 
-fn require_single_arg(
+pub(crate) fn require_single_arg(
     subcommand: &'static str,
     arg: &'static str,
     args: &[String],

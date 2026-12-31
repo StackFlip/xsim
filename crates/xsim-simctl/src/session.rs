@@ -1320,7 +1320,7 @@ const LAVAPIPE_REFRESH_CENTIHZ: u32 = 6000;
 
 /// Resolve display refresh rate in hundredths of Hz (`3000..=12000`): what the user asks for, or else
 /// the rate of the real device's screen. `iOS` calls the display links of apps at this rate.
-fn refresh_centihz(env_vars: &BTreeMap<String, String>, device_type_name: &str) -> u32 {
+pub(crate) fn refresh_centihz(env_vars: &BTreeMap<String, String>, device_type_name: &str) -> u32 {
     env_vars
         .get("XSIM_REFRESH_CENTIHZ")
         .and_then(|v| v.trim().parse::<u32>().ok())

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use xsim_runtime::manifest::SpawnEnv;
 
-use crate::command_table::{find_by_cli, render_command_help, render_simctl_help};
+use crate::command_table::{command_help, render_simctl_help};
 use crate::dev_ops::{BootedSession, invoke_appctl, nonce_tag, stage_log_file};
 use crate::execute::{
     LoadedState, SimctlContext, SimctlOutcome, active_state_label, booted_flags_for_selector,
@@ -378,10 +378,10 @@ fn exec_help(subcommand: Option<&str>) -> SimctlOutcome {
     let Some(name) = subcommand else {
         return SimctlOutcome::ok_text(render_simctl_help());
     };
-    match find_by_cli(name) {
+    match command_help(name) {
         // Apple prints this on standard error, although nothing went wrong.
-        Some(spec) => SimctlOutcome {
-            stderr: render_command_help(spec),
+        Some(help) => SimctlOutcome {
+            stderr: help,
             ..SimctlOutcome::ok_text(String::new())
         },
         None => wrong_usage("help", &format!("Unknown subcommand: {name}")),
@@ -1306,7 +1306,7 @@ fn read_spawn_env_map(session_dir: &Path) -> BTreeMap<String, String> {
     serde_json::from_str::<SpawnEnv>(&raw).map_or_default(|env| env.env)
 }
 
-fn collect_installed_apps(
+pub(crate) fn collect_installed_apps(
     data_dir: &Path,
     runtime_root: Option<&Path>,
 ) -> BTreeMap<String, ListedAppEntry> {

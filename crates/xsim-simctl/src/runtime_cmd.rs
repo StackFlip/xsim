@@ -1,4 +1,4 @@
-//! Apple `simctl runtime <list|add|delete>` parser and execution handler.
+//! Apple `simctl runtime <list|add|delete|verify|match list>` parser and execution handler.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,12 +17,16 @@ use xsim_runtime::{
 
 use crate::disk_usage::{DiskUsage, short_size};
 use crate::execute::{
-    LoadedState, SimctlContext, SimctlOutcome, json_outcome, last_used, load_reconciled_state,
-    push_fmt,
+    LoadedState, SimctlContext, SimctlOutcome, json_outcome, last_used, last_used_seconds,
+    load_reconciled_state, push_fmt,
 };
+use crate::parse_dev::require_single_arg;
 use crate::session::SessionState;
 use crate::store::{StoredDevice, named_uuid, now_epoch_secs};
-use crate::{EXIT_INVALID_STATE, EXIT_OK, RuntimeAction, SimctlCommand, SimctlParseError};
+use crate::{
+    EXIT_INVALID_STATE, EXIT_OK, RuntimeAction, RuntimeChoice, SimctlCommand, SimctlParseError,
+    json_target,
+};
 
 const PINNED_OCI_TOML: &str = include_str!("../../../pins/oci.toml");
 
@@ -37,10 +41,26 @@ pub(crate) fn parse_runtime(args: &[String]) -> Result<SimctlCommand, SimctlPars
             arg: "list|add|delete",
         });
     };
-    let action = match verb.as_str() {
-        "list" => parse_runtime_list(tail)?,
-        "add" => parse_runtime_add(tail)?,
-        "delete" => parse_runtime_delete(tail)?,
+    let (target, tail) = json_target::take("runtime", tail)?;
+    let action = match (verb.as_str(), tail.as_slice()) {
+        ("list", options) => RuntimeAction::List {
+            json: parse_list_options("runtime list", options)?,
+        },
+        ("match", [list, options @ ..]) if list == "list" => RuntimeAction::Matches {
+            json: parse_list_options("runtime match", options)?,
+        },
+        // Only a list has JSON.
+        _ if target.is_some() => {
+            return Err(SimctlParseError::UnknownFlag {
+                subcommand: "runtime",
+                flag: "--json".to_owned(),
+            });
+        }
+        ("add", rest) => parse_runtime_add(rest)?,
+        ("delete", rest) => parse_runtime_delete(rest)?,
+        ("verify", rest) => RuntimeAction::Verify {
+            target: require_single_arg("runtime verify", "identifier", rest)?,
+        },
         _ => {
             return Err(SimctlParseError::UnknownFlag {
                 subcommand: "runtime",
@@ -48,10 +68,11 @@ pub(crate) fn parse_runtime(args: &[String]) -> Result<SimctlCommand, SimctlPars
             });
         }
     };
-    Ok(SimctlCommand::Runtime { action })
+    Ok(SimctlCommand::Runtime { action }.json_to(target))
 }
 
-fn parse_runtime_list(args: &[String]) -> Result<RuntimeAction, SimctlParseError> {
+/// `--json` or not, for the lists.
+fn parse_list_options(subcommand: &'static str, args: &[String]) -> Result<bool, SimctlParseError> {
     let mut json = false;
     for tok in args {
         match tok.as_str() {
@@ -60,13 +81,13 @@ fn parse_runtime_list(args: &[String]) -> Result<RuntimeAction, SimctlParseError
             "-v" | "available" => {}
             _ => {
                 return Err(SimctlParseError::UnknownFlag {
-                    subcommand: "runtime list",
+                    subcommand,
                     flag: tok.clone(),
                 });
             }
         }
     }
-    Ok(RuntimeAction::List { json })
+    Ok(json)
 }
 
 fn parse_runtime_add(args: &[String]) -> Result<RuntimeAction, SimctlParseError> {
@@ -165,25 +186,41 @@ fn take_opt_path(
 }
 
 fn parse_runtime_delete(args: &[String]) -> Result<RuntimeAction, SimctlParseError> {
-    let mut target = None;
+    let unknown = |flag: &String| SimctlParseError::UnknownFlag {
+        subcommand: "runtime delete",
+        flag: flag.clone(),
+    };
+    let mut choice = None;
     let mut dry_run = false;
-    for arg in args {
-        if arg == "-n" || arg == "--dry-run" {
-            dry_run = true;
-        } else if arg.starts_with('-') || target.is_some() {
-            return Err(SimctlParseError::UnknownFlag {
-                subcommand: "runtime delete",
-                flag: arg.clone(),
-            });
-        } else {
-            target = Some(arg.clone());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let chosen = match arg.as_str() {
+            "-n" | "--dry-run" => {
+                dry_run = true;
+                continue;
+            }
+            // The image from Apple is never deleted with the runtime that was made from it.
+            "-k" | "--keep-asset" => continue,
+            "-d" | "--notUsedSinceDays" => {
+                let days = iter.next().ok_or(SimctlParseError::MissingArg {
+                    subcommand: "runtime delete",
+                    arg: "days",
+                })?;
+                RuntimeChoice::UnusedForDays(days.parse().map_err(|_| unknown(days))?)
+            }
+            "all" => RuntimeChoice::All,
+            option if option.starts_with('-') => return Err(unknown(arg)),
+            name => RuntimeChoice::Named(name.to_owned()),
+        };
+        if choice.replace(chosen).is_some() {
+            return Err(unknown(arg));
         }
     }
-    let target = target.ok_or(SimctlParseError::MissingArg {
+    let choice = choice.ok_or(SimctlParseError::MissingArg {
         subcommand: "runtime delete",
-        arg: "<runtime>",
+        arg: "identifier",
     })?;
-    Ok(RuntimeAction::Delete { target, dry_run })
+    Ok(RuntimeAction::Delete { choice, dry_run })
 }
 
 /// Execute a parsed [`RuntimeAction`].
@@ -207,7 +244,11 @@ pub(crate) fn exec_runtime(
             dyld_cache_dir.as_deref(),
             stream_stdio,
         ),
-        RuntimeAction::Delete { target, dry_run } => exec_runtime_delete(ctx, target, *dry_run),
+        RuntimeAction::Delete { choice, dry_run } => {
+            delete_runtimes(ctx, choice, *dry_run).unwrap_or_else(|refused| refused)
+        }
+        RuntimeAction::Verify { target } => verify(ctx, target).unwrap_or_else(|refused| refused),
+        RuntimeAction::Matches { json } => list_matches(ctx, *json),
     }
 }
 
@@ -406,37 +447,133 @@ fn exec_runtime_add(
     }
 }
 
-fn exec_runtime_delete(ctx: &SimctlContext, target: &str, dry_run: bool) -> SimctlOutcome {
+fn no_such_runtime(target: &str) -> String {
+    format!("No runtime disk images or bundles found matching '{target}'. Try 'runtime list'.")
+}
+
+fn delete_runtimes(
+    ctx: &SimctlContext,
+    choice: &RuntimeChoice,
+    dry_run: bool,
+) -> Result<SimctlOutcome, SimctlOutcome> {
+    const NOTHING: &str = "No matching images found to delete";
+    let failure = |err: String| SimctlOutcome::err(1, err);
+    let state = load_reconciled_state(ctx).map_err(failure)?;
+    let chosen: Vec<_> = match choice {
+        RuntimeChoice::All => state.runtimes.iter().collect(),
+        RuntimeChoice::Named(target) => {
+            let found = find_runtime_match(&state.runtimes, target);
+            vec![found.ok_or_else(|| {
+                SimctlOutcome::err(ENOENT, format!("{}\n{NOTHING}", no_such_runtime(target)))
+            })?]
+        }
+        RuntimeChoice::UnusedForDays(days) => {
+            let limit = now_epoch_secs().saturating_sub(days.saturating_mul(24 * 60 * 60));
+            let old = |runtime: &&DiscoveredRuntime| used_or_added(&state, runtime) < limit;
+            state.runtimes.iter().filter(old).collect()
+        }
+    };
+    if chosen.is_empty() {
+        return Err(SimctlOutcome::err(ENOENT, NOTHING));
+    }
+    // Look at all of them before the first one is gone.
+    for runtime in &chosen {
+        if let Some(dev) = active_device(&state, runtime) {
+            return Err(SimctlOutcome::err(
+                EXIT_INVALID_STATE,
+                format!(
+                    "Unable to delete runtime {} in use by active device {} ({})",
+                    runtime.runtime_identifier, dev.name, dev.udid
+                ),
+            ));
+        }
+    }
+    let mut out = String::new();
+    for runtime in chosen {
+        if dry_run {
+            let (id, dir) = (&runtime.runtime_identifier, runtime.prepared_dir.display());
+            push_fmt(&mut out, format_args!("Would delete {id} ({dir})\n"));
+        } else {
+            remove_prepared_runtime_tree(&runtime.prepared_dir, &ctx.paths.runtimes_dir)
+                .map_err(failure)?;
+        }
+    }
+    Ok(SimctlOutcome::ok_text(out))
+}
+
+/// When a simulator with this runtime last started, in seconds since 1970. Without one, when it was prepared.
+fn used_or_added(state: &LoadedState, runtime: &DiscoveredRuntime) -> u64 {
+    last_used_seconds(state, runtime).unwrap_or_else(|| {
+        let manifest = fs::metadata(runtime.prepared_dir.join("prepared-manifest.json"));
+        // Without a date it counts as new.
+        manifest.map_or(u64::MAX, |meta| meta.mtime().try_into().unwrap_or(u64::MAX))
+    })
+}
+
+/// Check that a prepared runtime still has its iOS. Apple's command checks a signature, which a folder doesn't have.
+fn verify(ctx: &SimctlContext, target: &str) -> Result<SimctlOutcome, SimctlOutcome> {
+    const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
+    let state = load_reconciled_state(ctx).map_err(|err| SimctlOutcome::err(1, err))?;
+    let runtime = find_runtime_match(&state.runtimes, target)
+        .ok_or_else(|| SimctlOutcome::err(ENOENT, no_such_runtime(target)))?;
+    let file = runtime.manifest.runtime_root.join(SYSTEM_VERSION);
+    let build = plist::Value::from_file(&file).ok().and_then(|value| {
+        let build = value.as_dictionary()?.get("ProductBuildVersion")?;
+        Some(build.as_string()?.to_owned())
+    });
+    if build.as_ref() == Some(&runtime.build_version) {
+        return Ok(SimctlOutcome::ok_text(String::new()));
+    }
+    let (name, wanted) = (&runtime.runtime_name, &runtime.build_version);
+    let found = build.unwrap_or_else(|| "none".to_owned());
+    Err(SimctlOutcome::err(
+        1,
+        format!(
+            "{name} is damaged: {} should name build {wanted}, found {found}. Delete it and add it again.",
+            file.display()
+        ),
+    ))
+}
+
+/// Which runtime an SDK of a version gets. There is no Xcode here whose SDK could be named too.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeMatch {
+    chosen_runtime_build: String,
+    default_build: String,
+    platform: &'static str,
+    sdk_version: String,
+}
+
+fn list_matches(ctx: &SimctlContext, json: bool) -> SimctlOutcome {
     let state = match load_reconciled_state(ctx) {
-        Ok(s) => s,
+        Ok(state) => state,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    let Some(matched) = find_runtime_match(&state.runtimes, target) else {
-        let folder = ctx.paths.runtimes_dir.display();
-        return SimctlOutcome::err(
-            ENOENT,
-            format!(
-                "No runtime disk images or bundles found matching '{target}' in {folder}. Try 'runtime list'.\nNo matching images found to delete"
-            ),
+    let matches: BTreeMap<_, _> = state
+        .runtimes
+        .iter()
+        .map(|runtime| {
+            let found = RuntimeMatch {
+                chosen_runtime_build: runtime.build_version.clone(),
+                default_build: runtime.build_version.clone(),
+                platform: "com.apple.platform.iphoneos",
+                sdk_version: runtime.version.clone(),
+            };
+            (format!("iphoneos{}", runtime.version), found)
+        })
+        .collect();
+    if json {
+        return json_outcome(&matches);
+    }
+    let mut out = String::new();
+    for (sdk, found) in &matches {
+        push_fmt(
+            &mut out,
+            format_args!("{sdk}: {}\n", found.chosen_runtime_build),
         );
-    };
-    if let Some(dev) = active_device(&state, matched) {
-        return SimctlOutcome::err(
-            EXIT_INVALID_STATE,
-            format!(
-                "Unable to delete runtime {} in use by active device {} ({})",
-                matched.runtime_identifier, dev.name, dev.udid
-            ),
-        );
     }
-    if dry_run {
-        let (id, dir) = (&matched.runtime_identifier, matched.prepared_dir.display());
-        return SimctlOutcome::ok_text(format!("Would delete {id} ({dir})\n"));
-    }
-    if let Err(err) = remove_prepared_runtime_tree(&matched.prepared_dir, &ctx.paths.runtimes_dir) {
-        return SimctlOutcome::err(1, err);
-    }
-    SimctlOutcome::ok_text(String::new())
+    SimctlOutcome::ok_text(out)
 }
 
 fn active_device<'a>(
@@ -662,7 +799,7 @@ mod tests {
             parse_simctl_args(&vecs(&["runtime", "delete", "26.5", "-n"])).unwrap(),
             SimctlCommand::Runtime {
                 action: RuntimeAction::Delete {
-                    target: "26.5".to_owned(),
+                    choice: RuntimeChoice::Named("26.5".to_owned()),
                     dry_run: true,
                 }
             }
@@ -810,8 +947,91 @@ mod tests {
         );
         let by_uuid = run(&["runtime", "delete", "--dry-run", uuid]);
         assert_eq!(by_uuid.stdout, planned.stdout);
+        assert_eq!(
+            run(&["runtime", "delete", "all", "-k", "-n"]).stdout,
+            planned.stdout
+        );
+
+        // It was prepared a moment ago, so it is not old.
+        let old = run(&["runtime", "delete", "-n", "--notUsedSinceDays", "1"]);
+        assert_eq!(
+            (old.exit_code, old.stderr.as_str()),
+            (2, "No matching images found to delete\n")
+        );
+        let missing = "No runtime disk images or bundles found matching 'x'. Try 'runtime list'.\n";
+        let unknown = run(&["runtime", "verify", "x"]);
+        assert_eq!((unknown.exit_code, unknown.stderr.as_str()), (2, missing));
+        let unknown = run(&["runtime", "delete", "x"]);
+        assert_eq!(unknown.stderr, format!("{missing}{}", old.stderr));
+
+        // The runtime of this test has no iOS in it.
+        let damaged = run(&["runtime", "verify", uuid]);
+        assert_eq!(damaged.exit_code, 1);
+        assert!(damaged.stderr.contains("found none"), "{}", damaged.stderr);
+        let services = ctx
+            .paths
+            .runtimes_dir
+            .join("ios/26.5/RuntimeRoot/System/Library/CoreServices");
+        fs::create_dir_all(&services).unwrap();
+        let version = plist::Value::Dictionary(
+            [(
+                "ProductBuildVersion".to_owned(),
+                plist::Value::String("23F77".to_owned()),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        version
+            .to_file_xml(services.join("SystemVersion.plist"))
+            .unwrap();
+        let whole = run(&["runtime", "verify", uuid]);
+        assert_eq!(whole, SimctlOutcome::ok_text(String::new()));
+
+        // The JSON goes to a file, and nothing to standard output.
+        let file = root.join("match.json");
+        let option = format!("--json-output={}", file.display());
+        let matches = run(&["runtime", "match", "list", &option]);
+        assert_eq!(matches, SimctlOutcome::ok_text(String::new()));
+        let matches: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(matches["iphoneos26.5"]["chosenRuntimeBuild"], "23F77");
         assert!(ctx.paths.runtimes_dir.join("ios/26.5").exists());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_runtime_is_deleted_by_one_choice_only() {
+        let refused = |args: &[&str]| {
+            let args = [&["runtime"], args].concat();
+            parse_simctl_args(&vecs(&args))
+                .unwrap_err()
+                .outcome()
+                .exit_code
+        };
+        for args in [
+            &["delete"][..],
+            &["delete", "-n"],
+            &["delete", "a", "b"],
+            &["delete", "all", "-d", "3"],
+            &["delete", "-d"],
+            &["delete", "-d", "soon"],
+            &["delete", "-d", "-1"],
+            &["delete", "a", "--json-output=/tmp/x"],
+            &["verify"],
+            &["match"],
+            &["match", "set"],
+        ] {
+            assert_eq!(refused(args), 117, "{args:?}");
+        }
+        assert_eq!(
+            parse_simctl_args(&vecs(&["runtime", "delete", "-d", "30", "--keep-asset"])).unwrap(),
+            SimctlCommand::Runtime {
+                action: RuntimeAction::Delete {
+                    choice: RuntimeChoice::UnusedForDays(30),
+                    dry_run: false,
+                }
+            }
+        );
     }
 
     #[test]

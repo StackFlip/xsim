@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::command_table::{find_by_cli, render_command_help, render_simctl_help};
+use crate::command_table::{command_help, render_simctl_help};
 use crate::execute::SimctlOutcome;
 use crate::ns_error::NsError;
 use crate::{EXIT_INVALID_DEVICE, EXIT_USAGE};
@@ -32,6 +32,8 @@ pub enum SimctlParseError {
     MissingSet(String),
     /// A number outside of its range. The simulator refuses it on a Mac.
     OutOfRange(String),
+    /// A value that the tool itself refuses, with exit code 1 and only this message.
+    WrongValue(String),
     /// A valid option of Apple's tool that xsim doesn't have.
     Unsupported(&'static str),
 }
@@ -55,7 +57,7 @@ impl fmt::Display for SimctlParseError {
             }
             Self::MissingDevice => write!(f, "Missing device"),
             Self::MissingSet(path) => write!(f, "Provided set path does not exist: {path}"),
-            Self::OutOfRange(message) => f.write_str(message),
+            Self::OutOfRange(message) | Self::WrongValue(message) => f.write_str(message),
             Self::Unsupported(option) => write!(f, "{option} is not supported"),
         }
     }
@@ -82,7 +84,9 @@ impl SimctlParseError {
                 message,
                 "Invalid argument",
             ),
-            Self::MissingSet(_) | Self::Unsupported(_) => SimctlOutcome::err(1, self.to_string()),
+            Self::MissingSet(_) | Self::Unsupported(_) | Self::WrongValue(_) => {
+                SimctlOutcome::err(1, self.to_string())
+            }
         }
     }
 }
@@ -103,7 +107,7 @@ pub(crate) fn wrong_usage(subcommand: &str, reason: &str) -> SimctlOutcome {
     let help = if verb == "help" {
         "Usage: simctl help <subcommand>\n".to_owned()
     } else {
-        find_by_cli(verb).map_or_else(String::new, render_command_help)
+        command_help(verb).unwrap_or_default()
     };
     SimctlOutcome::err(EXIT_USAGE, format!("{reason}\n{help}"))
 }

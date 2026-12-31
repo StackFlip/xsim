@@ -54,6 +54,37 @@ fn valid_model(bundle: &Path) -> Option<String> {
     (complete && !model.is_empty()).then(|| model.to_owned())
 }
 
+/// The built-in screen of a device type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Screen {
+    /// In pixels, like the height.
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) scale: u64,
+    pub(crate) dpi: u64,
+}
+
+/// The screen of the device type `identifier`, from its description.
+pub(crate) fn screen(rt: &DiscoveredRuntime, identifier: &str) -> Option<Screen> {
+    let types = installed(rt);
+    let found = types.iter().find(|entry| entry.identifier == identifier)?;
+    let path = Path::new(&found.bundle_path).join("Contents/Resources/profile.plist");
+    let profile = plist::Value::from_file(path).ok()?.into_dictionary()?;
+    let number = |key: &str| {
+        let value = profile.get(key)?;
+        // Every real number here is a whole one, such as a scale of 3.0.
+        value
+            .as_unsigned_integer()
+            .or_else(|| format!("{:.0}", value.as_real()?).parse().ok())
+    };
+    Some(Screen {
+        width: number("mainScreenWidth")?,
+        height: number("mainScreenHeight")?,
+        scale: number("mainScreenScale")?,
+        dpi: number("mainScreenWidthDPI").unwrap_or_default(),
+    })
+}
+
 /// One device type that every iOS from version `first` on supports.
 fn entry(
     rt: &DiscoveredRuntime,

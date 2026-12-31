@@ -9,6 +9,7 @@ pub mod command_table;
 pub mod control;
 mod dates;
 pub(crate) mod dev_ops;
+pub mod device_cmds;
 mod device_types;
 pub mod diagnose;
 mod disk_usage;
@@ -19,7 +20,9 @@ pub mod gdb_stub;
 mod icon_cache;
 mod install_archive;
 mod io_cmd;
+mod io_ports;
 pub mod ipa;
+pub mod json_target;
 pub mod launch;
 mod memory_kills;
 pub mod net_mock;
@@ -30,6 +33,7 @@ mod parse_error;
 mod pbsync;
 pub mod preset;
 pub mod profiler;
+mod routes;
 pub mod runtime_cmd;
 pub(crate) mod safe_path;
 pub mod screen_mask;
@@ -89,7 +93,7 @@ pub enum ListFilter {
 pub enum DeleteTarget {
     Unavailable,
     All,
-    Device(String),
+    Devices(Vec<String>),
 }
 
 /// Erase selector accepted by `simctl erase`.
@@ -119,6 +123,16 @@ pub enum TemplateAction {
     Delete { target: String },
 }
 
+/// The runtimes that `simctl runtime delete` deletes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeChoice {
+    All,
+    /// A UUID, identifier, version or build.
+    Named(String),
+    /// Those that no simulator used for this many days.
+    UnusedForDays(u64),
+}
+
 /// Operation requested under `simctl runtime`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeAction {
@@ -132,8 +146,16 @@ pub enum RuntimeAction {
         dyld_cache_dir: Option<PathBuf>,
     },
     Delete {
-        target: String,
+        choice: RuntimeChoice,
         dry_run: bool,
+    },
+    /// `runtime verify <id>`
+    Verify {
+        target: String,
+    },
+    /// `runtime match list`: which runtime an SDK version gets.
+    Matches {
+        json: bool,
     },
 }
 
@@ -292,8 +314,15 @@ pub enum SimctlCommand {
     AppInfo { device: String, bundle_id: String },
     /// `simctl getenv <device> <variable name>`
     GetEnv { device: String, variable: String },
+    /// `upgrade`, `notify_post`, `icloud_sync`, `install_app_data`, `logverbose`, `darwinup` and `monitor`
+    Device(device_cmds::DeviceCommand),
     /// `simctl help [subcommand]`
     Help { subcommand: Option<String> },
+    /// A list with `--json-output` or `--json-fd`
+    JsonTo {
+        target: json_target::JsonTarget,
+        command: Box<SimctlCommand>,
+    },
     /// `simctl --version`
     Version,
     /// `simctl xctest <parse|shard|coverage|merge-lcov|report|run> ...`
@@ -310,6 +339,19 @@ pub enum SimctlCommand {
     Net { action: net_mock::NetAction },
     /// `simctl debugserver <probe|lldb-config|serve> ...`
     DebugServer { action: gdb_stub::DebugServerAction },
+}
+
+impl SimctlCommand {
+    /// Send the JSON of a list to `target`, if there is one.
+    fn json_to(self, target: Option<json_target::JsonTarget>) -> Self {
+        match target {
+            Some(target) => Self::JsonTo {
+                target,
+                command: Box::new(self),
+            },
+            None => self,
+        }
+    }
 }
 
 /// Return `true` when `args` (after `--engine ... simctl`) consumes `stdin`.
@@ -351,6 +393,8 @@ pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
         cmd,
         SimctlCommand::Boot { .. }
             | SimctlCommand::Spawn { .. }
+            | SimctlCommand::JsonTo { .. }
+            | SimctlCommand::Device(device_cmds::DeviceCommand::Monitor)
             | SimctlCommand::Runtime {
                 action: RuntimeAction::Add { .. },
             }
@@ -372,6 +416,8 @@ pub fn simctl_command_streams_stdio(args: &[String]) -> bool {
 /// Capture action supported under `simctl io`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoAction {
+    /// List the screen, input and sound.
+    Enumerate,
     Screenshot {
         output_path: PathBuf,
         /// `None` leaves the choice to the name of the file.
@@ -559,16 +605,17 @@ pub fn parse_simctl_args(args: &[String]) -> Result<SimctlCommand, SimctlParseEr
         "profile" => profiler::parse_profile(rest),
         "net" => net_mock::parse_net(rest),
         "debugserver" => gdb_stub::parse_debugserver(rest),
-        _ => Err(SimctlParseError::UnknownSubcommand(sub.clone())),
+        other => device_cmds::parse(other, rest),
     }
 }
 
 fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
+    let (target, args) = json_target::take("list", args)?;
     let mut filter = None;
     let mut search = None;
     let mut available_only = false;
     let mut json = false;
-    for tok in args {
+    for tok in &args {
         let section = match tok.as_str() {
             "devices" => Some(ListFilter::Devices),
             "devicetypes" | "deviceTypes" => Some(ListFilter::DeviceTypes),
@@ -593,12 +640,20 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
             }
         }
     }
-    Ok(SimctlCommand::List {
+    // A search needs a section.
+    if let (None, Some(flag)) = (filter, search.clone()) {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand: "list",
+            flag,
+        });
+    }
+    let list = SimctlCommand::List {
         filter: filter.unwrap_or_default(),
         search,
         available_only,
         json,
-    })
+    };
+    Ok(list.json_to(target))
 }
 
 fn parse_create(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
@@ -690,36 +745,50 @@ fn parse_template(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
 }
 
 fn parse_delete(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
-    let raw = parse_single_device("delete", args)?;
-    let target = match raw.as_str() {
-        "unavailable" => DeleteTarget::Unavailable,
-        "all" => DeleteTarget::All,
-        _ => DeleteTarget::Device(raw),
+    let target = match args {
+        [only] if only == "unavailable" => DeleteTarget::Unavailable,
+        [only] if only == "all" => DeleteTarget::All,
+        devices => DeleteTarget::Devices(some_devices("delete", devices)?),
     };
     Ok(SimctlCommand::Delete { target })
 }
 
 fn parse_erase(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let target = match args {
-        [] => {
-            return Err(SimctlParseError::MissingArg {
-                subcommand: "erase",
-                arg: "device",
-            });
-        }
         [only] if only == "all" => EraseTarget::All,
-        devices => {
-            // "all" next to a device would be a misunderstanding that costs data.
-            if let Some(bad) = devices.iter().find(|d| d.starts_with('-') || *d == "all") {
-                return Err(SimctlParseError::UnknownFlag {
-                    subcommand: "erase",
-                    flag: bad.clone(),
-                });
-            }
-            EraseTarget::Devices(devices.to_vec())
-        }
+        devices => EraseTarget::Devices(some_devices("erase", devices)?),
     };
     Ok(SimctlCommand::Erase { target })
+}
+
+/// One or more devices for a command that costs data.
+fn some_devices(
+    subcommand: &'static str,
+    args: &[String],
+) -> Result<Vec<String>, SimctlParseError> {
+    if args.is_empty() {
+        return Err(SimctlParseError::MissingArg {
+            subcommand,
+            arg: "device",
+        });
+    }
+    if let Some(name) = args.iter().find(|arg| arg.starts_with('-')) {
+        return Err(SimctlParseError::NoSuchDevice {
+            subcommand,
+            name: name.clone(),
+        });
+    }
+    // "all" next to a device would be a misunderstanding that costs data.
+    let is_word =
+        |arg: &&String| *arg == "all" || (subcommand == "delete" && *arg == "unavailable");
+    let word = args.iter().find(is_word);
+    if let Some(flag) = word {
+        return Err(SimctlParseError::UnknownFlag {
+            subcommand,
+            flag: flag.clone(),
+        });
+    }
+    Ok(args.to_vec())
 }
 
 fn parse_device_with_flag(
@@ -932,6 +1001,15 @@ fn parse_io(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         });
     };
     let action = match verb.as_str() {
+        "enumerate" => match tail.first() {
+            None => IoAction::Enumerate,
+            Some(extra) => {
+                return Err(SimctlParseError::UnknownFlag {
+                    subcommand: "io",
+                    flag: extra.clone(),
+                });
+            }
+        },
         "screenshot" => capture::parse_screenshot(tail)?,
         "recordVideo" => capture::parse_record_video(tail)?,
         _ => {
@@ -1029,15 +1107,21 @@ mod tests {
             expected(ListFilter::Devices, Some("booted"))
         );
         assert_eq!(
-            list(&["-v", "-e", "iPhone 17", "--json"]),
-            expected(ListFilter::All, Some("iPhone 17"))
+            list(&["-v", "-e", "devicetypes", "iPhone 17", "--json"]),
+            expected(ListFilter::DeviceTypes, Some("iPhone 17"))
         );
         // The section comes first, so a second one is a search term.
         assert_eq!(
             list(&["runtimes", "devices", "-j"]),
             expected(ListFilter::Runtimes, Some("devices"))
         );
-        for bad in [&["devices", "a", "b"][..], &["--jsn"], &["devices", ""]] {
+        for bad in [
+            &["devices", "a", "b"][..],
+            &["--jsn"],
+            &["devices", ""],
+            // A term without a section, as a wrong word would be.
+            &["iPhone 17"],
+        ] {
             assert!(list(bad).is_err(), "{bad:?}");
         }
     }

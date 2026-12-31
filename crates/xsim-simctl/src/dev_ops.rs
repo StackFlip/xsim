@@ -763,6 +763,7 @@ pub(crate) fn exec_location(
     action: &LocationAction,
 ) -> SimctlOutcome {
     let started;
+    let mut notes = String::new();
     let action = if let LocationAction::StartFromStdin {
         interval_secs,
         speed_mps,
@@ -773,6 +774,7 @@ pub(crate) fn exec_location(
             Ok(waypoints) => waypoints,
             Err(err) => return SimctlOutcome::err(EXIT_USAGE, format!("simctl location: {err}")),
         };
+        notes = format!("Parsed {} waypoints\n", waypoints.len());
         started = LocationAction::Start {
             waypoints,
             interval_secs: interval_secs.clone(),
@@ -780,12 +782,28 @@ pub(crate) fn exec_location(
             distance_m: distance_m.clone(),
         };
         &started
+    } else if let LocationAction::Run(name) = action {
+        let Some(route) = crate::routes::find(name) else {
+            return SimctlOutcome::err(1, format!("Unknown location scenario: {name}"));
+        };
+        started = route;
+        &started
     } else {
         action
     };
-    with_booted_session(ctx, selector, |session| {
+    if *action == LocationAction::List {
+        return match resolve_device_and_session(ctx, selector) {
+            Ok(_) => SimctlOutcome::ok_text(crate::routes::table()),
+            Err((code, err)) => SimctlOutcome::err(code, err),
+        };
+    }
+    let outcome = with_booted_session(ctx, selector, |session| {
         exec_location_resolved(session, action)
-    })
+    });
+    SimctlOutcome {
+        stderr: notes + &outcome.stderr,
+        ..outcome
+    }
 }
 
 /// Read one waypoint per line.
@@ -810,7 +828,7 @@ pub(crate) fn exec_location_resolved(
 ) -> SimctlOutcome {
     let args = match action {
         LocationAction::Clear => vec!["location-clear".to_owned()],
-        LocationAction::StartFromStdin { .. } => {
+        LocationAction::StartFromStdin { .. } | LocationAction::Run(_) | LocationAction::List => {
             return SimctlOutcome::err(EXIT_USAGE, "simctl location: the waypoints were not read");
         }
         LocationAction::Set { lat, lon } => {
