@@ -17,6 +17,7 @@
 #import <notify.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <poll.h>
 #import <signal.h>
 #import <spawn.h>
 #import <stdint.h>
@@ -26,6 +27,7 @@
 #import <strings.h>
 #import <sys/stat.h>
 #import <sys/time.h>
+#import <sys/wait.h>
 #import <unistd.h>
 
 extern char **environ;
@@ -795,6 +797,81 @@ static NSURL *canonicalize_settings_url(NSURL *url) {
     return [NSURL URLWithString:nav] ?: url;
 }
 
+// `simctl openurl` ends on a Mac while iOS still asks "Open in ...?", and the question stays until someone answers it.
+static const int OPEN_ANSWER_MS = 3000;
+static const int OPEN_ASK_MS = 60000;
+
+/// Ask iOS to open a link in an app, and stay until it has an answer. Only failures of the start are repeated: after
+/// "Cancel", another request would open the link all the same.
+static int cmd_openurl_wait(const char *raw_url) {
+    setsid(); // The session of `simctl openurl` ends before this process, and so does the reader of its output.
+    signal(SIGPIPE, SIG_IGN);
+    NSString *text = [NSString stringWithUTF8String:raw_url];
+    NSURL *url = text ? [NSURL URLWithString:text] : nil;
+    if (!url || !load_fw("/System/Library/Frameworks/CoreServices.framework/CoreServices")) {
+        return 2;
+    }
+    id ws = get_default_workspace();
+    if (!ws) {
+        return 2;
+    }
+    open_deadline = DISPATCH_TIME_FOREVER;
+    fprintf(stderr, "openurl: asking iOS\n");
+    const int maxAttempts = 3;
+    for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
+        OpenResult result = open_workspace_configured(ws, url);
+        if (result == OpenSucceeded) {
+            return 0;
+        }
+        if (result == OpenFailed) {
+            return 1;
+        }
+        usleep(1500000);
+    }
+    return 1;
+}
+
+/// Open a link in an app. When iOS has not answered soon after the request, it asks the user, and that counts as done.
+static int open_app_link(const char *raw_url) {
+    char path[PATH_MAX];
+    uint32_t size = sizeof(path);
+    int ends[2];
+    if (_NSGetExecutablePath(path, &size) != 0 || pipe(ends) != 0) {
+        return 1;
+    }
+    const char *args[] = {path, "openurl-wait", raw_url, NULL};
+    posix_spawn_file_actions_t files;
+    posix_spawn_file_actions_init(&files);
+    posix_spawn_file_actions_adddup2(&files, ends[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&files, ends[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&files, ends[0]);
+    pid_t child = 0;
+    int error = posix_spawn(&child, path, &files, NULL, (char *const *)args, environ);
+    posix_spawn_file_actions_destroy(&files);
+    close(ends[1]);
+    if (error != 0) {
+        close(ends[0]);
+        fprintf(stderr, "openurl: %s\n", strerror(error));
+        return 1;
+    }
+    struct pollfd output = {.fd = ends[0], .events = POLLIN};
+    int patience = OPEN_ASK_MS;
+    int code = 0;
+    while (poll(&output, 1, patience) > 0) {
+        char buffer[4096];
+        ssize_t count = read(ends[0], buffer, sizeof(buffer));
+        if (count <= 0) {
+            int status = 0;
+            code = waitpid(child, &status, 0) == child && WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+            break;
+        }
+        fwrite(buffer, 1, (size_t)count, stderr);
+        patience = OPEN_ANSWER_MS;
+    }
+    close(ends[0]);
+    return code;
+}
+
 static int cmd_openurl(const char *raw_url) {
     if (!raw_url || raw_url[0] == '\0') {
         fprintf(stderr, "openurl requires a non-empty URL\n");
@@ -812,6 +889,9 @@ static int cmd_openurl(const char *raw_url) {
         || [scheme isEqualToString:@"app-settings"]
         || [scheme isEqualToString:@"settings-navigation"];
     BOOL web = [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
+    if (!settings && !web) {
+        return open_app_link(raw_url);
+    }
     NSURL *primaryUrl = settings ? canonicalize_settings_url(url) : url;
     NSURL *fallbackUrl = (settings && ![primaryUrl.absoluteString isEqualToString:url.absoluteString])
         ? ([scheme isEqualToString:@"app-settings"]
@@ -822,9 +902,6 @@ static int cmd_openurl(const char *raw_url) {
         return 2;
     }
     begin_open();
-    if (!settings && !web) {
-        return open_url_via_workspace(url, NO) == OpenSucceeded ? 0 : 1;
-    }
     BOOL hasFrontBoard = load_fw("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices");
     Class sysCls = hasFrontBoard ? objc_getClass("FBSSystemService") : Nil;
     id sysSvc = sysCls ? ((id(*)(Class, SEL))objc_msgSend)(sysCls, sel_registerName("sharedService")) : nil;
@@ -2565,6 +2642,9 @@ static int dispatch_controls(const char *sub, int argc, const char *argv[]) {
     }
     if (strcmp(sub, "push") == 0 && argc >= 4) {
         return cmd_push(argv[2], argv[3]);
+    }
+    if (strcmp(sub, "openurl-wait") == 0 && argc >= 3) {
+        return cmd_openurl_wait(argv[2]);
     }
     if (strcmp(sub, "push-wake") == 0 && argc >= 4) {
         return cmd_push_wake(argv[2], argv[3]);

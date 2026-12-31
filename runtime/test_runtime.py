@@ -1969,6 +1969,20 @@ class RuntimeUnitTests(unittest.TestCase):
         self.assertIn("!is_in_front(bid) && !wakes_for_push(bid)", deliver)
         self.assertNotIn("waitpid(", deliver)
 
+    def test_appctl_leaves_the_question_about_a_link_open(self) -> None:
+        # iOS asks "Open in ...?" for a link that nobody allowed yet, and `simctl openurl` ends on a Mac without the
+        # answer. A second process waits for it. After "Cancel" nothing may ask again or open the link another way.
+        source = (RUNTIME_DIR / "xsim_appctl.m").read_text()
+        wait = source.split("static int cmd_openurl_wait(", 1)[1].split("\n}\n", 1)[0]
+        steps = ("setsid()", "SIG_IGN", "DISPATCH_TIME_FOREVER", "asking iOS", "open_workspace_configured(")
+        places = [wait.index(step) for step in steps]
+        self.assertEqual(places, sorted(places))
+        self.assertIn("if (result == OpenFailed) {\n            return 1;", wait)
+        for other in ("open_url_via_workspace(", "open_workspace_options(", "open_url_with_frontboard("):
+            self.assertNotIn(other, wait)
+        opened = source.split("static int cmd_openurl(", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(opened.index("return open_app_link(raw_url);"), opened.index("open_url_via_workspace("))
+
     def test_appctl_waits_for_a_slow_app_and_replaces_only_an_exited_one(self) -> None:
         # A slow machine can take a minute to start an app. Terminating it after a timeout restarts the slow work,
         # so every request shares one long budget and a timeout never ends the app.
