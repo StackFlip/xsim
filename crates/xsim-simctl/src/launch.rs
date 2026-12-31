@@ -48,7 +48,7 @@ pub struct LaunchOptions {
     pub stderr: Option<PathBuf>,
     /// End a running copy of the app first.
     pub terminate_running: bool,
-    /// Start the app suspended (`-w`).
+    /// Start the app suspended.
     pub wait_for_debugger: bool,
     /// Requested slice of the app.
     pub arch: Option<String>,
@@ -70,7 +70,14 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<SimctlCommand, SimctlParse
                 "--console" => options.console = Some(Console::Pipes),
                 "--console-pty" => options.console = Some(Console::Terminal),
                 "--terminate-running-process" => options.terminate_running = true,
-                "-w" | "--wait-for-debugger" => options.wait_for_debugger = true,
+                "--wait-for-debugger" => options.wait_for_debugger = true,
+                // Apple's help names it, but its `simctl` answers with that help (Xcode 26.6).
+                "-w" => {
+                    return Err(SimctlParseError::UnknownFlag {
+                        subcommand: "launch",
+                        flag: flag.clone(),
+                    });
+                }
                 _ => {
                     return Err(SimctlParseError::NoSuchDevice {
                         subcommand: "launch",
@@ -537,7 +544,15 @@ mod tests {
                 })
             );
         }
-        for (args, arg) in [(&["-w"][..], "device"), (&["-w", "booted"], "bundle-id")] {
+        assert_eq!(
+            parse(&["--terminate-running-process", "-w", "booted", "app"]),
+            Err(SimctlParseError::UnknownFlag {
+                subcommand: "launch",
+                flag: "-w".to_owned()
+            })
+        );
+        let wait = "--wait-for-debugger";
+        for (args, arg) in [(&[wait][..], "device"), (&[wait, "booted"], "bundle-id")] {
             assert_eq!(
                 parse(args),
                 Err(SimctlParseError::MissingArg {

@@ -1262,7 +1262,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_launch",
         category: "apps",
         summary: "Launch an installed app by bundle identifier",
-        usage: "launch [--console|--console-pty] [--stdout=<path>] [--stderr=<path>] [--terminate-running-process] [--arch=<arch>] <device> <bundle identifier> [args...]",
+        usage: "launch [--wait-for-debugger] [--console|--console-pty] [--stdout=<path>] [--stderr=<path>] [--terminate-running-process] [--arch=<arch>] <device> <bundle identifier> [args...]",
         fixed_prefix: &["launch"],
         fixed_suffix: &[],
         is_primary_cli: true,
