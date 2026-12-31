@@ -897,10 +897,14 @@ fn parse_pair_args(
 fn parse_spawn(mut args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let mut arch = None;
     let mut wait_for_debugger = false;
-    // `-s` (without a booted device) is not supported.
     while let Some((flag, tail)) = args.split_first().filter(|(flag, _)| flag.starts_with('-')) {
         if matches!(flag.as_str(), "-w" | "--wait-for-debugger") {
             (wait_for_debugger, args) = (true, tail);
+            continue;
+        }
+        // Lets a Mac use a stopped device as well. Ours has to be booted all the same.
+        if matches!(flag.as_str(), "-s" | "--standalone") {
+            args = tail;
             continue;
         }
         (arch, args) = match (flag.split_once('='), tail.split_first()) {
@@ -1055,6 +1059,8 @@ mod tests {
             (&["-a", "arm64"][..], Some("arm64"), false),
             (&["--arch=arm64", "-w"], Some("arm64"), true),
             (&["--wait-for-debugger"], None, true),
+            (&["-s"], None, false),
+            (&["--standalone", "-a", "arm64"], Some("arm64"), false),
             (&[], None, false),
         ] {
             let args = [&["spawn"], flags, &["booted", "ls", "-a", "/"]].concat();
@@ -1067,13 +1073,7 @@ mod tests {
             };
             assert_eq!(parse_simctl_args(&vecs(&args)), Ok(expected), "{flags:?}");
         }
-        for bad in [
-            &["-a"][..],
-            &["--arch="],
-            &["--arch", "arm64"],
-            &["-s"],
-            &["--standalone"],
-        ] {
+        for bad in [&["-a"][..], &["--arch="], &["--arch", "arm64"]] {
             let args = [&["spawn"], bad, &["booted", "ls"]].concat();
             let parsed = parse_simctl_args(&vecs(&args));
             // Only "-a booted ls" is complete, and names a type that no simulator has.

@@ -462,12 +462,12 @@ struct Seen {
     state: &'static str,
 }
 
-/// Print every simulator, then each change, until Ctrl-C.
+/// Print every booted simulator, then each change, until Ctrl-C.
 fn monitor(ctx: &SimctlContext) -> Result<SimctlOutcome, String> {
     let ended = Arc::new(AtomicBool::new(false));
     crate::capture::watch_signals(&ended)
         .map_err(|err| format!("cannot watch for Ctrl-C: {err}"))?;
-    let mut known = BTreeMap::new();
+    let mut known = not_booted_ones(seen(&load_reconciled_state(ctx)?));
     while !ended.load(Ordering::Relaxed) {
         let current = seen(&load_reconciled_state(ctx)?);
         let text = changes(&known, &current);
@@ -509,6 +509,12 @@ fn seen(state: &LoadedState) -> BTreeMap<String, Seen> {
             (device.udid.clone(), seen)
         })
         .collect()
+}
+
+/// What `monitor` says nothing about at its start.
+fn not_booted_ones(mut all: BTreeMap<String, Seen>) -> BTreeMap<String, Seen> {
+    all.retain(|_, one| one.state != "Booted");
+    all
 }
 
 fn changes(before: &BTreeMap<String, Seen>, after: &BTreeMap<String, Seen>) -> String {
@@ -693,6 +699,8 @@ mod tests {
             changes(&BTreeMap::new(), &set(&[("A", phone("One", "Shutdown"))])),
             "{\n    device = \"One (A, iOS 26.5, Shutdown)\";\n    notification = \"device_added\";\n}\n"
         );
+        let at_start = changes(&not_booted_ones(first.clone()), &first);
+        assert!(at_start.contains("Two") && !at_start.contains("One"));
         assert_eq!(changes(&first, &first), "");
         let text = changes(&first, &set(&[("A", phone("Uno", "Booted"))]));
         let lines = |key: &str| text.lines().filter(|line| line.contains(key)).count();
