@@ -15,11 +15,11 @@ pub(crate) fn enumerate(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
     };
     let identifier = &device.device_type_identifier;
     let runtime = find_device_runtime(&runtimes, &device).and_then(|rt| select(rt, identifier));
-    let found = runtime.and_then(|rt| Some((screen(&rt, identifier)?, rt.device_type_name)));
-    let Some((screen, name)) = found else {
+    let found = runtime.and_then(|rt| screen(&rt, identifier));
+    let Some(screen) = found else {
         return SimctlOutcome::err(1, "The description of the device type is not complete.");
     };
-    let centihertz = crate::session::refresh_centihz(&ctx.env_vars, &name);
+    let centihertz = crate::session::refresh_centihz(&ctx.env_vars);
     SimctlOutcome::ok_text(describe(&device.udid, &screen, centihertz))
 }
 

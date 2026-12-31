@@ -26,8 +26,8 @@ Darling also pins `libxpc` as a submodule.
 
 On Linux, [xsim-viewer](../crates/xsim-viewer/src/) uses `winit` and `ash` for the
 desktop viewport. [xsim-serve](../crates/xsim-serve/src/http.rs) offers H.264
-and MJPEG. The display defaults to the rate of the real device on hardware (60 or 120 Hz)
-and to 60 Hz on Lavapipe.
+and MJPEG. The display runs at 60 Hz on every device, as in Apple's simulator, unless
+`XSIM_REFRESH_CENTIHZ` asks for another rate.
 The stream target defaults to 60 FPS independently. See the
 [video settings](configuration.md#h264-selection-and-pacing) for encoder
 selection and per-stream rate controls.
