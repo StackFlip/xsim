@@ -21,19 +21,6 @@ const IPHONES: &[(&str, [u8; 3])] = &[
     ("iPhone SE (3rd generation)", [15, 4, 0]),
 ];
 
-/// The iPhones whose screen Apple describes as `ProMotion`: up to 120 Hz instead of 60.
-const PROMOTION: &[&str] = &[
-    "iPhone 16 Pro",
-    "iPhone 16 Pro Max",
-    "iPhone 17",
-    "iPhone 17 Pro",
-];
-
-/// Whether this is an iPhone whose real screen shows at most 60 pictures per second.
-pub(crate) fn has_60hz_screen(name: &str) -> bool {
-    IPHONES.iter().any(|(phone, _)| *phone == name) && !PROMOTION.contains(&name)
-}
-
 /// The model of a device type whose description is complete.
 fn valid_model(bundle: &Path) -> Option<String> {
     let path = bundle.join("Contents/Resources/profile.plist");
