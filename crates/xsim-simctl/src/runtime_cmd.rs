@@ -1077,6 +1077,35 @@ mod tests {
     }
 
     #[test]
+    fn a_runtime_stays_in_use_after_its_simulator_is_deleted() {
+        let root = fresh_dir("used");
+        let src = root.join("prepared-src");
+        seed_prepared_src(&src, &root.join("coresim"));
+        let ctx = test_ctx(&root);
+        let run = |args: &[&str]| execute_simctl(&parse_simctl_args(&vecs(args)).unwrap(), &ctx);
+        let added = run(&["runtime", "add", &src.display().to_string()]);
+        assert_eq!(added.exit_code, EXIT_OK, "{}", added.stderr);
+        let used = || {
+            let listed = run(&["list", "runtimes", "--json"]).stdout;
+            let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+            listed["runtimes"][0]["lastUsage"].to_string()
+        };
+        assert_eq!(used(), "{}");
+        let runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-5";
+        crate::store::note_runtime_used(&ctx.paths, runtime, 86_400).unwrap();
+        crate::store::note_runtime_used(&ctx.paths, "another", 1).unwrap();
+        assert!(used().contains("1970-01-02T00:00:00Z"), "{}", used());
+
+        // The files are new, but the last use counts.
+        let old = run(&["runtime", "delete", "-d", "30", "--dry-run"]);
+        assert!(old.stdout.contains("Would delete"), "{}", old.stdout);
+        crate::store::note_runtime_used(&ctx.paths, runtime, now_epoch_secs()).unwrap();
+        let recent = run(&["runtime", "delete", "-d", "30", "--dry-run"]);
+        assert_eq!(recent.stdout, "");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn runtime_add_list_and_delete_roundtrip_with_active_device_guard() {
         let root = fresh_dir("roundtrip");
         let src = root.join("prepared-src");

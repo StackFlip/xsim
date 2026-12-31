@@ -384,7 +384,8 @@ fn exec_help(subcommand: Option<&str>) -> SimctlOutcome {
             stderr: help,
             ..SimctlOutcome::ok_text(String::new())
         },
-        None => wrong_usage("help", &format!("Unknown subcommand: {name}")),
+        // As Apple's tool, which doesn't repeat the unknown name.
+        None => wrong_usage("help", "Prints the usage for a given subcommand."),
     }
 }
 

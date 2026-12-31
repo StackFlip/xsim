@@ -79,6 +79,11 @@ impl SimctlParseError {
             Self::MissingSubcommand => general_usage(String::new()),
             Self::UnknownSubcommand(cmd) if cmd.starts_with('-') => general_usage(String::new()),
             Self::UnknownSubcommand(_) => general_usage(format!("{self}\n")),
+            // Apple's `diagnose` explains itself and doesn't name the option.
+            Self::UnknownFlag {
+                subcommand: "diagnose",
+                ..
+            } => SimctlOutcome::err(EXIT_USAGE, command_help("diagnose").unwrap_or_default()),
             Self::UnknownFlag { subcommand, .. }
             | Self::UnknownAction { subcommand, .. }
             | Self::MissingArg { subcommand, .. } => wrong_usage(subcommand, &self.to_string()),

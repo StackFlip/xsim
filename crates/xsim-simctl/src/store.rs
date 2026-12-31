@@ -1,6 +1,6 @@
 //! Persistent `simctl` device registry (`device_set.json`), runtime resolution, and app bundle lookup.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Write as _};
@@ -266,6 +266,32 @@ pub fn update_device_set<T>(
     let out = mutate(&mut set)?;
     save_device_set(paths, &set)?;
     Ok(out)
+}
+
+/// When a simulator last started with each runtime, in seconds since 1970, by the identifier of the runtime. It
+/// outlives the simulators, so a runtime that is used with temporary ones doesn't look unused. A missing or damaged
+/// file means that nothing is known.
+pub(crate) fn runtimes_used(paths: &XsimPaths) -> BTreeMap<String, u64> {
+    fs::read(runtimes_used_path(paths))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Remember that a simulator starts now with this runtime. The caller holds the lock of the device set.
+pub(crate) fn note_runtime_used(
+    paths: &XsimPaths,
+    runtime_identifier: &str,
+    now: u64,
+) -> Result<(), String> {
+    let mut used = runtimes_used(paths);
+    used.insert(runtime_identifier.to_owned(), now);
+    let json = serde_json::to_vec(&used).map_err(|e| format!("serialize runtime use: {e}"))?;
+    write_atomic(&runtimes_used_path(paths), &json)
+}
+
+fn runtimes_used_path(paths: &XsimPaths) -> PathBuf {
+    paths.state_dir.join("runtimes-used.json")
 }
 
 /// Persist `device_set.json` atomically via temp file + rename.

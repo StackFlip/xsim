@@ -93,6 +93,8 @@ struct DeviceSessionSet {
 pub(crate) struct LoadedState {
     pub(crate) runtimes: Vec<DiscoveredRuntime>,
     pub(crate) set: DeviceSet,
+    /// See [`crate::store::runtimes_used`].
+    pub(crate) runtimes_used: BTreeMap<String, u64>,
     pub(crate) live_sessions: Vec<Option<SessionRecord>>,
     pub(crate) session_states: Vec<SessionState>,
     pub(crate) booted_flags: Vec<bool>,
@@ -169,6 +171,7 @@ pub(crate) fn load_reconciled_state(ctx: &SimctlContext) -> Result<LoadedState, 
     Ok(LoadedState {
         runtimes,
         set: sessions.set,
+        runtimes_used: crate::store::runtimes_used(&ctx.paths),
         live_sessions: sessions.live_sessions,
         session_states: sessions.session_states,
         booted_flags: sessions.booted_flags,
@@ -409,6 +412,12 @@ pub(crate) fn last_used_seconds(state: &LoadedState, runtime: &DiscoveredRuntime
     devices
         .filter(|dev| dev.runtime_identifier == runtime.runtime_identifier)
         .filter_map(|dev| dev.last_booted_at.as_deref()?.parse().ok())
+        .chain(
+            state
+                .runtimes_used
+                .get(&runtime.runtime_identifier)
+                .copied(),
+        )
         .max()
 }
 
@@ -948,7 +957,9 @@ pub(crate) fn active_state_label(state: SessionState) -> Option<&'static str> {
 fn touch_last_booted_at(ctx: &SimctlContext, udid: &str) -> SimctlOutcome {
     if let Err(err) = update_device_set(&ctx.paths, |set| {
         if let Some(stored) = set.devices.iter_mut().find(|d| d.udid == udid) {
-            stored.last_booted_at = Some(now_epoch_secs().to_string());
+            let now = now_epoch_secs();
+            stored.last_booted_at = Some(now.to_string());
+            crate::store::note_runtime_used(&ctx.paths, &stored.runtime_identifier, now)?;
         }
         Ok(())
     }) {
