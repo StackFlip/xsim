@@ -437,6 +437,8 @@ pub enum IoAction {
         force: bool,
         duration_secs: Option<u64>,
         mask: screen_mask::Mask,
+        /// Whether the caller named the display. If not, the answer tells which one it is.
+        display_named: bool,
     },
 }
 
@@ -1205,6 +1207,7 @@ mod tests {
                     force: true,
                     duration_secs: Some(4),
                     mask: screen_mask::Mask::Ignored,
+                    display_named: false,
                 },
             }
         );

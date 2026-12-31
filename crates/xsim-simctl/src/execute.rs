@@ -2433,13 +2433,19 @@ fn exec_io(
             force,
             duration_secs,
             mask,
-        } => crate::capture::record_video(
-            &socket,
-            output_path,
-            *force,
-            (duration_secs.map(Duration::from_secs), *mask),
-            interactive,
-        ),
+            display_named,
+        } => {
+            if interactive && !display_named {
+                let display = crate::capture::display_uuid(&dev.udid);
+                let note = crate::capture::default_display_note(&display);
+                drop(std::io::Write::write_all(
+                    &mut std::io::stderr(),
+                    note.as_bytes(),
+                ));
+            }
+            let options = (duration_secs.map(Duration::from_secs), *mask);
+            crate::capture::record_video(&socket, output_path, *force, options, interactive)
+        }
     }
 }
 

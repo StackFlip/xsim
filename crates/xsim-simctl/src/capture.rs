@@ -120,7 +120,7 @@ pub(crate) fn parse_screenshot(args: &[String]) -> Result<IoAction, SimctlParseE
 /// Parse the arguments after `io <device> recordVideo`.
 pub(crate) fn parse_record_video(args: &[String]) -> Result<IoAction, SimctlParseError> {
     let (mut force, mut duration_secs, mut path) = (false, None, None);
-    let mut mask = Mask::default();
+    let (mut mask, mut display_named) = (Mask::default(), false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "-f" || arg == "--force" {
@@ -134,6 +134,8 @@ pub(crate) fn parse_record_video(args: &[String]) -> Result<IoAction, SimctlPars
             let secs = raw.parse::<u64>().ok();
             let secs = secs.filter(|secs| (1..=3600).contains(secs));
             duration_secs = Some(secs.ok_or_else(|| unknown(arg, raw))?);
+        } else if arg.starts_with("--display") && is_shared_option(arg, &mut mask, &mut args)? {
+            display_named = true;
         } else if !is_shared_option(arg, &mut mask, &mut args)? {
             take_path(&mut path, arg)?;
         }
@@ -143,6 +145,7 @@ pub(crate) fn parse_record_video(args: &[String]) -> Result<IoAction, SimctlPars
         force,
         duration_secs,
         mask,
+        display_named,
     })
 }
 
@@ -176,7 +179,8 @@ fn is_shared_option<'a>(
         return Ok(true);
     }
     match option_value(arg, "--display", rest)? {
-        Some("internal") => Ok(true),
+        // The names that `io enumerate` prints, and Apple's older one.
+        Some("internal" | "1" | "LCD" | "PurpleMain") => Ok(true),
         Some(other) => Err(unknown(arg, other)),
         None => Ok(false),
     }
@@ -213,6 +217,12 @@ pub(crate) fn display_uuid(udid: &str) -> String {
     crate::store::named_uuid(&["display", udid])
 }
 
+pub(crate) fn default_display_note(display: &str) -> String {
+    format!(
+        "Note: No display specified. Defaulting to display: {display} (screenID: 1, name: LCD)\n"
+    )
+}
+
 /// Save the screen to `path`. `-` returns the image for standard output. The options are the type of the
 /// image, if the caller chose one, what happens with the corners, and the UUID of the display to tell about.
 #[must_use]
@@ -232,12 +242,7 @@ pub fn screenshot(
         );
     }
     if let Some(display) = display {
-        push_fmt(
-            &mut notes,
-            format_args!(
-                "Note: No display specified. Defaulting to display: {display} (screenID: 1, name: LCD)\n"
-            ),
-        );
+        notes.push_str(&default_display_note(display));
     }
     let image = match screenshot_image(socket, image_type, mask) {
         Ok(image) => image,
@@ -371,7 +376,13 @@ pub(crate) fn record_video(
         started: &|| say("Recording started\n"),
     };
     match record(socket, path, &control) {
-        Ok(()) => SimctlOutcome::ok_text(format!("Wrote video to: {}\n", path.display())),
+        Ok(()) => {
+            let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+            SimctlOutcome::ok_text(format!(
+                "Recording completed. Writing to disk.\n\nWrote video to: {}\n",
+                path.display()
+            ))
+        }
         Err(err) => SimctlOutcome::err(1, err),
     }
 }
@@ -805,6 +816,7 @@ mod tests {
             force: true,
             duration_secs: Some(3),
             mask: Mask::Black,
+            display_named: false,
         };
         for list in [
             &["-f", "--duration=3", "--mask=black", "a.mov"][..],
@@ -836,6 +848,20 @@ mod tests {
             &["--mask=round", "a.mov"],
         ] {
             assert!(parse_record_video(&args(bad)).is_err(), "{bad:?}");
+        }
+        for (display, known) in [("internal", true), ("LCD", true), ("TVOut", false)] {
+            let named = parse_record_video(&args(&["--display", display, "a.mov"]));
+            assert_eq!(
+                matches!(
+                    named,
+                    Ok(IoAction::RecordVideo {
+                        display_named: true,
+                        ..
+                    })
+                ),
+                known,
+                "{display}"
+            );
         }
     }
 
@@ -931,6 +957,13 @@ mod tests {
         assert!(again.stderr.contains("use -f"), "{}", again.stderr);
         let outcome = record_video(&socket, &path, true, (second, Mask::Ignored), false);
         assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
+        assert_eq!(
+            outcome.stdout,
+            format!(
+                "Recording completed. Writing to disk.\n\nWrote video to: {}\n",
+                path.display()
+            )
+        );
         assert!((0.7..2.5).contains(&movie_secs(&path)));
         server.join().unwrap();
         fs::remove_dir_all(root).unwrap();
