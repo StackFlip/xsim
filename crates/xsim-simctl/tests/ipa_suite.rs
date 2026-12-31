@@ -361,6 +361,72 @@ fn conversion_keeps_the_rights_of_the_app() {
     );
 }
 
+/// The name that a signature gives to its program.
+fn signed_name(program: &[u8]) -> String {
+    let signature = &program[le(program, SIGN + 8) as usize..];
+    let directory = &signature[be(signature, 16) as usize..];
+    let name = &directory[be(directory, 20) as usize..];
+    let end = name.iter().position(|byte| *byte == 0).unwrap();
+    String::from_utf8(name[..end].to_vec()).unwrap()
+}
+
+/// A signature with nothing but the name of the program, `at` its usual offset or another one.
+fn signature_with_name(name: &[u8], at: u32) -> Vec<u8> {
+    let length = u32::try_from(44 + name.len()).unwrap();
+    let words = [0xfade_0cc0, 20 + length, 1, 0, 20, 0xfade_0c02, length];
+    let words = words.into_iter().chain([0x20400, 2, 44, at, 0, 0, 0, 0, 0]);
+    let mut blob: Vec<u8> = words.flat_map(u32::to_be_bytes).collect();
+    blob.extend_from_slice(name);
+    blob
+}
+
+/// Install a device build with this signature, and return the name in the new one.
+fn name_after_conversion(signature: &[u8], program: &str) -> String {
+    let mut image = macho(X86, 2, true);
+    image.truncate(CODE_SIZE);
+    image.extend(signature);
+    write32(
+        &mut image,
+        SIGN + 12,
+        u32::try_from(signature.len()).unwrap(),
+    );
+    let fixture = Fixture::new();
+    let app = fixture.app(&image, "iPhoneOS");
+    fs::write(app.join("Helper"), &image).unwrap();
+    let prepared = prepare_install_app(&app, TargetArch::X86_64, &fixture.0).unwrap();
+    signed_name(&fs::read(prepared.app_path().join(program)).unwrap())
+}
+
+#[test]
+fn conversion_keeps_the_name_in_the_signature() {
+    // iOS knows a running app by this name. With another one, it takes the app for a second user of
+    // its app groups and keeps their data for ever.
+    let signature = signature_with_name(b"dev.test.Other\0", 44);
+    for program in ["Sample", "Helper"] {
+        assert_eq!(name_after_conversion(&signature, program), "dev.test.Other");
+    }
+}
+
+#[test]
+fn a_program_without_a_signed_name_gets_the_one_of_its_bundle() {
+    let damaged = [
+        vec![0xaa; 256],
+        signature_with_name(b"\0", 44),
+        signature_with_name(b"no end", 44),
+        signature_with_name(b"dev.test.Other\0", 4096),
+        signature_with_name(b"dev.test.Other\0", u32::MAX),
+        signature_with_name(b"\xff\xfe\0", 44),
+    ];
+    for signature in damaged {
+        assert_eq!(
+            name_after_conversion(&signature, "Sample"),
+            "dev.test.Sample"
+        );
+        // Not the main program of the bundle.
+        assert_eq!(name_after_conversion(&signature, "Helper"), "Helper");
+    }
+}
+
 #[test]
 fn a_damaged_signature_has_no_rights() {
     // Offsets and lengths that lead outside the signature, or to something else than rights.

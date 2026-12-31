@@ -7,7 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use plist::Value;
+use plist::{Dictionary, Value};
 use sha2::{Digest, Sha256};
 use xsim_runtime::DiscoveredRuntime;
 pub use xsim_runtime::guest_abi::AbiGuestArch as TargetArch;
@@ -435,15 +435,12 @@ fn prepare_file(path: &Path, arch: TargetArch) -> io::Result<Option<Vec<u8>>> {
     if let Some(offset) = info.retag {
         put(&mut bytes, offset, &PLATFORM_SIMULATOR.to_le_bytes())?;
     }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("app");
+    let name = program_name(path, &bytes, &info);
     let extras = Extras {
         seal: bundle_seal(path)?,
         rights: rights(&bytes, &info),
     };
-    sign(&mut bytes, &info, name, &extras, arch)?;
+    sign(&mut bytes, &info, &name, &extras, arch)?;
     Ok(Some(bytes))
 }
 
@@ -461,12 +458,7 @@ fn bundle_seal(program: &Path) -> io::Result<Option<Vec<u8>>> {
     if !list.is_file() || !info.is_file() {
         return Ok(None);
     }
-    let value = Value::from_file(&info).map_err(io::Error::other)?;
-    let main = value
-        .as_dictionary()
-        .and_then(|dict| dict.get("CFBundleExecutable"))
-        .and_then(Value::as_string);
-    if main.is_none() || program.file_name().and_then(|name| name.to_str()) != main {
+    if main_program_info(program, &info)?.is_none() {
         return Ok(None);
     }
     let info = match prepare_plist(&info)? {
@@ -477,6 +469,45 @@ fn bundle_seal(program: &Path) -> io::Result<Option<Vec<u8>>> {
     slots.extend_from_slice(&[0; 32]);
     slots.extend_from_slice(&Sha256::digest(info));
     Ok(Some(slots))
+}
+
+/// Read `info`, the `Info.plist` beside `program`. None if the bundle has another main program.
+fn main_program_info(program: &Path, info: &Path) -> io::Result<Option<Dictionary>> {
+    let value = Value::from_file(info).map_err(io::Error::other)?;
+    let name = program.file_name().and_then(|name| name.to_str());
+    Ok(value.into_dictionary().filter(|dict| {
+        let main = dict.get("CFBundleExecutable").and_then(Value::as_string);
+        main.is_some() && main == name
+    }))
+}
+
+/// The name for the new signature of a program: the one it has now, or else what Apple's `codesign`
+/// takes, which is the identifier of its bundle or the name of the file. iOS knows a running program
+/// by this name.
+fn program_name(path: &Path, bytes: &[u8], image: &Image) -> String {
+    let from_bundle = || {
+        let info = path.parent()?.join("Info.plist");
+        let dict = main_program_info(path, &info).ok()??;
+        let name = dict.get("CFBundleIdentifier")?.as_string()?;
+        (!name.is_empty() && !name.contains('\0')).then(|| name.to_owned())
+    };
+    let from_file = || path.file_name()?.to_str().map(str::to_owned);
+    signed_name(bytes, image)
+        .or_else(from_bundle)
+        .or_else(from_file)
+        .unwrap_or_else(|| "app".to_owned())
+}
+
+/// The name in the signature that `image` has now.
+fn signed_name(bytes: &[u8], image: &Image) -> Option<String> {
+    let directory = signed_blob(signature(bytes, image)?, 0, 0xfade_0c02)?;
+    let name = directory.get(be32(directory, 20).ok()? as usize..)?;
+    let name = name.split(|byte| *byte == 0).next()?.to_vec();
+    // Without a zero byte behind it, the name leaves the blob.
+    let ends = be32(directory, 20).ok()? as usize + name.len() < directory.len();
+    String::from_utf8(name)
+        .ok()
+        .filter(|name| ends && !name.is_empty())
 }
 
 /// What a new signature keeps from before: the seal of the resources and the app's rights (entitlements).
@@ -509,27 +540,30 @@ impl Extras {
 /// The rights in the signature that `image` has now, as text and in the binary form that newer systems read.
 fn rights(bytes: &[u8], image: &Image) -> Vec<(u32, Vec<u8>)> {
     const KINDS: [(u32, u32); 2] = [(5, 0xfade_7171), (7, 0xfade_7172)];
-    const MAX_BLOBS: u32 = 32;
-    let signature = || {
-        let at = plus(image.signature?, 8).ok()?;
-        bytes.get(le32(bytes, at).ok()? as usize..)
-    };
-    let Some(signature) = signature() else {
-        return Vec::new();
-    };
-    let blob = |slot: u32, magic: u32| {
-        if be32(signature, 0).ok()? != 0xfade_0cc0 {
-            return None;
-        }
-        let count = be32(signature, 8).ok()?.min(MAX_BLOBS) as usize;
-        let mut entries = (0..count).map(|entry| 12 + entry * 8);
-        let entry = entries.find(|at| be32(signature, *at).is_ok_and(|kind| kind == slot))?;
-        let blob = signature.get(be32(signature, entry + 4).ok()? as usize..)?;
-        let blob = blob.get(..be32(blob, 4).ok()? as usize)?;
-        (blob.len() >= 8 && be32(blob, 0).ok()? == magic).then(|| (slot, blob.to_vec()))
-    };
-    let found = KINDS.iter().filter_map(|&(slot, magic)| blob(slot, magic));
+    let signature = signature(bytes, image).unwrap_or_default();
+    let found = KINDS.iter().filter_map(|&(slot, magic)| {
+        signed_blob(signature, slot, magic).map(|blob| (slot, blob.to_vec()))
+    });
     found.collect()
+}
+
+fn signature<'a>(bytes: &'a [u8], image: &Image) -> Option<&'a [u8]> {
+    let at = plus(image.signature?, 8).ok()?;
+    bytes.get(le32(bytes, at).ok()? as usize..)
+}
+
+/// The blob in `slot` of a signature, whole, if it is of the kind `magic`.
+fn signed_blob(signature: &[u8], slot: u32, magic: u32) -> Option<&[u8]> {
+    const MAX_BLOBS: u32 = 32;
+    if be32(signature, 0).ok()? != 0xfade_0cc0 {
+        return None;
+    }
+    let count = be32(signature, 8).ok()?.min(MAX_BLOBS) as usize;
+    let mut entries = (0..count).map(|entry| 12 + entry * 8);
+    let entry = entries.find(|at| be32(signature, *at).is_ok_and(|kind| kind == slot))?;
+    let blob = signature.get(be32(signature, entry + 4).ok()? as usize..)?;
+    let blob = blob.get(..be32(blob, 4).ok()? as usize)?;
+    (blob.len() >= 8 && be32(blob, 0).ok()? == magic).then_some(blob)
 }
 
 fn wrong_cpu(found: &str, arch: TargetArch) -> io::Error {
