@@ -427,6 +427,7 @@ void* __bsd_syscall_table[600] = {
             "com.apple.sleepd",
             "com.apple.photos.ImageConversionService",
             "com.apple.photos.VideoConversionService",
+            "com.apple.sharingd",
         )
         self.assertEqual(set(in_container_boot.CORE_SYMLINK_JOBS), expected_core)
         self.assertEqual(len(in_container_boot.DEFERRED_SYMLINK_JOBS), 7)
@@ -478,7 +479,6 @@ void* __bsd_syscall_table[600] = {
                 "com.apple.passd",
                 "com.apple.quicklook.ThumbnailsAgent",
                 "com.apple.remindd",
-                "com.apple.sharingd",
                 "com.apple.siriactionsd",
                 "com.apple.storekitd",
                 "com.apple.syncdefaultsd",
