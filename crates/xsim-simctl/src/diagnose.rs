@@ -4,7 +4,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -14,7 +16,7 @@ use crate::execute::{
     LoadedState, SimctlContext, SimctlOutcome, execute_simctl, load_reconciled_state,
 };
 use crate::store::{DeviceLayout, StoredDevice, device_layout, resolve_device};
-use crate::{ListFilter, SimctlCommand, SimctlParseError};
+use crate::{ListFilter, SimctlCommand, SimctlParseError, parse_simctl_args};
 
 /// Of a longer file, only the end goes into the archive.
 const MAX_FILE_BYTES: u64 = 64 << 20;
@@ -40,6 +42,17 @@ const DEVICE_FILES: [&str; 3] = [
     "session/dserver.log",
     "session.json",
 ];
+/// Answers of `simctl` about all simulators, with the file names of a Mac's report.
+const ANSWERS: [(&str, &[&str]); 3] = [
+    ("simctl_list.log", &["list"]),
+    ("simctl_runtime_list.log", &["runtime", "list"]),
+    (
+        "simctl_runtime_match_list.log",
+        &["runtime", "match", "list"],
+    ),
+];
+/// A simulator that hangs must not stop the report about it.
+const ANSWER_LIMIT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiagnoseOptions {
@@ -121,31 +134,29 @@ pub(crate) fn exec_diagnose(ctx: &SimctlContext, options: &DiagnoseOptions) -> S
 fn chosen_devices<'a>(
     state: &'a LoadedState,
     options: &DiagnoseOptions,
-) -> Result<Vec<&'a StoredDevice>, (i32, String)> {
-    let all = &state.set.devices;
+) -> Result<Vec<(&'a StoredDevice, bool)>, (i32, String)> {
+    let all = || {
+        let booted = state.booted_flags.iter().copied();
+        state.set.devices.iter().zip(booted)
+    };
     if !options.devices.is_empty() {
-        return options
-            .devices
-            .iter()
-            .map(|selector| resolve_device(all, &state.booted_flags, selector))
-            .collect();
+        let mut chosen = Vec::with_capacity(options.devices.len());
+        for selector in &options.devices {
+            let named = resolve_device(&state.set.devices, &state.booted_flags, selector)?;
+            chosen.extend(all().filter(|(device, _)| device.udid == named.udid));
+        }
+        return Ok(chosen);
     }
-    let booted: Vec<_> = all
-        .iter()
-        .zip(&state.booted_flags)
-        .filter_map(|(device, booted)| booted.then_some(device))
-        .collect();
-    Ok(if options.all_logs || booted.is_empty() {
-        all.iter().collect()
-    } else {
-        booted
-    })
+    let only_booted = !options.all_logs && state.booted_flags.contains(&true);
+    Ok(all()
+        .filter(|(_, booted)| *booted || !only_booted)
+        .collect())
 }
 
 fn collect(
     ctx: &SimctlContext,
     options: &DiagnoseOptions,
-    devices: &[&StoredDevice],
+    devices: &[(&StoredDevice, bool)],
 ) -> io::Result<(PathBuf, usize)> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -160,11 +171,39 @@ fn collect(
     };
     report.add("list.json", execute_simctl(&list, ctx).stdout.as_bytes())?;
     report.add("host.txt", host_facts(ctx).as_bytes())?;
-    for device in devices {
-        let layout = device_layout(&ctx.paths, &device.udid);
-        add_device(&mut report, &layout, &device.udid, options.data_container)?;
+    for (name, args) in ANSWERS {
+        report.add(name, answer(ctx, args).as_bytes())?;
+    }
+    for (device, booted) in devices {
+        let (udid, layout) = (&device.udid, device_layout(&ctx.paths, &device.udid));
+        if *booted {
+            let state = answer(ctx, &["spawn", udid, "launchctl", "print", "system"]);
+            report.add(&format!("{udid}/launchd_state.log"), state.as_bytes())?;
+            let ports = answer(ctx, &["io", udid, "enumerate"]);
+            report.add(&format!("{udid}/io_enumerate.log"), ports.as_bytes())?;
+        }
+        add_device(&mut report, &layout, udid, options.data_container)?;
     }
     report.finish()
+}
+
+/// What `simctl` prints, errors too. They are part of what happened.
+fn answer(ctx: &SimctlContext, args: &[&str]) -> String {
+    let words: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let command = match parse_simctl_args(&words) {
+        Ok(command) => command,
+        Err(err) => return format!("{err}\n"),
+    };
+    let (ctx, (sender, answer)) = (ctx.clone(), mpsc::channel());
+    thread::spawn(move || {
+        let outcome = execute_simctl(&command, &ctx);
+        // Nobody listens when it took too long.
+        drop(sender.send(outcome.stdout + &outcome.stderr));
+    });
+    answer.recv_timeout(ANSWER_LIMIT).unwrap_or_else(|_| {
+        let limit = ANSWER_LIMIT.as_secs();
+        format!("simctl {} gave no answer in {limit} s\n", args.join(" "))
+    })
 }
 
 fn add_device(
@@ -382,6 +421,40 @@ mod tests {
         ] {
             assert!(parse(&[bad]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_report_has_the_answers_of_simctl() {
+        let dir = PathBuf::from(format!(
+            "/tmp/xsim-diagnose-answers-{}",
+            crate::dev_ops::nonce_tag()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ctx = SimctlContext {
+            paths: xsim_core::env::XsimPaths {
+                apple_store: dir.join("apple"),
+                runtimes_dir: dir.join("runtimes"),
+                state_dir: dir.join("state"),
+            },
+            engine: xsim_runtime::ContainerEngine::Podman,
+            env_vars: BTreeMap::new(),
+            stdin_bytes: None,
+        };
+        let options = DiagnoseOptions {
+            output: Some(dir.join("report")),
+            no_archive: true,
+            ..DiagnoseOptions::default()
+        };
+        let (path, skipped) = collect(&ctx, &options, &[]).unwrap();
+        assert_eq!(skipped, 0);
+        let list = fs::read_to_string(path.join("simctl_list.log")).unwrap();
+        assert!(list.starts_with("== Device Types =="), "{list}");
+        let images = fs::read_to_string(path.join("simctl_runtime_list.log")).unwrap();
+        assert!(images.starts_with("== Disk Images =="), "{images}");
+        // Empty without a runtime.
+        assert!(path.join("simctl_runtime_match_list.log").exists());
+        assert!(answer(&ctx, &["frobnicate"]).contains("frobnicate"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
