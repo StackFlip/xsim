@@ -1,8 +1,9 @@
 //! `simctl launch`: options, output redirection and the blocking console.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Write};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write};
 use std::os::unix::fs::symlink;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ use crate::{EXIT_UNSUPPORTED, SimctlCommand, SimctlParseError};
 
 const CONSOLE_POLL: Duration = Duration::from_millis(20);
 const COPY_BYTES: usize = 64 * 1024;
+/// Where programs in the simulator see the files of the container.
+const GUEST_HOST_ROOT: &str = "/Volumes/SystemRoot";
 /// How `simctl launch` passes on the output of the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Console {
@@ -236,9 +239,74 @@ fn open_app(
 pub(crate) struct AppLogs {
     pub(crate) stdout: Option<PathBuf>,
     pub(crate) stderr: Option<PathBuf>,
-    /// End lines as a terminal does.
-    pub(crate) terminal: bool,
+    /// The terminal that writes to `stdout`.
+    pub(crate) terminal: Cell<Option<Terminal>>,
 }
+
+/// A terminal in the container. Its output goes to a file in the log folder until this is dropped or ended.
+pub(crate) struct Terminal(Child);
+
+impl Terminal {
+    /// `maker` runs [`TERMINAL`] where the app runs. Also gives the path of the terminal there.
+    fn start(maker: &mut Command) -> Result<(Self, String), String> {
+        let failed = |err: io::Error| format!("cannot make a terminal for the app: {err}");
+        let mut child = maker
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            // Ctrl-C must not end it before the app.
+            .process_group(0)
+            .spawn()
+            .map_err(failed)?;
+        let mut path = String::new();
+        if let Some(stdout) = child.stdout.take() {
+            BufReader::new(stdout)
+                .read_line(&mut path)
+                .map_err(failed)?;
+        }
+        if !path.starts_with("/dev/") {
+            drop(child.stdin.take());
+            drop(child.wait());
+            return Err("cannot make a terminal for the app".to_owned());
+        }
+        Ok((Self(child), path.trim_end().to_owned()))
+    }
+
+    /// Returns when everything that the app wrote is in the file.
+    fn end(mut self) {
+        drop(self.0.stdin.take());
+        drop(self.0.wait());
+    }
+}
+
+/// Makes a terminal, prints its path, and appends what arrives there to the file `$1` until standard input closes.
+/// The terminal belongs to the owner of that file, as which the app runs.
+const TERMINAL: &str = r"
+import os, pty, select, sys
+log = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND)
+ours, theirs = pty.openpty()
+owner = os.fstat(log)
+os.chown(theirs, owner.st_uid, owner.st_gid)
+os.chmod(theirs, 0o620)
+print(os.ttyname(theirs), flush=True)
+def copy():
+    data = os.read(ours, 65536)
+    os.write(log, data)
+    return data
+while True:
+    ready = select.select([ours, 0], [], [])[0]
+    if ours in ready:
+        copy()
+    elif not os.read(0, 64):
+        break
+os.close(theirs)
+# The rest of the output. Without another user of the terminal, its end comes at once as an error.
+try:
+    while select.select([ours], [], [], 0.2)[0] and copy():
+        pass
+except OSError:
+    pass
+";
 
 impl AppLogs {
     fn prepare(
@@ -280,10 +348,7 @@ impl AppLogs {
             );
             Ok(file)
         };
-        let mut logs = Self {
-            terminal: options.console == Some(Console::Terminal),
-            ..Self::default()
-        };
+        let mut logs = Self::default();
         if options.console.is_some() || options.stdout.is_some() {
             logs.stdout = Some(create("stdout", options.stdout.as_deref())?);
         }
@@ -303,6 +368,9 @@ impl AppLogs {
         } else if options.console.is_some() || options.stderr.is_some() {
             logs.stderr = Some(create("stderr", options.stderr.as_deref())?);
         }
+        if options.console == Some(Console::Terminal) {
+            logs.use_terminal(record, &spawn_env.logs_darwin, child_env)?;
+        }
         if options.console.is_some() {
             child_env.insert(
                 "SIMCTL_CHILD_XSIM_SPAWN_LINE_BUFFERED".to_owned(),
@@ -310,6 +378,35 @@ impl AppLogs {
             );
         }
         Ok(logs)
+    }
+
+    /// Puts a terminal between the app and the file for its output.
+    fn use_terminal(
+        &self,
+        record: &SessionRecord,
+        logs_darwin: &str,
+        child_env: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let Some(name) = self.stdout.as_deref().and_then(Path::file_name) else {
+            return Ok(());
+        };
+        let folder = logs_darwin
+            .strip_prefix(GUEST_HOST_ROOT)
+            .unwrap_or(logs_darwin);
+        let mut maker = Command::new(&record.engine);
+        maker
+            .args(["exec", "-i", &record.container_name])
+            .args(["python3", "-I", "-B", "-c", TERMINAL])
+            .arg(Path::new(folder).join(name));
+        let (terminal, path) = Terminal::start(&mut maker)?;
+        self.terminal.set(Some(terminal));
+        for stream in ["STDOUT", "STDERR"] {
+            child_env.insert(
+                format!("SIMCTL_CHILD_XSIM_SPAWN_{stream}_PATH"),
+                format!("{GUEST_HOST_ROOT}{path}"),
+            );
+        }
+        Ok(())
     }
 
     /// Copies the output of the app to this process until the app exits.
@@ -368,14 +465,17 @@ impl AppLogs {
         loop {
             // Look first: what the app wrote before its exit is still copied below.
             let exited = watcher.try_wait()?.is_some();
+            if exited && let Some(terminal) = self.terminal.take() {
+                terminal.end();
+            }
             if let Some(signals) = signals.filter(|_| !exited) {
                 signals.pass_to(watcher);
             }
             if let Some(file) = &mut stdout {
-                copy_new(file, out, self.terminal)?;
+                copy_new(file, out)?;
             }
             if let Some(file) = &mut stderr {
-                copy_new(file, err, self.terminal)?;
+                copy_new(file, err)?;
             }
             if exited {
                 if signals.is_some_and(Signals::interrupted) {
@@ -476,27 +576,14 @@ while [[ -d $app ]]; do
 done
 "#;
 
-fn copy_new(file: &mut File, sink: &mut dyn Write, terminal: bool) -> io::Result<()> {
+fn copy_new(file: &mut File, sink: &mut dyn Write) -> io::Result<()> {
     let mut buf = vec![0; COPY_BYTES];
     loop {
         let len = file.read(&mut buf)?;
         if len == 0 {
             return sink.flush();
         }
-        let new = buf.get(..len).unwrap_or_default();
-        if !terminal {
-            sink.write_all(new)?;
-            continue;
-        }
-        for part in new.split_inclusive(|byte| *byte == b'\n') {
-            match part.strip_suffix(b"\n") {
-                Some(line) => {
-                    sink.write_all(line)?;
-                    sink.write_all(b"\r\n")?;
-                }
-                None => sink.write_all(part)?,
-            }
-        }
+        sink.write_all(buf.get(..len).unwrap_or_default())?;
     }
 }
 
@@ -527,8 +614,6 @@ fn publish_log(log: &Path, target: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead as _, BufReader};
-
     use super::*;
 
     fn parse(args: &[&str]) -> Result<SimctlCommand, SimctlParseError> {
@@ -835,21 +920,40 @@ mod tests {
     }
 
     #[test]
-    fn console_pty_ends_lines_as_a_terminal_does() {
+    fn console_pty_gives_the_app_a_terminal() {
         let dir = temp_dir("console-pty");
         let file = dir.join("out");
-        fs::write(&file, "one\n\nlast").unwrap();
+        create_log(&file).unwrap();
+        let mut maker = Command::new("python3");
+        maker.args(["-I", "-B", "-c", TERMINAL]).arg(&file);
+        let (terminal, path) = Terminal::start(&mut maker).unwrap();
         let logs = AppLogs {
             stdout: Some(file),
-            terminal: true,
+            terminal: Cell::new(Some(terminal)),
             ..AppLogs::default()
         };
-        let mut app = Command::new("true").spawn().unwrap();
+        let lines = r"[[ -t 1 && -t 2 ]] && echo terminal; seq 2000; echo bad >&2; printf last";
+        let mut app = Command::new("bash")
+            .args(["-c", r#"exec >>"$1" 2>&1; eval "$2""#, "app", &path, lines])
+            .spawn()
+            .unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         logs.copy_until_exit(&mut app, None, "app: 7\n", &mut out, &mut err)
             .unwrap();
-        assert_eq!(out, b"app: 7\none\r\n\r\nlast");
         fs::remove_dir_all(dir).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("app: 7\nterminal\r\n1\r\n2\r\n"), "{out}");
+        assert!(out.ends_with("\r\n2000\r\nbad\r\nlast"), "{out}");
+        assert_eq!(out.lines().count(), 2004);
+        assert_eq!(err, b"");
+    }
+
+    #[test]
+    fn a_terminal_that_cannot_be_made_is_an_error() {
+        let Err(err) = Terminal::start(&mut Command::new("true")) else {
+            panic!("a terminal without a name");
+        };
+        assert!(err.contains("terminal"), "{err}");
     }
 
     #[test]
