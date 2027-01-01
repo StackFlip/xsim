@@ -236,6 +236,8 @@ fn open_app(
 pub(crate) struct AppLogs {
     pub(crate) stdout: Option<PathBuf>,
     pub(crate) stderr: Option<PathBuf>,
+    /// End lines as a terminal does.
+    pub(crate) terminal: bool,
 }
 
 impl AppLogs {
@@ -278,7 +280,10 @@ impl AppLogs {
             );
             Ok(file)
         };
-        let mut logs = Self::default();
+        let mut logs = Self {
+            terminal: options.console == Some(Console::Terminal),
+            ..Self::default()
+        };
         if options.console.is_some() || options.stdout.is_some() {
             logs.stdout = Some(create("stdout", options.stdout.as_deref())?);
         }
@@ -367,10 +372,10 @@ impl AppLogs {
                 signals.pass_to(watcher);
             }
             if let Some(file) = &mut stdout {
-                copy_new(file, out)?;
+                copy_new(file, out, self.terminal)?;
             }
             if let Some(file) = &mut stderr {
-                copy_new(file, err)?;
+                copy_new(file, err, self.terminal)?;
             }
             if exited {
                 if signals.is_some_and(Signals::interrupted) {
@@ -471,14 +476,27 @@ while [[ -d $app ]]; do
 done
 "#;
 
-fn copy_new(file: &mut File, sink: &mut dyn Write) -> io::Result<()> {
+fn copy_new(file: &mut File, sink: &mut dyn Write, terminal: bool) -> io::Result<()> {
     let mut buf = vec![0; COPY_BYTES];
     loop {
         let len = file.read(&mut buf)?;
         if len == 0 {
             return sink.flush();
         }
-        sink.write_all(buf.get(..len).unwrap_or_default())?;
+        let new = buf.get(..len).unwrap_or_default();
+        if !terminal {
+            sink.write_all(new)?;
+            continue;
+        }
+        for part in new.split_inclusive(|byte| *byte == b'\n') {
+            match part.strip_suffix(b"\n") {
+                Some(line) => {
+                    sink.write_all(line)?;
+                    sink.write_all(b"\r\n")?;
+                }
+                None => sink.write_all(part)?,
+            }
+        }
     }
 }
 
@@ -548,6 +566,7 @@ mod tests {
         let logs = AppLogs {
             stdout: Some("out".into()),
             stderr: None,
+            ..AppLogs::default()
         };
         create_log(Path::new("out")).unwrap();
         let pid = start_app();
@@ -794,6 +813,7 @@ mod tests {
         let logs = AppLogs {
             stdout: Some(dir.join("out")),
             stderr: Some(dir.join("err")),
+            ..AppLogs::default()
         };
         for file in [&logs.stdout, &logs.stderr].into_iter().flatten() {
             create_log(file).unwrap();
@@ -811,6 +831,24 @@ mod tests {
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "app: 7\none\nlast");
         assert_eq!(String::from_utf8(err).unwrap(), "bad\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn console_pty_ends_lines_as_a_terminal_does() {
+        let dir = temp_dir("console-pty");
+        let file = dir.join("out");
+        fs::write(&file, "one\n\nlast").unwrap();
+        let logs = AppLogs {
+            stdout: Some(file),
+            terminal: true,
+            ..AppLogs::default()
+        };
+        let mut app = Command::new("true").spawn().unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        logs.copy_until_exit(&mut app, None, "app: 7\n", &mut out, &mut err)
+            .unwrap();
+        assert_eq!(out, b"app: 7\none\r\n\r\nlast");
         fs::remove_dir_all(dir).unwrap();
     }
 

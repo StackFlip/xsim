@@ -399,6 +399,7 @@ impl SpawnLogs {
             files: AppLogs {
                 stdout: Some(out.clone()),
                 stderr: Some(err.clone()),
+                ..AppLogs::default()
             },
             input: folder.join(&input_name),
             input_name,
