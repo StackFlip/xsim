@@ -8,11 +8,13 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use signal_hook::consts::SIGINT;
+use signal_hook::consts::{
+    SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGUSR1, SIGUSR2, SIGWINCH,
+};
 use xsim_runtime::guest_abi::AbiGuestArch;
 use xsim_runtime::{ContainerEngine, DiscoveredRuntime, SpawnEnv};
 
@@ -307,36 +309,49 @@ impl AppLogs {
 
     /// Copies the output of the app to this process until the app exits.
     fn follow(&self, record: &SessionRecord, pid: &str, started: &str) -> Result<(), String> {
-        end_on_interrupt()?;
         let engine = ContainerEngine::parse_name(&record.engine).map_err(|e| e.to_string())?;
-        let mut watcher = Command::new(engine.as_str())
+        let mut watcher = Command::new(engine.as_str());
+        watcher
             .args(["exec", "-i", &record.container_name])
-            .args(["bash", "-c", WATCH_APP, "watch", pid])
+            .args(["bash", "-c", WATCH_APP, "watch", pid]);
+        let result = self.follow_with(&mut watcher, started);
+        for file in [&self.stdout, &self.stderr].into_iter().flatten() {
+            drop(fs::remove_file(file));
+        }
+        result
+    }
+
+    /// `watcher` runs [`WATCH_APP`] where the app runs.
+    fn follow_with(&self, watcher: &mut Command, started: &str) -> Result<(), String> {
+        let signals = Signals::watch().map_err(|e| format!("cannot watch for signals: {e}"))?;
+        let mut watcher = watcher
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            // Ctrl-C must reach the app through the closed pipe, not end the watcher first.
+            // The signals of a terminal must reach the app through the pipe, not end the watcher first.
             .process_group(0)
             .spawn()
             .map_err(|e| format!("cannot watch the app: {e}"))?;
         let result = self.copy_until_exit(
             &mut watcher,
+            Some(&signals),
             started,
             &mut io::stdout().lock(),
             &mut io::stderr().lock(),
         );
-        // Without a reader of its output, the app ends as well.
+        if result.is_err() {
+            // Without a reader of its output, the app ends as well.
+            drop(send(&mut watcher, "TERM"));
+        }
         drop(watcher.stdin.take());
         drop(watcher.wait());
-        for file in [&self.stdout, &self.stderr].into_iter().flatten() {
-            drop(fs::remove_file(file));
-        }
         result.map_err(|e| format!("cannot copy the output of the app: {e}"))
     }
 
     pub(crate) fn copy_until_exit(
         &self,
         watcher: &mut Child,
+        signals: Option<&Signals>,
         started: &str,
         out: &mut dyn Write,
         err: &mut dyn Write,
@@ -348,6 +363,9 @@ impl AppLogs {
         loop {
             // Look first: what the app wrote before its exit is still copied below.
             let exited = watcher.try_wait()?.is_some();
+            if let Some(signals) = signals.filter(|_| !exited) {
+                signals.pass_to(watcher);
+            }
             if let Some(file) = &mut stdout {
                 copy_new(file, out)?;
             }
@@ -355,6 +373,10 @@ impl AppLogs {
                 copy_new(file, err)?;
             }
             if exited {
+                if signals.is_some_and(Signals::interrupted) {
+                    // A Mac's `simctl` ends the line on which the terminal shows `^C`.
+                    out.write_all(b"\n")?;
+                }
                 return Ok(());
             }
             thread::sleep(CONSOLE_POLL);
@@ -362,17 +384,72 @@ impl AppLogs {
     }
 }
 
-/// Let the interrupt signal end this program, which is no failure on a Mac. A script starts its background jobs
-/// with that signal ignored, and then ends them with `kill -INT`.
-pub(crate) fn end_on_interrupt() -> Result<(), String> {
-    let always = Arc::new(AtomicBool::new(true));
-    signal_hook::flag::register_conditional_shutdown(SIGINT, 0, always)
-        .map(drop)
-        .map_err(|e| format!("cannot watch for Ctrl-C: {e}"))
+/// Signals that the app gets too, as recorded on a Mac. It decides what they mean, and `simctl` waits for its end.
+const PASSED_ON: [(i32, &str); 8] = [
+    (SIGHUP, "HUP"),
+    (SIGQUIT, "QUIT"),
+    (SIGTERM, "TERM"),
+    (SIGUSR1, "USR1"),
+    (SIGUSR2, "USR2"),
+    (SIGWINCH, "WINCH"),
+    (SIGTSTP, "TSTP"),
+    (SIGCONT, "CONT"),
+];
+
+/// The signals that came while `simctl` shows the output of an app.
+pub(crate) struct Signals {
+    passed_on: Vec<(&'static str, Arc<AtomicBool>)>,
+    interrupt: Arc<AtomicBool>,
+    /// Stays set, so that a second Ctrl-C ends `simctl` at once.
+    interrupted: Arc<AtomicBool>,
 }
 
-/// Waits for the app with the guest PID `$1`. Ends the app when standard input closes, because then
-/// `simctl` is gone. The last value of `NSpid` is the PID that the guest sees.
+impl Signals {
+    fn watch() -> io::Result<Self> {
+        let interrupt = Arc::new(AtomicBool::new(false));
+        let interrupted = Arc::new(AtomicBool::new(false));
+        // The actions of a signal run in this order. This also works in the background job of a script, which starts
+        // with the interrupt signal ignored.
+        signal_hook::flag::register_conditional_shutdown(SIGINT, 0, Arc::clone(&interrupted))?;
+        signal_hook::flag::register(SIGINT, Arc::clone(&interrupted))?;
+        signal_hook::flag::register(SIGINT, Arc::clone(&interrupt))?;
+        let mut passed_on = Vec::with_capacity(PASSED_ON.len());
+        for (signal, name) in PASSED_ON {
+            let came = Arc::new(AtomicBool::new(false));
+            signal_hook::flag::register(signal, Arc::clone(&came))?;
+            passed_on.push((name, came));
+        }
+        Ok(Self {
+            passed_on,
+            interrupt,
+            interrupted,
+        })
+    }
+
+    /// Ctrl-C ends the app at once, also one that handles the signal.
+    fn pass_to(&self, watcher: &mut Child) {
+        let interrupt = [("KILL", &self.interrupt)];
+        let others = self.passed_on.iter().map(|(name, came)| (*name, came));
+        for (name, came) in interrupt.into_iter().chain(others) {
+            if came.swap(false, Ordering::Relaxed) {
+                // It fails when the app and its watcher have just ended, which the caller sees next.
+                drop(send(watcher, name));
+            }
+        }
+    }
+
+    fn interrupted(&self) -> bool {
+        self.interrupted.load(Ordering::Relaxed)
+    }
+}
+
+fn send(watcher: &mut Child, signal: &str) -> io::Result<()> {
+    let input = watcher.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+    writeln!(input, "{signal}")
+}
+
+/// Waits for the app with the guest PID `$1`, and sends it the signals named on standard input. When that closes,
+/// `simctl` was killed: the app goes on, as on a Mac. The last value of `NSpid` is the PID that the guest sees.
 const WATCH_APP: &str = r#"
 for status in /proc/[0-9]*/status; do
   while read -r key pids; do
@@ -385,10 +462,10 @@ for status in /proc/[0-9]*/status; do
 done
 [[ -n ${app:-} ]] || exit 0
 while [[ -d $app ]]; do
-  read -r -t 0.1 _ && continue
+  if read -r -t 0.1 signal; then
+    kill -s "$signal" "${app#/proc/}"
   # A timeout gives a value above 128, the end of the input gives 1.
-  if (($? <= 128)); then
-    kill -TERM "${app#/proc/}"
+  elif (($? <= 128)); then
     exit 0
   fi
 done
@@ -446,39 +523,99 @@ mod tests {
         dir
     }
 
-    #[test]
-    #[ignore = "runs as the child of the next test"]
-    fn background_job_of_a_script() {
-        end_on_interrupt().unwrap();
-        println!("ready");
-        thread::sleep(Duration::from_secs(60));
+    /// An app that answers two signals, as a process of nobody, and its PID.
+    fn start_app() -> String {
+        let app = r#"trap "echo got TERM" TERM; trap "echo got INT" INT; echo ready; while :; do sleep 0.05; done"#;
+        let started = Command::new("bash")
+            .args(["-c", r#"bash -c "$1" >>out 2>/dev/null & echo $!"#, "start"])
+            .arg(app)
+            .output()
+            .unwrap();
+        String::from_utf8(started.stdout).unwrap().trim().to_owned()
+    }
+
+    fn watch_host_process(pid: &str) -> Command {
+        let mut watcher = Command::new("bash");
+        // In the container the PID is never the only value.
+        let script = WATCH_APP.replace("*[[:space:]]$1", "$1");
+        watcher.args(["-c", &script, "watch", pid]);
+        watcher
     }
 
     #[test]
-    fn an_interrupt_ends_a_background_job_of_a_script() {
+    #[ignore = "runs as the child of the next test"]
+    fn console_of_a_background_job() {
+        let logs = AppLogs {
+            stdout: Some("out".into()),
+            stderr: None,
+        };
+        create_log(Path::new("out")).unwrap();
+        let pid = start_app();
+        logs.follow_with(&mut watch_host_process(&pid), &format!("app: {pid}\n"))
+            .unwrap();
+    }
+
+    /// Starts the test above as a script does it, with the interrupt signal ignored.
+    fn start_console(dir: &Path) -> (Child, impl Iterator<Item = String> + use<>) {
         let mut job = Command::new("sh")
             .args(["-c", r#"trap "" INT; exec "$0" "$@""#])
             .arg(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "launch::tests::background_job_of_a_script",
+                "launch::tests::console_of_a_background_job",
                 "--ignored",
                 "--nocapture",
             ])
+            .current_dir(dir)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let lines = BufReader::new(job.stdout.take().unwrap()).lines();
-        assert!(
-            lines
-                .map_while(Result::ok)
-                .any(|line| line.ends_with("ready"))
-        );
-        let kill = Command::new("kill")
-            .args(["-INT", &job.id().to_string()])
+        (job, lines.map_while(Result::ok))
+    }
+
+    fn kill(signal: &str, pid: &str) -> bool {
+        let status = Command::new("kill")
+            .args(["-s", signal, pid])
+            .stderr(Stdio::null())
             .status();
-        assert!(kill.unwrap().success());
+        status.unwrap().success()
+    }
+
+    #[test]
+    fn the_app_gets_the_signals_and_an_interrupt_ends_it() {
+        let dir = temp_dir("signals");
+        let (mut job, mut lines) = start_console(&dir);
+        let pid = lines
+            .find_map(|line| Some(line.split_once("app: ")?.1.to_owned()))
+            .unwrap();
+        assert!(lines.any(|line| line == "ready"));
+        let console = job.id().to_string();
+        for _ in 0..2 {
+            assert!(kill("TERM", &console));
+            assert_eq!(lines.next().as_deref(), Some("got TERM"));
+        }
+        assert!(kill("INT", &console));
+        assert_eq!(lines.next().as_deref(), Some(""));
         assert_eq!(job.wait().unwrap().code(), Some(0));
+        assert!(!kill("0", &pid));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_app_goes_on_when_the_console_is_killed() {
+        let dir = temp_dir("killed");
+        let (mut job, mut lines) = start_console(&dir);
+        let pid = lines
+            .find_map(|line| Some(line.split_once("app: ")?.1.to_owned()))
+            .unwrap();
+        assert!(lines.any(|line| line == "ready"));
+        job.kill().unwrap();
+        job.wait().unwrap();
+        // Longer than the watcher needs to see the end of its input.
+        thread::sleep(Duration::from_millis(400));
+        assert!(kill("KILL", &pid));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -670,7 +807,7 @@ mod tests {
             .spawn()
             .unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        logs.copy_until_exit(&mut app, "app: 7\n", &mut out, &mut err)
+        logs.copy_until_exit(&mut app, None, "app: 7\n", &mut out, &mut err)
             .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "app: 7\none\nlast");
         assert_eq!(String::from_utf8(err).unwrap(), "bad\n");

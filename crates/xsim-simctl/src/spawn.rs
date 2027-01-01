@@ -495,7 +495,7 @@ fn follow(
     let interrupts = pass_interrupts.then(|| Interrupts::pass_to(&child));
     let launcher_stdout = read_in_background(child.stdout.take(), on_launcher_line);
     let launcher_stderr = read_in_background(child.stderr.take(), |_| {});
-    let copied = logs.copy_until_exit(&mut child, "", out, err);
+    let copied = logs.copy_until_exit(&mut child, None, "", out, err);
     drop(interrupts);
     let status = end(&mut child)?;
     let exit_code = match copied {
