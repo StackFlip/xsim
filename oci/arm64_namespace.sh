@@ -17,6 +17,8 @@ mount -t tmpfs -o mode=755 tmpfs /run
 mount -t tmpfs -o mode=755 tmpfs /var/cache
 # Root's own image signatures are looked up in here, and are not readable.
 [ ! -d /var/lib/containers ] || mount -t tmpfs -o mode=755 tmpfs /var/lib/containers
+# Podman's builder looks for settings in root's home folder, which isn't readable either.
+[ ! -d /root ] || mount -t tmpfs -o mode=700 tmpfs /root
 case "$resolv" in
 /run/*)
     mkdir -p "${resolv%/*}"
