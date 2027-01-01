@@ -1369,7 +1369,7 @@ fn check_waiting_session(
             record.container_name
         ));
     }
-    Ok(())
+    crate::session::ended_graphics_program(record).map_or(Ok(()), Err)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3295,6 +3295,51 @@ mod tests {
         assert!(expired.contains("home-ready not reached within 1s"));
         assert!(expired.contains("frames=unavailable"));
         assert!(!expired.contains("home_wait_timeout_ms"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_start_ends_when_its_graphics_program_has_ended() {
+        let (root, _, mut rec) = selector_fixture();
+        fs::create_dir_all(&rec.session_dir).unwrap();
+        let (stop, server) = spawn_mock_health_response(
+            &root.join("serve.sock"),
+            r#"{"ok":true,"frames_received":0,"input_connected":false}"#,
+        );
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let ended = child.id();
+        child.wait().unwrap();
+        let binding = rec.session_dir.join("fleet-gpud.json");
+        let bind = |pid: u32| {
+            let text = format!(
+                r#"{{"shared":true,"registry_key":"k","scope_id":1,"control_sock":"/s","gpud_pid":{pid},"log":"/logs/k.log"}}"#
+            );
+            fs::write(&binding, text).unwrap();
+        };
+        assert_eq!(crate::session::ended_graphics_program(&rec), None);
+        bind(std::process::id());
+        assert_eq!(crate::session::ended_graphics_program(&rec), None);
+        check_waiting_session(&rec, Duration::from_secs(10), "bootstatus").unwrap();
+
+        bind(ended);
+        let err = check_waiting_session(&rec, Duration::from_secs(10), "bootstatus").unwrap_err();
+        assert!(
+            err.contains("the graphics program (xsim-gpud) ended"),
+            "{err}"
+        );
+        assert!(err.contains("/logs/k.log"), "{err}");
+        let err = crate::session::wait_for_boot_ready(&rec, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            err.contains("the graphics program (xsim-gpud) ended"),
+            "{err}"
+        );
+
+        fs::remove_file(&binding).unwrap();
+        rec.gpud_pid = Some(ended);
+        let err = crate::session::ended_graphics_program(&rec).unwrap();
+        assert!(err.contains("gpud.log"), "{err}");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

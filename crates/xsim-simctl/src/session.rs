@@ -2198,6 +2198,35 @@ struct SessionGpudBinding {
     gpud_pid: u32,
     #[serde(default)]
     vulkan_device_uuid: Option<String>,
+    #[serde(default)]
+    log: Option<PathBuf>,
+}
+
+/// Say that the graphics program of a session has ended, and where its log is.
+///
+/// Apps and the Home screen cannot draw without it, so a start can never finish.
+pub(crate) fn ended_graphics_program(record: &SessionRecord) -> Option<String> {
+    let binding =
+        read_json_file::<SessionGpudBinding>(&record.session_dir.join("fleet-gpud.json")).ok();
+    let pid = record
+        .gpud_pid
+        .or_else(|| binding.as_ref().map(|binding| binding.gpud_pid))
+        .filter(|&pid| pid > 0)?;
+    let ended = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => parse_proc_stat_starttime(&stat).is_none(),
+        Err(err) => err.kind() == ErrorKind::NotFound,
+    };
+    if !ended {
+        return None;
+    }
+    let log = binding.and_then(|binding| binding.log).unwrap_or_else(|| {
+        let device = record.session_dir.parent().unwrap_or(&record.session_dir);
+        device.join("host-logs/gpud.log")
+    });
+    Some(format!(
+        "the graphics program (xsim-gpud) ended while the simulator was starting; its log is {}",
+        log.display()
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -2890,6 +2919,7 @@ fn bind_device_endpoint(
         control_sock: entry.control_sock.clone(),
         gpud_pid: entry.pid,
         vulkan_device_uuid: entry.vulkan_device_uuid.clone(),
+        log: Some(gpud_dir.join(format!("{}.log", entry.key))),
     };
     let path = layout.session_dir.join("fleet-gpud.json");
     let persisted =
@@ -3443,6 +3473,9 @@ fn wait_for_boot_ready_since_with_progress(
             report_guest_boot_phase(&phases_path, &mut reported_phases, on_progress);
             if fast_serve_alive(record) == Some(false) {
                 return Err("xsim-serve exited before simulator readiness".to_owned());
+            }
+            if let Some(ended) = ended_graphics_program(record) {
+                return Err(ended);
             }
             let alive = proc_alive().or_else(|| {
                 inspect_container_running_paused(&record.engine, &record.container_name)
