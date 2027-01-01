@@ -251,7 +251,8 @@ fn extension_note(chosen: Option<ImageType>, path: &Path) -> String {
     }
 }
 
-/// Save the screen to `path`. `-` returns the image for standard output. The options are the type of the
+/// Save the screen to `path`. Apple's help promises standard output for `-`, but a Mac writes a file with that
+/// name. `/dev/stdout` reaches standard output. The options are the type of the
 /// image, if the caller chose one, what happens with the corners, and the UUID of the display to tell about.
 #[must_use]
 pub fn screenshot(
@@ -269,11 +270,6 @@ pub fn screenshot(
         Ok(image) => image,
         Err(err) => return SimctlOutcome::err(1, err),
     };
-    if path == Path::new("-") {
-        let mut outcome = SimctlOutcome::ok_text(String::new());
-        outcome.raw_stdout = Some(image);
-        return outcome.with_warnings(&notes);
-    }
     match write_whole(path, &image) {
         Ok(()) => {
             let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
@@ -336,6 +332,13 @@ fn convert(png: Vec<u8>, image_type: ImageType) -> Result<Vec<u8>, String> {
 }
 
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // A pipe or a terminal, such as `/dev/stdout`, takes the bytes. A file is replaced in one step.
+    if fs::metadata(path).is_ok_and(|there| !there.is_file()) {
+        return fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .write_all(bytes);
+    }
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".tmp.{}", process::id()));
     let partial = PathBuf::from(name);
@@ -422,9 +425,6 @@ pub(crate) fn watch_signals(flag: &Arc<AtomicBool>) -> io::Result<()> {
 }
 
 fn record(socket: &Path, path: &Path, control: &Control<'_>) -> Result<(), String> {
-    if path == Path::new("-") {
-        return Err("recordVideo needs a file, not standard output".to_owned());
-    }
     let mut packets = Packets::connect(socket)?;
     let first = packets.first(control)?;
     // Programs that start a recording wait for the file, and ffmpeg creates it only after some frames.

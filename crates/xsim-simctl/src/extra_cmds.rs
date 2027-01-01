@@ -734,7 +734,6 @@ pub(crate) fn exec_getenv(ctx: &SimctlContext, device_sel: &str, variable: &str)
             exit_code: 0,
             stdout: String::new(),
             stderr: format!("'{variable}' not found\n"),
-            raw_stdout: None,
         },
     }
 }

@@ -46,13 +46,12 @@ pub struct SimctlContext {
     pub stdin_bytes: Option<Vec<u8>>,
 }
 
-/// Result of executing one `xsim simctl` invocation (`stdout` or raw PNG bytes + `stderr` + exit code).
+/// Result of executing one `xsim simctl` invocation (`stdout`, `stderr` and exit code).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimctlOutcome {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
-    pub raw_stdout: Option<Vec<u8>>,
 }
 
 impl SimctlOutcome {
@@ -66,7 +65,6 @@ impl SimctlOutcome {
             exit_code: EXIT_OK,
             stdout,
             stderr: String::new(),
-            raw_stdout: None,
         }
     }
 
@@ -79,7 +77,6 @@ impl SimctlOutcome {
             exit_code,
             stdout: String::new(),
             stderr: s,
-            raw_stdout: None,
         }
     }
 }
@@ -1141,7 +1138,6 @@ fn run_boot_with_progress(
             exit_code: 1,
             stdout: String::new(),
             stderr: format!("{buffered_stderr}{err}\n"),
-            raw_stdout: None,
         };
     }
     emit(&format!(
@@ -4169,7 +4165,6 @@ mod tests {
         assert!(!layout.session_json.exists());
         assert_eq!(out.exit_code, EXIT_OK, "{}", out.stderr);
         assert_eq!(out.stdout, "");
-        assert!(out.raw_stdout.is_none());
         out
     }
 

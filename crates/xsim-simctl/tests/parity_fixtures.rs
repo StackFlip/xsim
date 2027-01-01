@@ -342,17 +342,15 @@ fn captures_live_png_screenshot_from_xsim_serve() {
             assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
             assert_screenshot_notes(&outcome, &out_png);
             assert!(out_png.is_file());
-            let raw = screenshot(
-                &serve,
-                Path::new("-"),
-                (
-                    Some(ImageType::Png),
-                    xsim_simctl::screen_mask::Mask::Ignored,
-                    None,
-                ),
-            )
-            .raw_stdout;
-            assert!(raw.is_some_and(|png| !png.is_empty()));
+            let pipe = root.join("pipe");
+            let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+            assert!(made.is_ok_and(|status| status.success()));
+            let from = pipe.clone();
+            let reader = thread::spawn(move || fs::read(from));
+            let mask = xsim_simctl::screen_mask::Mask::Ignored;
+            let sent = screenshot(&serve, &pipe, (Some(ImageType::Png), mask, None));
+            assert_eq!(sent.exit_code, 0, "{}", sent.stderr);
+            assert_eq!(reader.join().unwrap().unwrap(), fs::read(&out_png).unwrap());
         }
         drop(handle);
     }
@@ -554,7 +552,6 @@ fn run(ctx: &SimctlContext, args: &[&str]) -> xsim_simctl::execute::SimctlOutcom
             exit_code: -1,
             stderr: err.to_string(),
             stdout: String::new(),
-            raw_stdout: None,
         },
     }
 }

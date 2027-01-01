@@ -442,14 +442,12 @@ fn exec_runtime_add(
                 exit_code: EXIT_OK,
                 stdout: format!("{}\n", staged.runtime_identifier),
                 stderr: buffered_stderr,
-                raw_stdout: None,
             }
         }
         Err(err) => SimctlOutcome {
             exit_code: 1,
             stdout: String::new(),
             stderr: format!("{buffered_stderr}{err}\n"),
-            raw_stdout: None,
         },
     }
 }

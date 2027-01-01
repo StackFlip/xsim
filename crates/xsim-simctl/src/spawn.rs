@@ -108,7 +108,6 @@ pub(crate) fn exec_spawn(
                 exit_code,
                 stdout: String::new(),
                 stderr,
-                raw_stdout: None,
             },
             Err(err) => SimctlOutcome::err(1, format!("simctl spawn {binary}: {err}")),
         };
@@ -119,7 +118,6 @@ pub(crate) fn exec_spawn(
             exit_code,
             stdout,
             stderr,
-            raw_stdout: None,
         },
         Err(err) => SimctlOutcome::err(1, err),
     }

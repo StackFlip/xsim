@@ -64,7 +64,6 @@ fn run_cmd(ctx: &SimctlContext, args: &[&str]) -> SimctlOutcome {
             exit_code: EXIT_USAGE,
             stdout: String::new(),
             stderr: err.to_string(),
-            raw_stdout: None,
         },
     }
 }

@@ -57,7 +57,6 @@ fn run_cmd(ctx: &SimctlContext, args: &[&str]) -> SimctlOutcome {
             exit_code: -1,
             stdout: String::new(),
             stderr: format!("parse failed for {args:?}"),
-            raw_stdout: None,
         };
     };
     execute_simctl(&parsed, ctx)

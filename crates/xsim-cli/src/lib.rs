@@ -472,11 +472,6 @@ impl CliInvocation<'_> {
             stdin_bytes: None,
         };
         let res = execute_simctl_streaming(&parsed, &ctx);
-        if let Some(raw_bytes) = res.raw_stdout
-            && io::stdout().lock().write_all(&raw_bytes).is_err()
-        {
-            return 1;
-        }
         if !res.stdout.is_empty() {
             let mut out = io::stdout().lock();
             if out.write_all(res.stdout.as_bytes()).is_err() || out.flush().is_err() {
@@ -1021,15 +1016,6 @@ fn handle_simctl(
         stdin_bytes: stdin_bytes.map(<[u8]>::to_vec),
     };
     let res = execute_simctl(&parsed, &ctx);
-    if let Some(raw_bytes) = res.raw_stdout
-        && let Err(err) = io::stdout().lock().write_all(&raw_bytes)
-    {
-        return CliOutcome {
-            exit_code: 1,
-            stdout: String::new(),
-            stderr: format!("simctl stdout write error: {err}\n"),
-        };
-    }
     CliOutcome {
         exit_code: res.exit_code,
         stdout: res.stdout,
