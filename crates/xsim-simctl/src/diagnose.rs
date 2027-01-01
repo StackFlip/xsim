@@ -286,7 +286,11 @@ fn xml(dict: &plist::Dictionary) -> io::Result<Vec<u8>> {
 fn device_record(device: &StoredDevice, booted: bool) -> plist::Dictionary {
     // Numbers of CoreSimulator: 1 is shut down, 3 is booted.
     let state: u64 = if booted { 3 } else { 1 };
-    let booted_at = device.last_booted_at.as_deref();
+    // Stored as seconds since 1970.
+    let booted_at = device.last_booted_at.as_deref().and_then(|seconds| {
+        let since = Duration::from_secs(seconds.parse().ok()?);
+        UNIX_EPOCH.checked_add(since)
+    });
     let mut record: plist::Dictionary = [
         ("UDID", device.udid.as_str().into()),
         ("deviceType", device.device_type_identifier.as_str().into()),
@@ -296,14 +300,15 @@ fn device_record(device: &StoredDevice, booted: bool) -> plist::Dictionary {
     .map(|(key, value): (&str, plist::Value)| (key.to_owned(), value))
     .into_iter()
     .collect();
-    if let Some(time) = booted_at.and_then(|time| plist::Date::from_xml_format(time).ok()) {
-        record.insert("lastBootedAt".to_owned(), time.into());
+    if let Some(time) = booted_at {
+        record.insert("lastBootedAt".to_owned(), plist::Date::from(time).into());
     }
     record.insert("name".to_owned(), device.name.as_str().into());
     record.insert(
         "runtime".to_owned(),
         device.runtime_identifier.as_str().into(),
     );
+    record.insert("runtimePolicy".to_owned(), "System".into());
     record.insert("state".to_owned(), state.into());
     record
 }
@@ -604,7 +609,7 @@ mod tests {
         };
         let record = device_record(&device, false);
         assert!(!record.contains_key("lastBootedAt"));
-        device.last_booted_at = Some("2027-01-01T07:08:58Z".to_owned());
+        device.last_booted_at = Some("1798787338".to_owned());
         let record = String::from_utf8(xml(&device_record(&device, true)).unwrap()).unwrap();
         assert!(
             record.contains("<date>2027-01-01T07:08:58Z</date>"),

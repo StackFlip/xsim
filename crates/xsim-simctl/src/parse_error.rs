@@ -70,9 +70,11 @@ impl fmt::Display for SimctlParseError {
             }
             Self::UnknownAction { action, .. } => write!(f, "Unknown command '{action}'"),
             Self::MissingArg { subcommand, arg } => {
+                // Some callers name one word, others a whole piece of the usage line.
+                let (open, close) = if arg.contains('<') { ("", "") } else { ("<", ">") };
                 write!(
                     f,
-                    "missing required argument <{arg}> for simctl {subcommand}"
+                    "missing required argument {open}{arg}{close} for simctl {subcommand}"
                 )
             }
             Self::NoSuchDevice { subcommand, name } => {
