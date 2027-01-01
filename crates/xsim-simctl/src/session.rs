@@ -962,7 +962,7 @@ pub(crate) fn boot_device_with_progress(
     prepare_socket_dir(&socket_dir)?;
 
     let container_name = format!("xsim-{session_id}");
-    crate::icon_cache::prepare_docker(engine, &layout.data_dir, &image_ref, on_progress);
+    crate::icon_cache::prepare(engine, &layout.data_dir, &image_ref, on_progress);
     let (prog, argv) = build_detached_run_argv_with_options(
         &layout,
         runtime,

@@ -1706,13 +1706,11 @@ fn finish_shutdown(
     }
     // Prepare after capture, while the device is idle. Keep the boot-time
     // fallback for clones, unclean stops and unavailable runtime images.
-    if engine == ContainerEngine::Docker
-        && let Some(rt) = runtime
-    {
+    if let Some(rt) = runtime {
         let layout = device_layout(&ctx.paths, &dev.udid);
         with_stopped_device(&layout, |data| {
             let image = crate::session::resolve_detached_image(rt, &ctx.env_vars);
-            crate::icon_cache::prepare_docker(engine, data, &image, &mut |msg| {
+            crate::icon_cache::prepare(engine, data, &image, &mut |msg| {
                 writeln!(warnings, "warning: {msg}").ok();
             });
         });
