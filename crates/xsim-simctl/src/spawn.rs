@@ -70,8 +70,7 @@ pub(crate) fn exec_spawn(
             }
         }
         Err(out) if out.exit_code == EXIT_INVALID_STATE => {
-            return NsError::sim(405)
-                .outcome(&["Process spawn via launchd failed because device is not booted."]);
+            return not_booted_for_spawn(ctx, selector);
         }
         Err(out) => return out,
     };
@@ -88,6 +87,7 @@ pub(crate) fn exec_spawn(
     });
     let program = match Program::locate(&record.session_dir, root.as_deref(), binary) {
         Ok(Some(program)) => program,
+        Ok(None) if options.standalone => return no_such_standalone_program(),
         Ok(None) => return no_such_file(),
         Err(err) => return SimctlOutcome::err(1, format!("simctl spawn {binary}: {err}")),
     };
@@ -144,6 +144,32 @@ fn start_alone(
     let started = Standalone::start(ctx, runtime, &dev)
         .map_err(|e| SimctlOutcome::err(1, format!("simctl spawn --standalone: {e}")))?;
     Ok((dev, started, runtimes))
+}
+
+/// The answer for a stopped device without `--standalone`.
+fn not_booted_for_spawn(ctx: &SimctlContext, selector: &str) -> SimctlOutcome {
+    let what = "Process spawn via launchd failed because device is not booted.";
+    match resolve_device_and_session(ctx, selector) {
+        Ok((dev, ..)) => NsError::sim(405).outcome_from(
+            &[what],
+            NsError::new("com.apple.SimLaunchHostService.RequestError", 3),
+            &[&format!(
+                "Bad or unknown session: com.apple.CoreSimulator.SimDevice.{}",
+                dev.udid
+            )],
+        ),
+        Err(_) => NsError::sim(405).outcome(&[what]),
+    }
+}
+
+/// A Mac runs a standalone program itself, not with the `launchd` of iOS, and says so.
+fn no_such_standalone_program() -> SimctlOutcome {
+    let what = "Process spawn via posix_spawn() failed.";
+    NsError::posix(2).request(
+        what,
+        "The operation couldn’t be completed. No such file or directory",
+        "No such file or directory",
+    )
 }
 
 /// Whether iOS refused the file, as it does with a program of this computer.
@@ -550,6 +576,21 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn a_missing_standalone_program_gets_apples_answer() {
+        let outcome = no_such_standalone_program();
+        assert_eq!(outcome.exit_code, 2);
+        assert_eq!(
+            outcome.stderr,
+            "An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=2):\n\
+             Process spawn via posix_spawn() failed.\n\
+             No such file or directory\n\
+             Underlying error (domain=NSPOSIXErrorDomain, code=2):\n\
+             \tThe operation couldn’t be completed. No such file or directory\n\
+             \tNo such file or directory\n"
+        );
+    }
 
     #[test]
     fn says_how_to_attach_to_a_program_that_waits() {
