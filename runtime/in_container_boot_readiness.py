@@ -863,6 +863,21 @@ def check_image_arch(simulator_arch: str, library: Path = IMAGE_KERNEL_LIBRARY) 
 HOST_LIBRARIES = Path("/usr/libexec/darling/usr/lib/system")
 
 
+def load_commands(library: Path) -> list[bytes]:
+    """Return the start of each architecture of a library."""
+    with library.open("rb") as handle:
+        header = handle.read(4096)
+        magic, count = struct.unpack_from(">2I", header)
+        starts = [0]
+        if magic == 0xCAFEBABE:
+            starts = [struct.unpack_from(">I", header, 16 + 20 * index)[0] for index in range(count)]
+        commands = []
+        for start in starts:
+            handle.seek(start)
+            commands.append(handle.read(32 * 1024))
+    return commands
+
+
 def stage_host_libraries(
     prefix: Path, sim_kernel: Path, cached: Mapping[str, Mapping[str, object]], libraries: Path = HOST_LIBRARIES
 ) -> bool:
@@ -878,7 +893,7 @@ def stage_host_libraries(
         # An older xsim prepared this runtime. The kernel library itself must then get the fork handlers of libSystem,
         # and dyld does that only for this section name. Apple's cache builder refuses a library that has it.
         kernel = (libraries / copy.name).read_bytes()
-        renamed = kernel.replace(b"__libc_record\0\0\0", b"__interpose\0\0\0\0\0", 1)
+        renamed = kernel.replace(b"__libc_record\0\0\0", b"__interpose\0\0\0\0\0")
         if renamed != kernel:
             copy.parent.mkdir(parents=True, exist_ok=True)
             copy.write_bytes(renamed)
@@ -886,9 +901,8 @@ def stage_host_libraries(
     for library, identity in cached.items():
         # LC_UUID and its size, then the UUID itself.
         command = struct.pack("<2I", 0x1B, 24) + bytes.fromhex(str(identity["uuid"]))
-        with (libraries / Path(library).name).open("rb") as handle:
-            if command not in handle.read(32 * 1024):
-                return False
+        if not any(command in commands for commands in load_commands(libraries / Path(library).name)):
+            return False
     if cached:
         records.mkdir(parents=True)
     for library, identity in cached.items():

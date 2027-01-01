@@ -19,6 +19,14 @@ def library(number: int, extra: bytes = b"") -> bytes:
     return bytes(40) + struct.pack("<2I", 0x1B, 24) + bytes([number] * 16) + extra
 
 
+def universal(x86_64: bytes, arm64: bytes) -> bytes:
+    """Return a library with two architectures, as in an image that runs arm64 iOS on an x86_64 computer."""
+    header = struct.pack(">2I", 0xCAFEBABE, 2)
+    for index, cpu in enumerate((0x01000007, 0x0100000C), start=1):
+        header += struct.pack(">5I", cpu, 3, index * 0x10000, 0x10000, 12)
+    return header.ljust(0x10000, b"\0") + x86_64.ljust(0x10000, b"\0") + arm64
+
+
 class StageHostLibrariesTests(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -52,6 +60,13 @@ class StageHostLibrariesTests(unittest.TestCase):
         (self.libraries / "libsystem_pthread.dylib").write_bytes(library(9))
         self.assertFalse(self.stage(self.cached))
         self.assertFalse(self.records.exists())
+
+    def test_finds_the_cached_library_in_a_universal_one(self) -> None:
+        for number, path in enumerate(prepare_runtime.HOST_LIBRARIES, start=1):
+            (self.libraries / Path(path).name).write_bytes(universal(library(9), library(number)))
+        self.assertTrue(self.stage(self.cached))
+        (self.libraries / "libsystem_pthread.dylib").write_bytes(universal(library(9), library(8)))
+        self.assertFalse(self.stage(self.cached))
 
     def test_a_cache_with_stand_ins_has_no_records(self) -> None:
         self.assertFalse(self.stage({}))
@@ -124,6 +139,11 @@ class CachedHostLibrariesTests(unittest.TestCase):
         for number, path in enumerate(prepare_runtime.HOST_LIBRARIES, start=1):
             (system / Path(path).name).write_bytes(library(number))
         self.assertEqual(prepare_runtime.image_host_libraries(self.root / "darling", "x86_64"), self.uuids)
+        for number, path in enumerate(prepare_runtime.HOST_LIBRARIES, start=1):
+            (system / Path(path).name).write_bytes(universal(library(9), library(number)))
+        self.assertEqual(prepare_runtime.image_host_libraries(self.root / "darling", "arm64"), self.uuids)
+        interposing = library(1, b"__interpose".ljust(16, b"\0") + b"__DATA".ljust(16, b"\0"))
+        (system / "libsystem_kernel.dylib").write_bytes(universal(library(9), interposing))
         self.assertEqual(prepare_runtime.image_host_libraries(self.root / "darling", "arm64"), {})
         (system / "libsystem_kernel.dylib").write_bytes(bytes(100))
         with self.assertRaisesRegex(ValueError, "No UUID"):
@@ -144,10 +164,6 @@ class CachedHostLibrariesTests(unittest.TestCase):
         self.assertEqual(prepare_runtime.image_host_libraries(self.root, "x86_64"), self.uuids)
         script = prepare_runtime.dyld_cache_script("x86_64", darling_root=self.root)
         self.assertNotIn("XSIM_DYLD_STUB_LIBS_DIR", script)
-
-    def test_arm64_always_uses_stand_ins(self) -> None:
-        script = prepare_runtime.dyld_cache_script("arm64", darling_root=self.root)
-        self.assertIn("XSIM_DYLD_STUB_LIBS_DIR=", script)
 
 
 if __name__ == "__main__":

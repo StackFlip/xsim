@@ -240,17 +240,18 @@ def sysroot_arch(sysroot_dir: Path) -> str:
     raise ValueError(f"Expected a thin x86_64 or arm64 Mach-O library: {library}")
 
 
-def _macho_cpu_types(header: bytes) -> set[int]:
-    """Return the CPU types of a thin or universal Mach-O file; empty when it is neither or cut short."""
+def _macho_slices(header: bytes) -> dict[int, int]:
+    """Return where each CPU type starts in a thin or universal Mach-O file; empty when it is neither or cut short."""
     if len(header) < 8:
-        return set()
+        return {}
     magic, cpu = struct.unpack_from("<2I", header)
     if magic == MachOImage.MH_MAGIC_64:
-        return {cpu}
+        return {cpu: 0}
     magic, count = struct.unpack_from(">2I", header)
     if magic != 0xCAFEBABE or len(header) < 8 + 20 * count:
-        return set()
-    return {struct.unpack_from(">I", header, 8 + 20 * index)[0] for index in range(count)}
+        return {}
+    entries = [struct.unpack_from(">3I", header, 8 + 20 * index) for index in range(count)]
+    return {cpu: offset for cpu, _, offset in reversed(entries)}
 
 
 def display_arch(sysroot_dir: Path) -> str:
@@ -261,7 +262,7 @@ def display_arch(sysroot_dir: Path) -> str:
     """
     library = sysroot_dir / "usr/lib/libSystem.B.dylib"
     with library.open("rb") as handle:
-        cpus = _macho_cpu_types(handle.read(4096))
+        cpus = _macho_slices(handle.read(4096))
     for arch in ("x86_64", "arm64"):
         if CPU_TYPES[arch] in cpus:
             return arch
@@ -849,22 +850,26 @@ def dyld_cache_images(header_path: Path, arch: str) -> dict[str, CachedImage]:
 
 # These come from the image, not from the iOS runtime.
 HOST_LIBRARIES = tuple(f"/usr/lib/system/libsystem_{name}.dylib" for name in ("kernel", "platform", "pthread"))
-# dyld_sim patches references to stand-ins in every process when the image libraries cannot be cached.
-REAL_HOST_LIBRARIES_ARCH = "x86_64"
 UUID_COMMAND = re.compile(rb"\x1b\x00{3}\x18\x00{3}(.{16})", re.DOTALL)
 LOAD_COMMANDS_LIMIT = 32 * 1024
 
 
 def image_host_libraries(darling_root: Path, arch: str) -> dict[str, str]:
     """Return the UUIDs of the image's libraries that belong in the shared cache."""
-    if arch != REAL_HOST_LIBRARIES_ARCH:
-        return {}
     # Apple's builder excludes libraries that interpose. Without the kernel it drops every dependent library too.
     # Match the fixed-width section and segment names together in the Mach-O load commands.
-    with (darling_root / HOST_LIBRARIES[0].lstrip("/")).open("rb") as kernel:
-        if struct.pack("<16s16s", b"__interpose", b"__DATA") in kernel.read(LOAD_COMMANDS_LIMIT):
-            return {}
-    return {path: _library_uuid(darling_root / path.lstrip("/"), 0) for path in HOST_LIBRARIES}
+    interposes = struct.pack("<16s16s", b"__interpose", b"__DATA")
+    uuids: dict[str, str] = {}
+    for library in HOST_LIBRARIES:
+        path = darling_root / library.lstrip("/")
+        with path.open("rb") as fh:
+            # An image for arm64 on an x86_64 computer has universal libraries.
+            start = _macho_slices(fh.read(4096)).get(CPU_TYPES[arch], 0)
+            fh.seek(start)
+            if library == HOST_LIBRARIES[0] and interposes in fh.read(LOAD_COMMANDS_LIMIT):
+                return {}
+        uuids[library] = _library_uuid(path, start)
+    return uuids
 
 
 def _library_uuid(path: Path, offset: int) -> str:

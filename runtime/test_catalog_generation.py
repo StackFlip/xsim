@@ -43,7 +43,8 @@ class GenerationTests(unittest.TestCase):
 
     def test_cache_builder_needs_no_login_shell(self) -> None:
         # The image has no /bin/zsh, the default login shell of accounts other than root.
-        script = prepare_worker.prep.dyld_cache_script("arm64", darling_root=Path("/unused"))
+        with mock.patch.object(prepare_worker.prep, "image_host_libraries", return_value={}):
+            script = prepare_worker.prep.dyld_cache_script("arm64", darling_root=Path("/unused"))
         self.assertIn(" -arch arm64 ", script)
         self.assertNotIn("darling shell", script)
         self.assertIn("darling exec /usr/libexec/darling/usr/bin/env DYLD_LIBRARY_PATH=", script)
