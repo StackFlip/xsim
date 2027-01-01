@@ -6,19 +6,39 @@ use xsim_runtime::{DiscoveredRuntime, device_type_identifier_for_name};
 use crate::{DeviceTypeEntry, SupportedDeviceTypeEntry};
 
 const PROFILES: &str = "Library/Developer/CoreSimulator/Profiles/DeviceTypes";
-/// Each iPhone with the first iOS version that it came with.
+/// Each iPhone with the first iOS version that it came with, in the order of `simctl list` on a Mac.
 const IPHONES: &[(&str, [u8; 3])] = &[
-    ("iPhone 11", [13, 0, 0]),
-    ("iPhone 13", [15, 0, 0]),
-    ("iPhone 14", [16, 0, 0]),
-    ("iPhone 15", [17, 0, 0]),
-    ("iPhone 16", [18, 0, 0]),
+    ("iPhone 17 Pro", [26, 0, 0]),
+    ("iPhone 17 Pro Max", [26, 0, 0]),
+    ("iPhone 17e", [26, 3, 0]),
+    ("iPhone Air", [26, 0, 0]),
+    ("iPhone 17", [26, 0, 0]),
     ("iPhone 16 Pro", [18, 0, 0]),
     ("iPhone 16 Pro Max", [18, 0, 0]),
-    ("iPhone 17", [26, 0, 0]),
-    ("iPhone 17 Pro", [26, 0, 0]),
-    ("iPhone 17e", [26, 3, 0]),
+    ("iPhone 16e", [18, 3, 0]),
+    ("iPhone 16", [18, 0, 0]),
+    ("iPhone 16 Plus", [18, 0, 0]),
+    ("iPhone 15 Pro", [17, 0, 0]),
+    ("iPhone 15 Pro Max", [17, 0, 0]),
+    ("iPhone 15", [17, 0, 0]),
+    ("iPhone 15 Plus", [17, 0, 0]),
+    ("iPhone 14 Pro", [16, 0, 0]),
+    ("iPhone 14 Pro Max", [16, 0, 0]),
+    ("iPhone 14", [16, 0, 0]),
+    ("iPhone 14 Plus", [16, 0, 0]),
     ("iPhone SE (3rd generation)", [15, 4, 0]),
+    ("iPhone 13 Pro", [15, 0, 0]),
+    ("iPhone 13 Pro Max", [15, 0, 0]),
+    ("iPhone 13", [15, 0, 0]),
+    ("iPhone 13 mini", [15, 0, 0]),
+    ("iPhone 12 Pro", [14, 1, 0]),
+    ("iPhone 12 Pro Max", [14, 1, 0]),
+    ("iPhone 12", [14, 1, 0]),
+    ("iPhone 12 mini", [14, 1, 0]),
+    ("iPhone SE (2nd generation)", [13, 4, 1]),
+    ("iPhone 11 Pro", [13, 0, 0]),
+    ("iPhone 11 Pro Max", [13, 0, 0]),
+    ("iPhone 11", [13, 0, 0]),
 ];
 
 /// The model of a device type whose description is complete.
@@ -147,7 +167,6 @@ pub(crate) fn installed(rt: &DiscoveredRuntime) -> Vec<DeviceTypeEntry> {
         // Nobody says which versions it supports, but it works with this one.
         entries.push(entry(rt, root, names, version_parts(&rt.version)));
     }
-    entries.sort_by(|a, b| a.identifier.cmp(&b.identifier));
     entries
 }
 
@@ -230,9 +249,9 @@ mod tests {
         assert_eq!(
             from_own,
             [
-                ("iPhone 13".to_owned(), true),
-                ("iPhone 14".to_owned(), false),
                 ("iPhone 17e".to_owned(), false),
+                ("iPhone 14".to_owned(), false),
+                ("iPhone 13".to_owned(), true),
             ]
         );
         assert!(select(runtime, "iPhone 15").is_none());

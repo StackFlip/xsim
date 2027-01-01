@@ -1058,7 +1058,7 @@ fn installed_iphone_profiles_match_runtime_and_create_by_name_or_id()
         }
         profile.insert(
             "modelIdentifier".into(),
-            plist::Value::String("iPhone12,1".into()),
+            plist::Value::String(entry.model_identifier.clone()),
         );
         plist::Value::Dictionary(profile).to_file_binary(resources.join("profile.plist"))?;
     }

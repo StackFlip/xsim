@@ -23,11 +23,17 @@ impl Mask {
 
 /// Pixels of the shorter and the longer side, and the corner radius in pixels. The radii are the ones
 /// in `runtime/device_types.py`. Every other screen here has square corners.
-const ROUNDED: [((u32, u32), f64); 5] = [
+const ROUNDED: [((u32, u32), f64); 10] = [
     ((828, 1792), 83.0),
+    // The iPhone 12 mini and 13 mini draw as many pixels and have a slightly larger radius, 132.
+    ((1125, 2436), 117.0),
     ((1170, 2532), 142.0),
     ((1179, 2556), 165.0),
     ((1206, 2622), 186.0),
+    ((1242, 2688), 117.0),
+    ((1260, 2736), 186.0),
+    ((1284, 2778), 160.0),
+    ((1290, 2796), 165.0),
     ((1320, 2868), 186.0),
 ];
 
@@ -311,6 +317,8 @@ mod tests {
         for line in table
             .lines()
             .filter(|line| line.trim_start().starts_with("Phone(\""))
+            // See the note in the table.
+            .filter(|line| !line.contains(" mini\""))
         {
             let after_name = line.split("\", ").nth(3).unwrap();
             let fields: Vec<&str> = after_name.split([',', ')']).map(str::trim).collect();
@@ -330,6 +338,6 @@ mod tests {
             );
             seen += 1;
         }
-        assert!(seen >= 11, "{seen}");
+        assert!(seen >= 29, "{seen}");
     }
 }

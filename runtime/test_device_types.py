@@ -20,7 +20,13 @@ UIKIT_SCREENS = {
     (1170, 2532, 390, 844, 47.333),
     (1179, 2556, 393, 852, 55.0),
     (1206, 2622, 402, 874, 62.0),
+    (1260, 2736, 420, 912, 62.0),
     (1320, 2868, 440, 956, 62.0),
+    (1125, 2436, 375, 812, 39.0),
+    (1125, 2436, 375, 812, 44.0),
+    (1242, 2688, 414, 896, 39.0),
+    (1284, 2778, 428, 926, 53.333),
+    (1290, 2796, 430, 932, 55.0),
     (750, 1334, 375, 667, 0.0),
 }
 
@@ -48,6 +54,9 @@ class DeviceTypeTests(unittest.TestCase):
             self.assertRegex(phone.model, r"\AiPhone\d+,\d+\Z")
             self.assertFalse(phone.board.endswith("AP"), phone.name)
             self.assertRegex(phone.identifier, r"\Acom\.apple\.CoreSimulator\.SimDeviceType\.iPhone-[\w-]+\Z")
+        by_name = {phone.name: phone.identifier.rpartition(".")[2] for phone in device_types.PHONES}
+        self.assertEqual(by_name["iPhone SE (2nd generation)"], "iPhone-SE--2nd-generation-")
+        self.assertEqual(by_name["iPhone SE (3rd generation)"], "iPhone-SE-3rd-generation")
 
     def test_only_a_home_button_phone_has_a_square_screen(self) -> None:
         for phone in device_types.PHONES:
@@ -56,10 +65,10 @@ class DeviceTypeTests(unittest.TestCase):
             square = phone.name.startswith("iPhone SE")
             self.assertEqual("DeviceCornerRadius" not in answers, square, phone.name)
             self.assertEqual(answers["HomeButtonType"], 1 if square else 2, phone.name)
-            self.assertEqual(answers["subtype"], 569 if square else phone.height, phone.name)
+            self.assertEqual(answers["subtype"], 569 if square else phone.panel[1], phone.name)
 
     def test_the_memory_class_follows_the_memory(self) -> None:
-        classes = {4: 3, 6: 6, 8: 8, 12: 12}
+        classes = {3: 3, 4: 3, 6: 6, 8: 8, 12: 12}
         for phone in device_types.PHONES:
             answers = phone.capabilities()["capabilities"]
             assert isinstance(answers, dict)
@@ -94,11 +103,11 @@ class DeviceTypeTests(unittest.TestCase):
             self.assertGreaterEqual(phone.gpu, 2, phone.name)  # Apple1 is the only family without it.
 
     def test_the_dynamic_island_follows_the_specification(self) -> None:
-        # Among our phones, the screens with the rounder corners are the ones that have it.
         for phone in device_types.PHONES:
             answers = phone.capabilities()["capabilities"]
             assert isinstance(answers, dict)
-            self.assertEqual(answers.get("DeviceSupportsDynamicIsland") is True, phone.corner_radius >= 55, phone.name)
+            island = re.fullmatch(r"iPhone (14 Pro( Max)?|1[5-7]( Plus| Pro( Max)?)?|Air)", phone.name) is not None
+            self.assertEqual(answers.get("DeviceSupportsDynamicIsland") is True, island, phone.name)
 
     def test_lists_have_the_margins_of_the_phone(self) -> None:
         wide = {}
@@ -109,10 +118,8 @@ class DeviceTypeTests(unittest.TestCase):
         # Published measurements: 20 points on the iPhone 11, 12 and 13, and 16 on phones with a Home button.
         self.assertTrue(wide["iPhone 11"] and wide["iPhone 13"])
         self.assertFalse(wide["iPhone SE (3rd generation)"])
-        self.assertEqual(
-            [name for name, large in wide.items() if not large],
-            [device_types.NARROW_LISTS, "iPhone SE (3rd generation)"],
-        )
+        home_button = {"iPhone SE (2nd generation)", "iPhone SE (3rd generation)"}
+        self.assertEqual({name for name, large in wide.items() if not large}, device_types.NARROW_LISTS | home_button)
 
     def test_cameras_are_not_promised(self) -> None:
         for phone in device_types.PHONES:
@@ -121,7 +128,9 @@ class DeviceTypeTests(unittest.TestCase):
             self.assertEqual([name for name in answers if "camera" in name], [], phone.name)
 
     def test_the_radius_fits_in_the_32_bits_that_ios_reads(self) -> None:
-        for phone in device_types.PHONES[:-1]:
+        for phone in device_types.PHONES:
+            if not phone.corner_radius:
+                continue
             answers = phone.capabilities()["capabilities"]
             assert isinstance(answers, dict)
             radius = answers["DeviceCornerRadius"]

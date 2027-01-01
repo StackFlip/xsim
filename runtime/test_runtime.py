@@ -5714,6 +5714,28 @@ class DeviceProfileTests(unittest.TestCase):
                 self.assertEqual(manifest["coresim"]["device_type_name"], "iPhone 17e")
                 self.assertEqual(env["SIMULATOR_ARCHS"], "x86_64")
 
+    def test_a_mini_draws_more_than_its_screen_shows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            write_device_types(Path(tmp))
+            for name, scale, panel, canvas in (
+                ("iPhone 13 mini", "", ["1080", "2340", "3"], "1125x2436"),
+                ("iPhone 13 mini", "1", ["360", "780", "1"], "375x812"),
+                ("iPhone 13", "", ["1170", "2532", "3"], None),
+            ):
+                manifest = {"coresim": {"device_profile_rel": "unused"}}
+                with mock.patch.dict(os.environ, {"XSIM_DEVICE_TYPE_NAME": name, "XSIM_DISPLAY_SCALE": scale}):
+                    env = in_container_boot.build_base_environment(
+                        runtime_root=Path(tmp),
+                        coresim_root=Path(tmp),
+                        manifest=manifest,
+                        data_darwin="/data",
+                        host_home_darwin="/home",
+                        udid="sample",
+                        dyld_cache_darwin=None,
+                    )
+                self.assertEqual([env[f"SIMULATOR_MAINSCREEN_{k}"] for k in ("WIDTH", "HEIGHT", "SCALE")], panel)
+                self.assertEqual(env.get(in_container_boot.CANVAS_KEY), canvas)
+
     def test_own_description_comes_before_the_one_from_xcode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             prepared, xcode = Path(tmp) / "prepared", Path(tmp) / "xcode"

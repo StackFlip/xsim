@@ -1,6 +1,6 @@
 //! Execution engine dispatching `SimctlCommand` into device store, OCI session, and Apple-format output.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
@@ -391,13 +391,12 @@ fn exec_list(
 }
 
 fn build_device_type_entries(runtimes: &[DiscoveredRuntime]) -> Vec<DeviceTypeEntry> {
-    let mut out: Vec<_> = runtimes
+    let mut seen = BTreeSet::new();
+    runtimes
         .iter()
         .flat_map(crate::device_types::installed)
-        .collect();
-    out.sort_by(|a, b| a.identifier.cmp(&b.identifier));
-    out.dedup_by(|a, b| a.identifier == b.identifier);
-    out
+        .filter(|entry| seen.insert(entry.identifier.clone()))
+        .collect()
 }
 
 /// Add how much disk space each simulator takes.
