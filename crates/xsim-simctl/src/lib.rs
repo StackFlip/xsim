@@ -136,7 +136,7 @@ pub enum RuntimeChoice {
     /// A UUID, identifier, version or build.
     Named(String),
     /// Those that no simulator used for this many days.
-    UnusedForDays(u64),
+    UnusedForDays(String),
 }
 
 /// Operation requested under `simctl runtime`.

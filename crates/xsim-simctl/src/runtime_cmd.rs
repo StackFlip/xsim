@@ -207,7 +207,7 @@ fn parse_runtime_delete(args: &[String]) -> Result<RuntimeAction, SimctlParseErr
                     subcommand: "runtime delete",
                     arg: "days",
                 })?;
-                RuntimeChoice::UnusedForDays(days.parse().map_err(|_| unknown(days))?)
+                RuntimeChoice::UnusedForDays(days.clone())
             }
             "all" => RuntimeChoice::All,
             option if option.starts_with('-') => return Err(unknown(arg)),
@@ -474,7 +474,12 @@ fn delete_runtimes(
                 SimctlOutcome::err(ENOENT, format!("{}\n{NOTHING}", no_such_runtime(target)))
             })?]
         }
-        RuntimeChoice::UnusedForDays(days) => {
+        RuntimeChoice::UnusedForDays(text) => {
+            // As on a Mac. With 0, this would delete every runtime.
+            let days: u64 = text.parse().unwrap_or_default();
+            if days == 0 {
+                return Err(SimctlOutcome::err(1, format!("Invalid days: {text}")));
+            }
             let limit = now_epoch_secs().saturating_sub(days.saturating_mul(24 * 60 * 60));
             let old = |runtime: &&DiscoveredRuntime| used_or_added(&state, runtime) < limit;
             state.runtimes.iter().filter(old).collect()
@@ -619,11 +624,22 @@ fn list_matches(ctx: &SimctlContext, json: bool) -> SimctlOutcome {
     if json {
         return apple_json::outcome(&matches, Slashes::Escaped);
     }
-    let mut out = String::new();
+    let mut out = "== Evaluation Results ==\n".to_owned();
     for (sdk, found) in &matches {
         push_fmt(
             &mut out,
-            format_args!("{sdk}: {}\n", found.chosen_runtime_build),
+            format_args!(
+                concat!(
+                    "{}:\n    SDK Version: {}\n    SDK Build: {}\n    Platform: {}\n    Chosen Runtime: {}\n",
+                    "        User Override: (null)\n        Preferred: (null)\n        Default: {}\n\n",
+                ),
+                sdk,
+                found.sdk_version,
+                found.sdk_build.as_deref().unwrap_or("(null)"),
+                found.platform,
+                found.chosen_runtime_build,
+                found.default_build,
+            ),
         );
     }
     SimctlOutcome::ok_text(out)
@@ -972,6 +988,32 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_number_of_days_deletes_nothing_and_matches_read_as_on_a_mac() {
+        let root = fresh_dir("days");
+        let src = root.join("prepared-src");
+        seed_prepared_src(&src, &root.join("coresim"));
+        let ctx = test_ctx(&root);
+        let run = |args: &[&str]| execute_simctl(&parse_simctl_args(&vecs(args)).unwrap(), &ctx);
+        let added = run(&["runtime", "add", &src.display().to_string()]);
+        assert_eq!(added.exit_code, EXIT_OK, "{}", added.stderr);
+        for days in ["0", "abc", "-1"] {
+            let refused = run(&["runtime", "delete", "--notUsedSinceDays", days]);
+            let answer = (refused.exit_code, refused.stderr);
+            assert_eq!(answer, (1, format!("Invalid days: {days}\n")));
+        }
+        assert!(ctx.paths.runtimes_dir.join("ios/26.5").exists());
+        assert_eq!(
+            run(&["runtime", "match", "list"]).stdout,
+            concat!(
+                "== Evaluation Results ==\niphoneos26.5:\n    SDK Version: 26.5\n    SDK Build: (null)\n",
+                "    Platform: com.apple.platform.iphoneos\n    Chosen Runtime: 23F77\n",
+                "        User Override: (null)\n        Preferred: (null)\n        Default: 23F77\n\n",
+            )
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_dry_run_names_the_runtime_and_keeps_it() {
         let root = fresh_dir("dry-run");
         let src = root.join("prepared-src");
@@ -1098,8 +1140,6 @@ mod tests {
             &["delete", "a", "b"],
             &["delete", "all", "-d", "3"],
             &["delete", "-d"],
-            &["delete", "-d", "soon"],
-            &["delete", "-d", "-1"],
             &["delete", "a", "--json-output=/tmp/x"],
             &["verify"],
             &["match"],
@@ -1111,7 +1151,7 @@ mod tests {
             parse_simctl_args(&vecs(&["runtime", "delete", "-d", "30", "--keep-asset"])).unwrap(),
             SimctlCommand::Runtime {
                 action: RuntimeAction::Delete {
-                    choice: RuntimeChoice::UnusedForDays(30),
+                    choice: RuntimeChoice::UnusedForDays("30".to_owned()),
                     dry_run: false,
                 }
             }
