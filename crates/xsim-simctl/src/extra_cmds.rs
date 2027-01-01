@@ -1355,8 +1355,10 @@ fn build_listed_app_entry(
         .and_then(|s| s.to_str())
         .unwrap_or("App")
         .to_owned();
-    let bundle_name = dict_str(dict, "CFBundleName").unwrap_or_else(|| stem.clone());
-    let display_name = localized_name(app_path)
+    let bundle_name = localized_name(app_path, "CFBundleName")
+        .or_else(|| dict_str(dict, "CFBundleName"))
+        .unwrap_or_else(|| stem.clone());
+    let display_name = localized_name(app_path, "CFBundleDisplayName")
         .or_else(|| dict_str(dict, "CFBundleDisplayName"))
         .unwrap_or_else(|| bundle_name.clone());
     let executable = dict_str(dict, "CFBundleExecutable").unwrap_or(stem);
@@ -1406,10 +1408,10 @@ fn app_tags(dict: &plist::Dictionary) -> Vec<String> {
 }
 
 /// The English name of an app, which can differ from the one in its `Info.plist`.
-fn localized_name(app_path: &Path) -> Option<String> {
+fn localized_name(app_path: &Path, key: &str) -> Option<String> {
     let name = |path: &Path| {
         let strings = read_app_plist(path).ok()?;
-        dict_str(strings.as_dictionary()?, "CFBundleDisplayName")
+        dict_str(strings.as_dictionary()?, key)
     };
     name(&app_path.join("en.lproj/InfoPlist.strings"))
         .or_else(|| name(&app_path.join("Base.lproj/InfoPlist.strings")))
@@ -1539,7 +1541,7 @@ mod app_list_tests {
         );
         fs::write(
             apps.join("Bridge.app/en.lproj/InfoPlist.strings"),
-            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleDisplayName</key><string>Watch</string></dict></plist>",
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleDisplayName</key><string>Watch</string><key>CFBundleName</key><string>Watch app</string></dict></plist>",
         )
         .unwrap();
         seed_app(
@@ -1559,6 +1561,7 @@ mod app_list_tests {
         assert_eq!(hidden, [true, true, false, true]);
         let watch = &found["a.watch"];
         assert_eq!(watch.cf_bundle_display_name, "Watch");
+        assert_eq!(watch.cf_bundle_name, "Watch app");
         assert_eq!(watch.bundle_container, None);
         // A space in a path is not a space in a URL.
         assert!(watch.bundle.starts_with("file:///"), "{}", watch.bundle);
