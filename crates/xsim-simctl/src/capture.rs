@@ -664,9 +664,6 @@ impl Drop for Corners {
 
 impl Movie {
     fn start(path: &Path, corners: Option<&Corners>) -> Result<Self, String> {
-        let is_mov = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("mov"));
         let mut command = ffmpeg();
         command.args(["-f", "flv", "-i", "pipe:0"]);
         if let Some(corners) = corners {
@@ -680,8 +677,8 @@ impl Movie {
             command.args(["-c:v", "copy"]);
         }
         let mut ffmpeg = command
-            .args(["-movflags", "+faststart", "-f"])
-            .arg(if is_mov { "mov" } else { "mp4" })
+            // Apple's tool writes a QuickTime movie under every name, also `.mp4`.
+            .args(["-movflags", "+faststart", "-f", "mov"])
             .arg(path)
             .spawn()
             .map_err(|err| format!("ffmpeg, which writes the movie, did not start: {err}"))?;
@@ -1016,7 +1013,7 @@ mod tests {
         let size = (828, 1792);
         let root = PathBuf::from(format!("/tmp/xsim-corners-{}", process::id()));
         fs::create_dir_all(&root).unwrap();
-        let path = root.join("clip.mov");
+        let path = root.join("clip.mp4");
         let corners = Corners::new(&path, Mask::Black, size).unwrap().unwrap();
         let mut encoder = H264StreamEncoder::new(PathBuf::from("ffmpeg"));
         let mut movie = Movie::start(&path, Some(&corners)).unwrap();
@@ -1033,6 +1030,8 @@ mod tests {
             "only the movie stays"
         );
         assert!((1.4..2.5).contains(&movie_secs(&path)), "the times stay");
+        let kind = fs::read(&path).unwrap().get(4..12).unwrap().to_vec();
+        assert_eq!(kind, b"ftypqt  ", "a QuickTime movie, as on a Mac");
 
         let mut first = ffmpeg();
         first.arg("-i").arg(&path).args(["-frames:v", "1"]);

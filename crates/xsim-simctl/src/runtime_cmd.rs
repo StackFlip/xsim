@@ -542,13 +542,52 @@ fn verify(ctx: &SimctlContext, target: &str) -> Result<SimctlOutcome, SimctlOutc
     ))
 }
 
-/// Which runtime an SDK of a version gets. There is no Xcode here whose SDK could be named too.
+/// The iOS SDK that programs here are built with.
+#[derive(Debug, PartialEq, Eq)]
+struct IosSdk {
+    build: String,
+    version: String,
+    directory: PathBuf,
+}
+
+/// The installed SDK for iOS `major.minor` of `version`: from `XSIM_IOS_SDK_ROOT` or the Swift SDK that `xtool` installs.
+fn find_ios_sdk(env_vars: &BTreeMap<String, String>, version: &str) -> Option<IosSdk> {
+    const SDKS: &str = "Platforms/iPhoneOS.platform/Developer/SDKs";
+    let (major, rest) = version.split_once('.')?;
+    let name = format!("iPhoneOS{major}.{}.sdk", rest.split('.').next()?);
+    let set = |key: &str| env_vars.get(key).filter(|value| !value.is_empty());
+    let chosen = set("XSIM_IOS_SDK_ROOT").map(PathBuf::from);
+    let swift =
+        set("HOME").map(|home| Path::new(home).join(".swiftpm/swift-sdks/darwin.artifactbundle"));
+    chosen.into_iter().chain(swift).find_map(|root| {
+        ["", "Developer", "Contents/Developer"]
+            .iter()
+            .find_map(|below| read_sdk(root.join(below).join(SDKS).join(&name)))
+    })
+}
+
+fn read_sdk(directory: PathBuf) -> Option<IosSdk> {
+    let file = directory.join("System/Library/CoreServices/SystemVersion.plist");
+    let value = plist::Value::from_file(file).ok()?;
+    let text = |key: &str| Some(value.as_dictionary()?.get(key)?.as_string()?.to_owned());
+    Some(IosSdk {
+        build: text("ProductBuildVersion")?,
+        version: text("ProductVersion")?,
+        directory,
+    })
+}
+
+/// Which runtime an SDK of a version gets. The SDK itself is named when one is installed.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeMatch {
     chosen_runtime_build: String,
     default_build: String,
     platform: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sdk_build: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sdk_directory: Option<PathBuf>,
     sdk_version: String,
 }
 
@@ -561,11 +600,18 @@ fn list_matches(ctx: &SimctlContext, json: bool) -> SimctlOutcome {
         .runtimes
         .iter()
         .map(|runtime| {
+            let sdk = find_ios_sdk(&ctx.env_vars, &runtime.version);
+            let (sdk_build, sdk_directory, sdk_version) = match sdk {
+                Some(sdk) => (Some(sdk.build), Some(sdk.directory), sdk.version),
+                None => (None, None, runtime.version.clone()),
+            };
             let found = RuntimeMatch {
                 chosen_runtime_build: runtime.build_version.clone(),
                 default_build: runtime.build_version.clone(),
                 platform: "com.apple.platform.iphoneos",
-                sdk_version: runtime.version.clone(),
+                sdk_build,
+                sdk_directory,
+                sdk_version,
             };
             (format!("iphoneos{}", runtime.version), found)
         })
@@ -1003,6 +1049,37 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(matches["iphoneos26.5"]["chosenRuntimeBuild"], "23F77");
         assert!(ctx.paths.runtimes_dir.join("ios/26.5").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_match_names_the_installed_sdk_of_the_same_version() {
+        let root = fresh_dir("match-sdk");
+        let sdks = "Developer/Platforms/iPhoneOS.platform/Developer/SDKs";
+        let sdk = root.join(".swiftpm/swift-sdks/darwin.artifactbundle");
+        let sdk = sdk.join(sdks).join("iPhoneOS26.5.sdk");
+        let services = sdk.join("System/Library/CoreServices");
+        fs::create_dir_all(&services).unwrap();
+        let home = BTreeMap::from([("HOME".to_owned(), root.display().to_string())]);
+        // An SDK that doesn't say what it is isn't named.
+        assert_eq!(find_ios_sdk(&home, "26.5"), None);
+        let keys = [
+            ("ProductBuildVersion", "23F81a"),
+            ("ProductVersion", "26.5.1"),
+        ];
+        let keys: BTreeMap<_, _> = keys.into_iter().collect();
+        plist::to_file_xml(services.join("SystemVersion.plist"), &keys).unwrap();
+        let found = find_ios_sdk(&home, "26.5").unwrap();
+        assert_eq!(found, find_ios_sdk(&home, "26.5.2").unwrap());
+        assert_eq!(
+            (found.build.as_str(), found.version.as_str()),
+            ("23F81a", "26.5.1")
+        );
+        assert_eq!(found.directory, sdk);
+        for other in ["26.4", "27.0", "26", ""] {
+            assert_eq!(find_ios_sdk(&home, other), None, "{other}");
+        }
+        assert_eq!(find_ios_sdk(&BTreeMap::new(), "26.5"), None);
         fs::remove_dir_all(&root).unwrap();
     }
 

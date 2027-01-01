@@ -419,7 +419,7 @@ tools, which can use the same simulator at the same time.
 | `XSIM_BOOTSTRAP_LAUNCH_TIMEOUT_SECS`, `XSIM_APPCTL_INSTALL_TIMEOUT_SECS` | Guest child settings, 10-900 whole seconds. The first, also the limit of the boot step that registers the host services, defaults to 120, and the installer wait to 300. `simctl install` sets these to 600 and 300 respectively. |
 | `XSIM_XCTEST_HOSTED_TIMEOUT_SECS`, `XSIM_XCTEST_TIMEOUT_SECS` | [Hosted tests](../runtime/xctest_runner.py) use the first valid positive integer seconds in this order. Without either, `--replace-dead` uses 120 s and ordinary runs have no overall command deadline. |
 | `XSIM_IOS_SDK`, `XSIM_SWIFTC` | Paths to `iPhoneSimulator.sdk` and `swiftc` for preparation and corpus builds. Explicit tool arguments win. Fallbacks include the Swift SDK bundle and `PATH` respectively. |
-| `XSIM_IOS_SDK_ROOT` | XCTest developer tools search root before the Apple Artifact Store and Swift SDK bundle. Explicit SDK root overrides discovery. |
+| `XSIM_IOS_SDK_ROOT` | XCTest developer tools search root before the Apple Artifact Store and Swift SDK bundle. Explicit SDK root overrides discovery. `simctl runtime match list` also looks here for the iOS SDK that it names. |
 | `XSIM_APFS_FUSE`, `XSIM_LZFSE_LIB` | Optional executable and decompression library paths for the iOS 27 scan and download tools. Explicit `--apfs-fuse` and `--lzfse-lib` take precedence. |
 | `XSIM_COORDINATOR_MULTI_OS_APPROVED` | Unset by default. The download tool requires both `1` and `--coordinator-approved-multi-os` for non-iOS assets. |
 | `XSIM_DYNARMIC_SRC_DIR` | ARM64 JIT source dependency path when no CMake cache path is supplied. |

@@ -2537,7 +2537,8 @@ fn exec_io(
             mask,
             display_named,
         } => {
-            if interactive && !display_named {
+            let refused = !force && output_path.exists();
+            if interactive && !display_named && !refused {
                 let display = crate::capture::display_uuid(&dev.udid);
                 let note = crate::capture::default_display_note(&display);
                 drop(std::io::Write::write_all(
