@@ -1,4 +1,5 @@
 //! Screenshots and screen recordings of a booted simulator (`simctl io screenshot|recordVideo`).
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -34,6 +35,14 @@ const PACKET_WAIT: Duration = Duration::from_secs(5);
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(10);
 /// How long the end of a recording waits for a picture of the final screen.
 const LAST_FRAME_WAIT: Duration = Duration::from_secs(1);
+
+/// How `io recordVideo` encodes the movie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MovieCodec {
+    #[default]
+    Hevc,
+    H264,
+}
 
 /// Image types of `io screenshot --type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -127,16 +136,18 @@ pub(crate) fn parse_screenshot(args: &[String]) -> Result<IoAction, SimctlParseE
 /// Parse the arguments after `io <device> recordVideo`.
 pub(crate) fn parse_record_video(args: &[String]) -> Result<IoAction, SimctlParseError> {
     let (mut force, mut duration_secs, mut path) = (false, None, None);
+    let mut chosen = MovieCodec::default();
     let (mut mask, mut display_named, mut other_display) = (Mask::default(), false, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "-f" || arg == "--force" {
             force = true;
         } else if let Some(codec) = option_value(arg, "--codec", &mut args)? {
-            // Apple's default is hevc. A recording here is always H.264, which every player takes.
-            if !matches!(codec, "h264" | "hevc") {
-                return Err(unknown(arg, codec));
-            }
+            chosen = match codec {
+                "h264" => MovieCodec::H264,
+                "hevc" => MovieCodec::Hevc,
+                _ => return Err(unknown(arg, codec)),
+            };
         } else if let Some(raw) = option_value(arg, "--duration", &mut args)? {
             let secs = raw.parse::<u64>().ok();
             let secs = secs.filter(|secs| (1..=3600).contains(secs));
@@ -157,6 +168,7 @@ pub(crate) fn parse_record_video(args: &[String]) -> Result<IoAction, SimctlPars
     Ok(IoAction::RecordVideo {
         output_path,
         force,
+        codec: chosen,
         duration_secs,
         mask,
         display_named,
@@ -366,6 +378,8 @@ fn ffmpeg() -> Command {
 /// When a recording ends, who hears that it began, and what it does with the corners of the screen.
 struct Control<'a> {
     mask: Mask,
+    /// `None` keeps the simulator's own H.264.
+    hevc: Option<Encoder>,
     duration: Option<Duration>,
     stop: &'a dyn Fn() -> bool,
     started: &'a dyn Fn(),
@@ -376,7 +390,7 @@ pub(crate) fn record_video(
     socket: &Path,
     path: &Path,
     force: bool,
-    (duration, mask): (Option<Duration>, Mask),
+    (codec, duration, mask): (MovieCodec, Option<Duration>, Mask),
     interactive: bool,
 ) -> SimctlOutcome {
     if !interactive && duration.is_none() {
@@ -397,8 +411,16 @@ pub(crate) fn record_video(
             "File exists",
         ]);
     }
+    let hevc = match codec {
+        MovieCodec::Hevc => hevc_encoder(),
+        MovieCodec::H264 => None,
+    };
+    if codec == MovieCodec::Hevc && hevc.is_none() {
+        say("Note: no graphics card here encodes HEVC, so the movie is H.264.\n");
+    }
     let control = Control {
         mask,
+        hevc,
         duration,
         stop: &|| signalled.load(Ordering::Relaxed),
         started: &|| say("Recording started\n"),
@@ -433,7 +455,7 @@ fn record(socket: &Path, path: &Path, control: &Control<'_>) -> Result<(), Strin
         .map_err(|err| format!("create `{}`: {err}", path.display()))?;
     (control.started)();
     let corners = Corners::new(path, control.mask, packets.size)?;
-    let mut movie = Movie::start(path, corners.as_ref())?;
+    let mut movie = Movie::start(path, corners.as_ref(), control.hevc.as_ref())?;
     let streamed = movie.begin(&first).and_then(|()| {
         let begin = Instant::now();
         follow(&mut packets, &mut movie, begin, socket, control)
@@ -636,6 +658,54 @@ struct Movie {
     last_ms: u32,
 }
 
+/// A part of the graphics card that encodes HEVC while the simulator runs, as on a Mac. The processor is too slow
+/// for that: it takes several times as long as the recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Encoder {
+    /// Options of `ffmpeg` that come before its input.
+    device: Vec<OsString>,
+    filter: &'static str,
+    options: &'static [&'static str],
+}
+
+fn hevc_encoder() -> Option<Encoder> {
+    let nvidia = Encoder {
+        device: Vec::new(),
+        filter: "format=yuv420p",
+        options: &["-c:v", "hevc_nvenc", "-preset", "p4", "-cq", "22"],
+    };
+    let mut cards: Vec<_> = fs::read_dir("/dev/dri")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"renderD"))
+        .map(|entry| entry.path())
+        .collect();
+    cards.sort();
+    let others = cards.into_iter().map(|card| Encoder {
+        device: vec!["-vaapi_device".into(), card.into()],
+        filter: "format=nv12,hwupload",
+        options: &["-c:v", "hevc_vaapi", "-qp", "22"],
+    });
+    std::iter::once(nvidia).chain(others).find(Encoder::works)
+}
+
+impl Encoder {
+    /// Whether a short test movie can be encoded.
+    fn works(&self) -> bool {
+        ffmpeg()
+            .args(&self.device)
+            .args(["-f", "lavfi", "-i", "color=s=256x256:d=0.1"])
+            .args(["-vf", self.filter])
+            .args(self.options)
+            .args(["-f", "null", "-"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+}
+
 /// A picture file with the corners of the screen, which `ffmpeg` lays over a movie. It is there only as long as this.
 struct Corners(PathBuf);
 
@@ -663,18 +733,29 @@ impl Drop for Corners {
 }
 
 impl Movie {
-    fn start(path: &Path, corners: Option<&Corners>) -> Result<Self, String> {
+    fn start(
+        path: &Path,
+        corners: Option<&Corners>,
+        hevc: Option<&Encoder>,
+    ) -> Result<Self, String> {
         let mut command = ffmpeg();
+        command.args(hevc.map_or(&[][..], |encoder| &encoder.device));
         command.args(["-f", "flv", "-i", "pipe:0"]);
+        let format = hevc.map_or("format=yuv420p", |encoder| encoder.filter);
         if let Some(corners) = corners {
-            command.arg("-i").arg(&corners.0);
-            command.args([
-                "-filter_complex",
-                "[0:v][1:v]overlay=format=auto,format=yuv420p",
-            ]);
-            command.args(["-c:v", "h264", "-fps_mode", "passthrough"]);
+            command.arg("-i").arg(&corners.0).arg("-filter_complex");
+            command.arg(format!("[0:v][1:v]overlay=format=auto,{format}"));
+        } else if hevc.is_some() {
+            command.args(["-vf", format]);
+        }
+        if let Some(encoder) = hevc {
+            command.args(encoder.options).args(["-tag:v", "hvc1"]);
         } else {
-            command.args(["-c:v", "copy"]);
+            let keep = if corners.is_some() { "h264" } else { "copy" };
+            command.args(["-c:v", keep]);
+        }
+        if hevc.is_some() || corners.is_some() {
+            command.args(["-fps_mode", "passthrough"]);
         }
         let mut ffmpeg = command
             // Apple's tool writes a QuickTime movie under every name, also `.mp4`.
@@ -853,6 +934,7 @@ mod tests {
         let expected = IoAction::RecordVideo {
             output_path: "a.mov".into(),
             force: true,
+            codec: MovieCodec::Hevc,
             duration_secs: Some(3),
             mask: Mask::Black,
             display_named: false,
@@ -869,15 +951,19 @@ mod tests {
                 "3",
                 "a.mov",
             ],
-            &[
-                "--codec=h264",
-                "--mask=black",
-                "--duration=3",
-                "-f",
-                "a.mov",
-            ],
         ] {
             assert_eq!(parse_record_video(&args(list)), Ok(expected.clone()));
+        }
+        for (list, expected) in [
+            (&["--codec=h264", "a.mov"][..], MovieCodec::H264),
+            (&["--codec", "h264", "a.mov"], MovieCodec::H264),
+            (&["a.mov"], MovieCodec::Hevc),
+        ] {
+            let parsed = parse_record_video(&args(list));
+            assert!(
+                matches!(parsed, Ok(IoAction::RecordVideo { codec, .. }) if codec == expected),
+                "{list:?}"
+            );
         }
         for bad in [
             &[][..],
@@ -982,6 +1068,7 @@ mod tests {
         let begin = Instant::now();
         let control = Control {
             mask: Mask::Ignored,
+            hevc: None,
             duration: None,
             stop: &|| begin.elapsed() > Duration::from_secs(1),
             started: &|| assert!(path.exists(), "programs wait for the file"),
@@ -991,10 +1078,22 @@ mod tests {
         assert!((0.7..2.5).contains(&secs), "{secs}");
 
         let second = Some(Duration::from_secs(1));
-        let again = record_video(&socket, &path, false, (second, Mask::Ignored), false);
+        let again = record_video(
+            &socket,
+            &path,
+            false,
+            (MovieCodec::H264, second, Mask::Ignored),
+            false,
+        );
         assert_eq!(again.exit_code, 17);
         assert!(again.stderr.contains("use -f"), "{}", again.stderr);
-        let outcome = record_video(&socket, &path, true, (second, Mask::Ignored), false);
+        let outcome = record_video(
+            &socket,
+            &path,
+            true,
+            (MovieCodec::H264, second, Mask::Ignored),
+            false,
+        );
         assert_eq!(outcome.exit_code, 0, "{}", outcome.stderr);
         assert_eq!(
             outcome.stdout,
@@ -1016,7 +1115,7 @@ mod tests {
         let path = root.join("clip.mp4");
         let corners = Corners::new(&path, Mask::Black, size).unwrap().unwrap();
         let mut encoder = H264StreamEncoder::new(PathBuf::from("ffmpeg"));
-        let mut movie = Movie::start(&path, Some(&corners)).unwrap();
+        let mut movie = Movie::start(&path, Some(&corners), None).unwrap();
         let mut next = |seq| sized_picture(&mut encoder, seq, size).split_off(PACKET_HEADER_LEN);
         movie.begin(&next(1)).unwrap();
         movie
@@ -1052,12 +1151,41 @@ mod tests {
     }
 
     #[test]
+    fn a_hevc_movie_has_the_name_that_quicktime_plays() {
+        let root = PathBuf::from(format!("/tmp/xsim-hevc-{}", process::id()));
+        fs::create_dir_all(&root).unwrap();
+        // The processor encodes here, as a graphics card is not always there.
+        let software = Encoder {
+            device: Vec::new(),
+            filter: "format=yuv420p",
+            options: &["-c:v", "libx265", "-preset", "ultrafast"],
+        };
+        let size = (828, 1792);
+        let mut encoder = H264StreamEncoder::new(PathBuf::from("ffmpeg"));
+        let mut next = |seq| sized_picture(&mut encoder, seq, size).split_off(PACKET_HEADER_LEN);
+        for mask in [Mask::Ignored, Mask::Black] {
+            let path = root.join("clip.mov");
+            let corners = Corners::new(&path, mask, size).unwrap();
+            let mut movie = Movie::start(&path, corners.as_ref(), Some(&software)).unwrap();
+            movie.begin(&next(1)).unwrap();
+            movie
+                .frame(&next(2), true, Duration::from_millis(1500))
+                .unwrap();
+            movie.finish().unwrap();
+            let bytes = fs::read(&path).unwrap();
+            assert!(bytes.windows(4).any(|tag| tag == b"hvc1"), "{mask:?}");
+            assert!((1.4..2.5).contains(&movie_secs(&path)), "{mask:?}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_recording_that_nothing_can_end_is_refused() {
         let outcome = record_video(
             Path::new("/none"),
             Path::new("a.mov"),
             false,
-            (None, Mask::Ignored),
+            (MovieCodec::Hevc, None, Mask::Ignored),
             false,
         );
         assert_eq!(outcome.exit_code, 1);

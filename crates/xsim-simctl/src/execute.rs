@@ -2525,6 +2525,7 @@ fn exec_io(
         IoAction::RecordVideo {
             output_path,
             force,
+            codec,
             duration_secs,
             mask,
             display_named,
@@ -2538,7 +2539,7 @@ fn exec_io(
                     note.as_bytes(),
                 ));
             }
-            let options = (duration_secs.map(Duration::from_secs), *mask);
+            let options = (*codec, duration_secs.map(Duration::from_secs), *mask);
             crate::capture::record_video(&socket, output_path, *force, options, interactive)
         }
     }

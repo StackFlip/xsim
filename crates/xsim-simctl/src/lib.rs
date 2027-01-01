@@ -461,6 +461,7 @@ pub enum IoAction {
     RecordVideo {
         output_path: PathBuf,
         force: bool,
+        codec: capture::MovieCodec,
         duration_secs: Option<u64>,
         mask: screen_mask::Mask,
         /// Whether the caller named the display. If not, the answer tells which one it is.
@@ -1284,6 +1285,7 @@ mod tests {
                 action: IoAction::RecordVideo {
                     output_path: PathBuf::from("/tmp/out.mp4"),
                     force: true,
+                    codec: capture::MovieCodec::H264,
                     duration_secs: Some(4),
                     mask: screen_mask::Mask::Ignored,
                     display_named: false,
