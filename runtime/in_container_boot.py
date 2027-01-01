@@ -413,6 +413,10 @@ def ensure_device_data(data_dir: Path) -> None:
         warning.touch(mode=0o644)
 
 
+# For the screen server; iOS never sees it. The pixels that iOS draws, where the screen has fewer.
+CANVAS_KEY = "XSIM_SCREEN_CANVAS"
+
+
 def build_base_environment(
     *,
     runtime_root: Path,
@@ -497,6 +501,8 @@ def build_base_environment(
     env["SIMULATOR_MAINSCREEN_WIDTH"] = str(max(2, round(int(profile["mainScreenWidth"]) * scale / native_scale)))
     env["SIMULATOR_MAINSCREEN_HEIGHT"] = str(max(2, round(int(profile["mainScreenHeight"]) * scale / native_scale)))
     env["SIMULATOR_MAINSCREEN_SCALE"] = str(scale)
+    if drawn := profile.get("xsimCanvasSize"):
+        env[CANVAS_KEY] = "x".join(str(max(2, round(int(side) * scale / native_scale))) for side in drawn)
     env["SIMULATOR_MODEL_IDENTIFIER"] = str(profile["modelIdentifier"])
     if "productClass" in profile:
         env["SIMULATOR_PRODUCT_CLASS"] = str(profile["productClass"])
@@ -557,6 +563,7 @@ def stage_boot_configurations(
         dyld_cache_darwin=dyld_cache_darwin,
         host_tz=host_tz,
     )
+    canvas = tuple(map(int, base_env.pop(CANVAS_KEY).split("x"))) if CANVAS_KEY in base_env else None
     capture_ui_logs = debug_logs or os.environ.get("XSIM_CAPTURE_UI_DAEMON_LOGS") == "1"
 
     # Launched apps exit at startup without XsimCASoftwareSim.dylib, also under Metal.
@@ -639,6 +646,7 @@ def stage_boot_configurations(
         "session_darwin": session_darwin,
         "data_darwin": data_darwin,
         "boot_profile": boot_profile,
+        "canvas": canvas,
         "self_env": self_env,
         "child_env": child_env,
         "deferred_jobs": deferred_list,
@@ -922,6 +930,7 @@ def build_host_services_spec(
     disable_shm_ring: bool = False,
     iosurface_diag: bool = False,
     boot_pace_marker: str | None = None,
+    canvas: tuple[int, ...] | None = None,
 ) -> list[HostService]:
     display_bin = "/Volumes/SystemRoot/usr/local/libexec/xsim/display"
     socket_darwin = darwin_path(CONTAINER_SOCKET_MOUNT)
@@ -954,6 +963,7 @@ def build_host_services_spec(
             *("--width", str(width), "--height", str(height), "--scale", str(scale)),
             *("--refresh-centihz", str(refresh_centihz), "--display-name", "LCD"),
         ],
+        canvas,
     )
 
     services = [
@@ -1253,7 +1263,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         mdns_sock_darwin = f"{darwin_path(CONTAINER_SOCKET_MOUNT)}/mdns.sock" if mdns_ready else None
 
         self_env = staged["self_env"]
-        assert isinstance(self_env, dict)
+        canvas = staged.get("canvas")
+        assert isinstance(self_env, dict) and (canvas is None or isinstance(canvas, tuple))
         logs_darwin = f"{staged['session_darwin']}/logs"
         services = build_host_services_spec(
             width=int(self_env["SIMULATOR_MAINSCREEN_WIDTH"]),
@@ -1266,6 +1277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             disable_shm_ring=os.environ.get("XSIM_DISABLE_SHM_RING") == "1",
             iosurface_diag=os.environ.get("XSIM_IOSURFACE_DIAG") == "1",
             boot_pace_marker=pace_marker_darwin,
+            canvas=canvas,
         )
         viewer = _readiness.stand_in_viewer(socket_dir) if args.boot_profile == "programs" else []
         stage_host_jobs(session_dir / "config/host-jobs", logs_darwin, services)

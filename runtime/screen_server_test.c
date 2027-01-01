@@ -85,7 +85,7 @@ static void only_whole_requests_are_read(void)
 static void sessions(void)
 {
     struct xsim_screen_request r = message(XSIM_SCREEN_CONNECT, 11, 0);
-    r.version = 2; CHECK(send(r) == XSIM_SCREEN_INVALID);
+    r.version = XSIM_SCREEN_VERSION + 1; CHECK(send(r) == XSIM_SCREEN_INVALID);
     CHECK(send(message(XSIM_SCREEN_CONNECT, 0, 0)) == XSIM_SCREEN_INVALID);
     CHECK(send(message(XSIM_SCREEN_CONNECT, 1000, 0)) == XSIM_SCREEN_INVALID);
     watch_fails = 1; CHECK(send(message(XSIM_SCREEN_CONNECT, 11, 0)) == XSIM_SCREEN_INVALID); watch_fails = 0;
@@ -155,6 +155,11 @@ static void options(void)
 {
     char *good[] = {"s", "service", "socket", "--width", "40", "--height", "80", "--scale", "2", "--refresh-centihz", "6000"};
     CHECK(!read_options(11, good));
+    CHECK(screen.display.canvas_width == 40 && screen.display.canvas_height == 80);
+    char *mini[] = {"s", "service", "socket", "--width", "40", "--height", "80", "--scale", "2", "--refresh-centihz", "6000",
+                    "--canvas-width", "50", "--canvas-height", "100"};
+    CHECK(!read_options(15, mini) && screen.display.width == 40);
+    CHECK(screen.display.canvas_width == 50 && screen.display.canvas_height == 100);
     char *unpaired[] = {"s", "service", "socket", "--width"}, *text[] = {"s", "service", "socket", "--width", "4x"};
     char *unknown[] = {"s", "service", "socket", "--depth", "1"}, *zero[] = {"s", "service", "socket", "--scale", "0"};
     CHECK(read_options(4, unpaired) && read_options(5, text) && read_options(5, unknown) && read_options(5, zero));

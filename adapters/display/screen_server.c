@@ -293,12 +293,16 @@ static int read_options(int argc, char **argv)
         const char *value = argv[i + 1];
         if (!strcmp(argv[i], "--width")) bad = number(value, 1, XSIM_FRAME_MAX_DIMENSION, &d->width);
         else if (!strcmp(argv[i], "--height")) bad = number(value, 1, XSIM_FRAME_MAX_DIMENSION, &d->height);
+        else if (!strcmp(argv[i], "--canvas-width")) bad = number(value, 1, XSIM_FRAME_MAX_DIMENSION, &d->canvas_width);
+        else if (!strcmp(argv[i], "--canvas-height")) bad = number(value, 1, XSIM_FRAME_MAX_DIMENSION, &d->canvas_height);
         else if (!strcmp(argv[i], "--scale")) bad = number(value, 1, 8, &d->scale);
         else if (!strcmp(argv[i], "--refresh-centihz")) bad = number(value, 3000, 100000, &d->refresh_centihz);
         else if (!strcmp(argv[i], "--display-name")) name = value;
         else bad = 1;
         if (bad) return -1;
     }
+    if (!d->canvas_width) d->canvas_width = d->width;
+    if (!d->canvas_height) d->canvas_height = d->height;
     /* iOS picks its main display by the name "LCD". */
     if (!*name || strlen(name) >= sizeof(d->name)) return -1;
     memcpy(d->name, name, strlen(name) + 1);
@@ -310,7 +314,7 @@ int main(int argc, char **argv)
 {
     if (argc < 3 || read_options(argc, argv)) {
         printf("Usage: screen-server <Mach service> <viewer socket> --width N --height N --scale N "
-               "--refresh-centihz N [--display-name NAME]\n");
+               "--refresh-centihz N [--canvas-width N] [--canvas-height N] [--display-name NAME]\n");
         return 2;
     }
     const char *trace = getenv("XSIM_FRAME_TRACE"), *ring = getenv("XSIM_FRAME_SHM_PATH");

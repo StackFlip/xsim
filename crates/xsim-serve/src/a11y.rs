@@ -602,15 +602,24 @@ fn remap_letterbox(
     }
 }
 
-fn dimensions(store: &FrameStore, reply: &Reply) -> Result<(u32, u32, f64), String> {
-    let scale = if reply.native_scale > 0.0 {
-        reply.native_scale
-    } else if reply.scale > 0.0 {
+/// How many pixels of a frame, which has `width` of them, one point takes.
+///
+/// A mini draws three pixels per point, and its panel shows 2.88. Its frames have the drawn ones.
+fn frame_scale(reply: &Reply, width: u32) -> f64 {
+    if reply.scale > 0.0
+        && (reply.native_scale <= 0.0 || pixels(reply.screen_w, reply.scale) == width)
+    {
         reply.scale
+    } else if reply.native_scale > 0.0 {
+        reply.native_scale
     } else {
         3.0
-    };
+    }
+}
+
+fn dimensions(store: &FrameStore, reply: &Reply) -> Result<(u32, u32, f64), String> {
     let frame = store.health(false);
+    let scale = frame_scale(reply, frame.width);
     if frame.width > 0 && frame.height > 0 {
         return Ok((frame.width, frame.height, scale));
     }
@@ -706,6 +715,25 @@ mod tests {
             webviews: Vec::new(),
             nodes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_mini_is_measured_in_the_pixels_it_draws() {
+        let same = |scale: f64, expected: f64| (scale - expected).abs() < f64::EPSILON;
+        let mini = sample_reply(375.0, 812.0, 3.0, 2.88);
+        assert!(same(frame_scale(&mini, 1125), 3.0));
+        assert!(same(frame_scale(&mini, 1080), 2.88));
+        // An app made for a smaller screen: its points are fewer, the screen is the same.
+        let small_app = sample_reply(320.0, 568.0, 2.0, 3.0);
+        assert!(same(frame_scale(&small_app, 1170), 3.0));
+        assert!(same(
+            frame_scale(&sample_reply(390.0, 844.0, 3.0, 0.0), 1170),
+            3.0
+        ));
+        assert!(same(
+            frame_scale(&sample_reply(390.0, 844.0, 0.0, 0.0), 1170),
+            3.0
+        ));
     }
 
     #[test]

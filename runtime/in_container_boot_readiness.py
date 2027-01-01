@@ -948,7 +948,12 @@ def own_libraries(bridges: Path, bridges_darwin: str) -> dict[str, str]:
 
 
 def screen_server(
-    bridges: Path, bridges_darwin: str, display_bin: str, coresim_darwin: str, arguments: Sequence[str]
+    bridges: Path,
+    bridges_darwin: str,
+    display_bin: str,
+    coresim_darwin: str,
+    arguments: Sequence[str],
+    canvas: Sequence[int] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return the environment and the command of the server that receives the simulator's frames."""
 
@@ -956,7 +961,8 @@ def screen_server(
         return "DYLD_INSERT_LIBRARIES=" + ":".join(f"{display_bin}/{lib}.dylib" for lib in libs)
 
     if own_screen(bridges):
-        return [inserts("XsimUlock")], [f"{bridges_darwin}/screen-server", *arguments]
+        drawn = ["--canvas-width", str(canvas[0]), "--canvas-height", str(canvas[1])] if canvas else []
+        return [inserts("XsimUlock")], [f"{bridges_darwin}/screen-server", *arguments, *drawn]
     listener = bridges / "sfb-listener"
     library, library_env = host_framebuffer(listener)
     env = [

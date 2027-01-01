@@ -83,7 +83,7 @@ NEEDED = [
 class ScreenChoiceTests(unittest.TestCase):
     """One prepared runtime uses one pair: Apple's library with sfb-listener, or ours with screen-server."""
 
-    def service(self, *files: str) -> tuple[list[str], list[str]]:
+    def service(self, *files: str, canvas: tuple[int, int] | None = None) -> tuple[list[str], list[str]]:
         with tempfile.TemporaryDirectory() as tmp:
             bridges = Path(tmp) / "bridges"
             bridges.mkdir()
@@ -91,7 +91,7 @@ class ScreenChoiceTests(unittest.TestCase):
                 (bridges / name).touch()
             with mock.patch.object(in_container_boot, "CONTAINER_PREPARED_MOUNT", tmp):
                 specs = in_container_boot.build_host_services_spec(
-                    width=1170, height=2532, scale=3, refresh_centihz=6000
+                    width=1170, height=2532, scale=3, refresh_centihz=6000, canvas=canvas
                 )
         found = [(env, command) for name, _, _, env, command in specs if name == "sfb-listener"]
         self.assertEqual(len(found), 1)
@@ -104,6 +104,15 @@ class ScreenChoiceTests(unittest.TestCase):
         self.assertFalse([word for word in [*env, *command] if "CoreSimulator.framework" in word])
         size = command[command.index("--width") :]
         self.assertEqual(size[:8], ["--width", "1170", "--height", "2532", "--scale", "3", "--refresh-centihz", "6000"])
+
+    def test_server_hears_of_a_picture_larger_than_the_screen(self) -> None:
+        _, command = self.service("XsimScreenSim.dylib", "screen-server", canvas=(1125, 2436))
+        self.assertEqual(command[-4:], ["--canvas-width", "1125", "--canvas-height", "2436"])
+        for files in ((), ("XsimScreenSim.dylib", "screen-server")):
+            _, command = self.service(*files)
+            self.assertNotIn("--canvas-width", command)
+        _, command = self.service(canvas=(1125, 2436))  # Apple's library would refuse the option.
+        self.assertNotIn("--canvas-width", command)
 
     def test_half_a_pair_keeps_apples_library(self) -> None:
         for files in ((), ("XsimScreenSim.dylib",), ("screen-server",)):

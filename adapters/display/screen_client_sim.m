@@ -330,9 +330,13 @@ Size SFBDisplayGetDeviceSize(XsimScreenDisplay *d)
 {
     return d ? (Size){d->connection->info.width, d->connection->info.height} : (Size){0, 0};
 }
-Size SFBDisplayGetCurrentCanvasSize(XsimScreenDisplay *d) { return SFBDisplayGetDeviceSize(d); }
+/* iOS draws this many pixels, and UIKit takes the ratio to the panel for the native scale. */
+Size SFBDisplayGetCurrentCanvasSize(XsimScreenDisplay *d)
+{
+    return d ? (Size){d->connection->info.canvas_width, d->connection->info.canvas_height} : (Size){0, 0};
+}
 long SFBDisplayGetCanvasSizeCount(XsimScreenDisplay *d) { return d ? 1 : 0; }
-Size SFBDisplayGetCanvasSize(XsimScreenDisplay *d, long index) { return SFBDisplayGetDeviceSize(index ? 0 : d); }
+Size SFBDisplayGetCanvasSize(XsimScreenDisplay *d, long index) { return SFBDisplayGetCurrentCanvasSize(index ? 0 : d); }
 Size SFBDisplayGetDotPitch(XsimScreenDisplay *d) { (void)d; return (Size){0, 0}; }
 
 /* Not yet: other modes and sizes. xsim learns the orientation elsewhere, and has no backlight. */

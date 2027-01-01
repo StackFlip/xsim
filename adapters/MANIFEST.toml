@@ -185,17 +185,17 @@ sha256 = "b98239c2f686006fc9f2fd4981bdc52773f3b2f593abac4e6bd3b04aeeeb23b6"
 [[files]]
 path = "display/screen_client_sim.m"
 group = "display"
-sha256 = "5cf289d188e2ee80593cdba418fae2eb98cff6936524fd2b4b53a2fc00c3547c"
+sha256 = "7a0bcc93c0c60a0a4f157277413555034eeeba6713364527d61f35280701889c"
 
 [[files]]
 path = "display/screen_protocol.h"
 group = "display"
-sha256 = "71c1b300be350fa5f145720a151d9ce032bfa66d1b952a409e73fdcc81df44fa"
+sha256 = "796d384f6cfe24e5aea8303ff8547409fac8bc40f40415dbf60a4a2342f8b5e0"
 
 [[files]]
 path = "display/screen_server.c"
 group = "display"
-sha256 = "d36e2760183b31734f27c31dd54fb2f9301919cad58b6101778c80794a131c4d"
+sha256 = "4e459c4407d1429a991116d7bd42d841021cf9e63eaf750e08dc5f6ba352a9e0"
 
 [[files]]
 path = "display/sfb_boot_pace.h"

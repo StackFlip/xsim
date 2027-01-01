@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #define XSIM_SCREEN_SERVICE "com.apple.CoreSimulator.SimFramebufferServer"
+/* The image checks it too. The library and the server come from one preparation, so a longer reply needs no new one. */
 #define XSIM_SCREEN_VERSION 1u
 #define XSIM_SCREEN_MESSAGE 0x58534352 /* XSCR */
 #define XSIM_SCREEN_NAME_SIZE 64u
@@ -54,6 +55,7 @@ struct xsim_screen_request {
 
 struct xsim_screen_display {
     uint32_t width, height, scale, refresh_centihz;
+    uint32_t canvas_width, canvas_height; /* What iOS draws. A mini's panel has fewer pixels. */
     char name[XSIM_SCREEN_NAME_SIZE], uid[XSIM_SCREEN_NAME_SIZE];
 };
 
@@ -69,6 +71,6 @@ struct xsim_screen_reply {
 _Static_assert(sizeof(struct xsim_mach_header) == 24, "Mach header");
 _Static_assert(sizeof(struct xsim_mach_port_descriptor) == 12, "Mach port descriptor");
 _Static_assert(sizeof(struct xsim_screen_request) == 104, "screen request");
-_Static_assert(sizeof(struct xsim_screen_reply) == 216, "screen reply");
+_Static_assert(sizeof(struct xsim_screen_reply) == 224, "screen reply");
 
 #endif
