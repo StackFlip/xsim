@@ -70,8 +70,10 @@ pub(crate) fn parse_launch(args: &[String]) -> Result<SimctlCommand, SimctlParse
                 "--console-pty" => options.console = Some(Console::Terminal),
                 "--terminate-running-process" => options.terminate_running = true,
                 "--wait-for-debugger" => options.wait_for_debugger = true,
-                // Apple's help names it, but its `simctl` answers with that help (Xcode 26.6).
-                "-w" => {
+                // Apple's help names it, but its `simctl` takes the next word as a value of `-w` and
+                // ignores both (Xcode 26.6).
+                "-w" => rest = rest.split_first().map_or(rest, |(_, tail)| tail),
+                _ if flag.starts_with("-w") => {
                     return Err(SimctlParseError::UnknownFlag {
                         subcommand: "launch",
                         flag: flag.clone(),
@@ -532,6 +534,32 @@ mod tests {
     }
 
     #[test]
+    fn the_short_wait_option_ignores_the_next_word_as_on_a_mac() {
+        for ignored in [
+            "booted",
+            "--",
+            "--terminate-running-process",
+            "--wait-for-debugger",
+        ] {
+            let parsed = parse(&["-w", ignored, "booted", "app", "-w"]).unwrap();
+            let SimctlCommand::Launch {
+                device,
+                bundle_id,
+                args,
+                options,
+            } = parsed
+            else {
+                panic!("not a launch");
+            };
+            assert_eq!([device, bundle_id], ["booted", "app"], "{ignored}");
+            assert_eq!(args, ["-w"]);
+            assert_eq!(options, LaunchOptions::default(), "{ignored}");
+        }
+        let parsed = parse(&["-w", "booted", "app", "extra"]).unwrap();
+        assert!(matches!(parsed, SimctlCommand::Launch { device, .. } if device == "app"));
+    }
+
+    #[test]
     fn rejects_unknown_and_incomplete_options() {
         for flag in ["--stdout", "--stdout=", "--console=1", "--bogus", "-x"] {
             assert_eq!(
@@ -543,14 +571,19 @@ mod tests {
             );
         }
         assert_eq!(
-            parse(&["--terminate-running-process", "-w", "booted", "app"]),
+            parse(&["-wait", "booted", "app"]),
             Err(SimctlParseError::UnknownFlag {
                 subcommand: "launch",
-                flag: "-w".to_owned()
+                flag: "-wait".to_owned()
             })
         );
         let wait = "--wait-for-debugger";
-        for (args, arg) in [(&[wait][..], "device"), (&[wait, "booted"], "bundle-id")] {
+        for (args, arg) in [
+            (&[wait][..], "device"),
+            (&[wait, "booted"], "bundle-id"),
+            (&["-w"], "device"),
+            (&["-w", "booted", "app"], "bundle-id"),
+        ] {
             assert_eq!(
                 parse(args),
                 Err(SimctlParseError::MissingArg {
