@@ -492,7 +492,8 @@ def _verify_list_and_lifecycle_cli(
         _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, "bogus"]).returncode == 117,
         "invalid keychain action expected exit 117",
     )
-    outcomes.append(ParityCheckOutcome("simctl_keychain_parity", True, "a stopped device refuses certificates and reset"))
+    detail = "a stopped device refuses certificates and reset"
+    outcomes.append(ParityCheckOutcome("simctl_keychain_parity", True, detail))
     return outcomes
 
 
