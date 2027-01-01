@@ -1,4 +1,4 @@
-//! The rounded corners of an iPhone's screen, for `simctl io --mask`.
+//! The rounded corners of an iPhone's or iPad's screen, for `simctl io --mask`.
 use crate::a11y_ocr::decode_png_rgba;
 
 /// What `--mask` does with the parts of the picture that the corners of the screen hide.
@@ -21,11 +21,43 @@ impl Mask {
     }
 }
 
+/// How the corners of one device are cut. A `Mask` alone goes by the size of the picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cut {
+    pub(crate) mask: Mask,
+    /// Pixels, for a device whose radius differs from others with the same size.
+    radius: Option<u32>,
+}
+
+impl From<Mask> for Cut {
+    fn from(mask: Mask) -> Self {
+        Self { mask, radius: None }
+    }
+}
+
+impl Cut {
+    pub(crate) fn new(mask: Mask, device_type: &str) -> Self {
+        let name = device_type.rsplit('.').next().unwrap_or_default();
+        let own = OWN_RADIUS.iter().find(|(known, _)| *known == name);
+        Self {
+            mask,
+            radius: own.map(|(_, radius)| *radius),
+        }
+    }
+}
+
+/// The devices that `ROUNDED` is wrong for.
+const OWN_RADIUS: [(&str, u32); 4] = [
+    ("iPhone-13-mini", 132),
+    ("iPhone-12-mini", 132),
+    ("iPad-A16", 50),
+    ("iPad-10th-generation", 50),
+];
+
 /// Pixels of the shorter and the longer side, and the corner radius in pixels. The radii are the ones
 /// in `runtime/device_types.py`. Every other screen here has square corners.
-const ROUNDED: [((u32, u32), f64); 10] = [
+const ROUNDED: [((u32, u32), f64); 16] = [
     ((828, 1792), 83.0),
-    // The iPhone 12 mini and 13 mini draw as many pixels and have a slightly larger radius, 132.
     ((1125, 2436), 117.0),
     ((1170, 2532), 142.0),
     ((1179, 2556), 165.0),
@@ -35,6 +67,12 @@ const ROUNDED: [((u32, u32), f64); 10] = [
     ((1284, 2778), 160.0),
     ((1290, 2796), 165.0),
     ((1320, 2868), 186.0),
+    ((1488, 2266), 43.0),
+    ((1640, 2360), 36.0),
+    ((1668, 2388), 36.0),
+    ((1668, 2420), 60.0),
+    ((2048, 2732), 36.0),
+    ((2064, 2752), 60.0),
 ];
 
 /// Apple's corners bend gradually. This is the published outline of one with radius 1, from the edge at the top
@@ -142,16 +180,24 @@ fn edge_at(outline: &[(f64, f64)], y: f64) -> f64 {
     0.0
 }
 
-fn corner(width: u32, height: u32) -> Option<Corner> {
+fn corner(width: u32, height: u32, own: Option<u32>) -> Option<Corner> {
+    if let Some(radius) = own {
+        return Some(Corner::new(f64::from(radius)));
+    }
     let size = (width.min(height), width.max(height));
     let (_, radius) = ROUNDED.iter().find(|(known, _)| *known == size)?;
     Some(Corner::new(*radius))
 }
 
 /// Change every pixel in the four corners of an RGBA picture, given how much of it belongs to the screen.
-fn for_corners(pixels: &mut [u8], width: u32, height: u32, change: impl Fn(&mut [u8; 4], u8)) {
+fn for_corners(
+    pixels: &mut [u8],
+    (width, height): (u32, u32),
+    radius: Option<u32>,
+    change: impl Fn(&mut [u8; 4], u8),
+) {
     let (Some(corner), Ok(width), Ok(height)) = (
-        corner(width, height),
+        corner(width, height, radius),
         usize::try_from(width),
         usize::try_from(height),
     ) else {
@@ -172,15 +218,16 @@ fn for_corners(pixels: &mut [u8], width: u32, height: u32, change: impl Fn(&mut 
 }
 
 /// Apply `mask` to a PNG picture of the screen.
-pub(crate) fn apply(png: Vec<u8>, mask: Mask) -> Result<Vec<u8>, String> {
+pub(crate) fn apply(png: Vec<u8>, cut: impl Into<Cut>) -> Result<Vec<u8>, String> {
+    let Cut { mask, radius } = cut.into();
     if mask == Mask::Ignored {
         return Ok(png);
     }
     let mut image = decode_png_rgba(&png)?;
     for_corners(
         &mut image.pixels,
-        image.width,
-        image.height,
+        (image.width, image.height),
+        radius,
         |pixel, share| {
             let [red, green, blue, alpha] = pixel;
             if mask == Mask::Alpha && share > 0 {
@@ -200,13 +247,17 @@ pub(crate) fn apply(png: Vec<u8>, mask: Mask) -> Result<Vec<u8>, String> {
 
 /// A picture that is black where the corners hide the screen and transparent elsewhere, to lay over a video.
 /// `None` for a screen with square corners.
-pub(crate) fn overlay(width: u32, height: u32) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn overlay(
+    (width, height): (u32, u32),
+    cut: impl Into<Cut>,
+) -> Result<Option<Vec<u8>>, String> {
+    let radius = cut.into().radius;
     let side = |side: u32| usize::try_from(side).unwrap_or_default();
-    if corner(width, height).is_none() {
+    if corner(width, height, radius).is_none() {
         return Ok(None);
     }
     let mut pixels = vec![0; side(width) * side(height) * 4];
-    for_corners(&mut pixels, width, height, |pixel, share| {
+    for_corners(&mut pixels, (width, height), radius, |pixel, share| {
         pixel[3] = u8::MAX - share;
     });
     encode(&pixels, width, height).map(Some)
@@ -298,46 +349,63 @@ mod tests {
         assert_eq!(pixel(&turned, 0, 0), [0, 0, 0, 255]);
         let square = apply(screen(750, 1334), Mask::Alpha).unwrap();
         assert_eq!(pixel(&square, 0, 0), [200, 100, 50, 255]);
-        assert_eq!(overlay(750, 1334), Ok(None));
+        assert_eq!(overlay((750, 1334), Mask::Black), Ok(None));
         let same = screen(WIDTH, HEIGHT);
         assert_eq!(apply(same.clone(), Mask::Ignored), Ok(same));
     }
 
     #[test]
     fn the_overlay_of_a_video_hides_only_the_corners() {
-        let overlay = overlay(WIDTH, HEIGHT).unwrap().unwrap();
+        let overlay = overlay((WIDTH, HEIGHT), Mask::Black).unwrap().unwrap();
         assert_eq!(pixel(&overlay, 0, 0), [0, 0, 0, 255]);
         assert_eq!(pixel(&overlay, WIDTH / 2, HEIGHT / 2), [0; 4]);
     }
 
     #[test]
+    fn a_device_with_its_own_radius_is_cut_differently() {
+        let png = screen(1640, 2360);
+        let share = |name: &str| {
+            let cut = Cut::new(Mask::Alpha, &format!("com.apple.SimDeviceType.{name}"));
+            pixel(&apply(png.clone(), cut).unwrap(), 12, 12)[3]
+        };
+        assert_eq!(share("iPad-Air-11-inch-M3"), 255);
+        assert_eq!(share("iPad-A16"), 0);
+    }
+
+    #[test]
     fn the_radii_match_our_device_table() {
-        let table = include_str!("../../../runtime/device_types.py");
+        // Long entries have several lines.
+        let table =
+            include_str!("../../../runtime/device_types.py").replace("(\n        \"", "(\"");
+        let table = table.replace(",\n        ", ", ");
         let mut seen = 0;
-        for line in table
-            .lines()
-            .filter(|line| line.trim_start().starts_with("Phone(\""))
-            // See the note in the table.
-            .filter(|line| !line.contains(" mini\""))
-        {
-            let after_name = line.split("\", ").nth(3).unwrap();
-            let fields: Vec<&str> = after_name.split([',', ')']).map(str::trim).collect();
+        for line in table.lines().map(str::trim_start) {
+            let quoted: Vec<&str> = line.split('"').collect();
+            // An iPad has the end of its identifier after its name, and its pixels are doubled.
+            let (name, radius, scale) = if line.starts_with("Phone(\"") {
+                (quoted.get(1).unwrap().replace(' ', "-"), 6, None)
+            } else if line.starts_with("Pad(\"") {
+                ((*quoted.get(3).unwrap()).to_owned(), 5, Some(2.0))
+            } else {
+                continue;
+            };
+            let numbers = line.rsplit("\", ").next().unwrap();
+            let fields: Vec<&str> = numbers.split([',', ')']).map(str::trim).collect();
             let number = |at: usize| fields.get(at).unwrap().parse::<u32>().unwrap();
-            let radius = *fields.get(6).unwrap();
+            let radius = *fields.get(radius).unwrap();
             let points = radius.split_once(" / ").map_or_else(
                 || radius.parse::<f64>().unwrap(),
                 |(a, b)| a.parse::<f64>().unwrap() / b.parse::<f64>().unwrap(),
             );
-            let ours = ROUNDED
-                .iter()
-                .find(|(size, _)| *size == (number(0), number(1)));
-            let ours = ours.map_or(0.0, |(_, radius)| *radius);
-            assert!(
-                (points * f64::from(number(2)) - ours).abs() < 0.001,
-                "{line}"
-            );
+            let pixels = points * scale.unwrap_or_else(|| f64::from(number(2)));
+            let size = (number(0), number(1));
+            let by_size = ROUNDED.iter().find(|(known, _)| *known == size);
+            let ours = Cut::new(Mask::Black, &name)
+                .radius
+                .map_or_else(|| by_size.map_or(0.0, |(_, radius)| *radius), f64::from);
+            assert!((pixels - ours).abs() < 0.001, "{line}: {ours}");
             seen += 1;
         }
-        assert!(seen >= 29, "{seen}");
+        assert_eq!(seen, 31 + 34);
     }
 }

@@ -1,4 +1,4 @@
-"""Tests for xsim's own iPhone descriptions."""
+"""Tests for xsim's own iPhone and iPad descriptions."""
 
 from __future__ import annotations
 
@@ -29,14 +29,45 @@ UIKIT_SCREENS = {
     (1290, 2796, 430, 932, 55.0),
     (750, 1334, 375, 667, 0.0),
 }
+# The same for iPads, which all have a scale of 2.
+UIKIT_PADS = {
+    (1488, 2266, 21.5),
+    (1536, 2048, 0.0),
+    (1620, 2160, 0.0),
+    (1640, 2360, 18.0),
+    (1640, 2360, 25.0),
+    (1668, 2224, 0.0),
+    (1668, 2388, 18.0),
+    (1668, 2420, 30.0),
+    (2048, 2732, 18.0),
+    (2064, 2752, 30.0),
+}
 
 
 class DeviceTypeTests(unittest.TestCase):
-    def test_simctl_offers_exactly_these_phones(self) -> None:
+    def test_simctl_offers_exactly_these_devices(self) -> None:
         source = (ROOT / "crates/xsim-simctl/src/device_types.rs").read_text()
-        block = re.search(r"const IPHONES: &\[\(&str, \[u8; 3\]\)\] = &\[(.*?)\n\];", source, re.DOTALL)
-        assert block is not None
-        self.assertEqual(re.findall(r'"([^"]+)"', block[1]), [phone.name for phone in device_types.PHONES])
+        for name, devices in (("IPHONES", device_types.PHONES), ("IPADS", device_types.PADS)):
+            block = re.search(rf"const {name}: &\[\(&str, \[u8; 3\]\)\] = &\[(.*?)\n\];", source, re.DOTALL)
+            assert block is not None
+            self.assertEqual(re.findall(r'"([^"]+)"', block[1]), [device.name for device in devices])
+
+    def test_every_ipad_follows_its_specification(self) -> None:
+        for field in ("name", "slug"):
+            self.assertEqual(len({getattr(pad, field) for pad in device_types.PADS}), 34, field)
+        for pad in device_types.PADS:
+            answers = pad.capabilities()["capabilities"]
+            assert isinstance(answers, dict)
+            self.assertRegex(pad.model, r"\AiPad\d+,\d+\Z")
+            self.assertIn((pad.width, pad.height, pad.corner_radius), UIKIT_PADS, pad.name)
+            # Each iPad Pro without a Home button has Face ID, and every other iPad has Touch ID.
+            self.assertEqual(pad.face_id, pad.name.startswith("iPad Pro"), pad.name)
+            self.assertNotEqual(answers.get("pearl-id"), answers.get("touch-id"), pad.name)
+            self.assertEqual(answers["HomeButtonType"], 2 if pad.corner_radius else 1, pad.name)
+            self.assertEqual(answers["idiom"], "pad", pad.name)
+            self.assertFalse({"telephony", "sms", "CellularTelephonyCapability"} & answers.keys(), pad.name)
+            # The same iPad with more memory is a device type of its own.
+            self.assertEqual(pad.name.endswith("(16GB)"), pad.memory == 16, pad.name)
 
     def test_uikit_knows_every_screen(self) -> None:
         for phone in device_types.PHONES:
@@ -142,7 +173,7 @@ class DeviceTypeTests(unittest.TestCase):
             device_types.write_device_types(Path(tmp))
             device_types.write_device_types(Path(tmp))  # A second preparation replaces the first.
             bundles = sorted((Path(tmp) / device_types.PROFILES).iterdir())
-            self.assertEqual(len(bundles), len(device_types.PHONES))
+            self.assertEqual(len(bundles), len(device_types.PHONES) + len(device_types.PADS))
             for bundle in bundles:
                 info = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
                 self.assertEqual(f"{info['CFBundleName']}.simdevicetype", bundle.name)

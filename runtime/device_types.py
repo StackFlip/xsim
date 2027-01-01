@@ -1,7 +1,7 @@
-"""xsim's own descriptions of the iPhones it offers, so that a simulator needs none from Xcode.
+"""xsim's own descriptions of the iPhones and iPads it offers, so that a simulator needs none from Xcode.
 
 Every value is a published fact:
-- pixels and pixels per inch: the "Tech Specs" page of each iPhone on support.apple.com and apple.com;
+- pixels and pixels per inch: the "Tech Specs" page of each device on support.apple.com and apple.com;
 - model and board names: the public firmware index (api.ipsw.me/v4/devices), the board without its "AP" ending;
 - the Action button, solid-state Home button, Face ID, Touch ID and Dynamic Island: the same specification pages;
 - memory: the published teardowns and benchmark listings of each iPhone, as Apple does not state it;
@@ -11,6 +11,7 @@ Every value is a published fact:
   engineering.monday.com/?p=9972; 20 on the iPhone 12 and 13: developer.apple.com/forums/thread/697910), and for the
   iPhone 17e the position of its lists on the screen;
 - corner radius: the table inside UIKit in Apple's iOS runtime, which looks a screen up by its size and radius.
+The identifiers and the model of each iPad are the ones that `simctl list` prints on a Mac.
 """
 
 from __future__ import annotations
@@ -37,6 +38,8 @@ FEATURES = (
     "telephony",
     "wifi",
 )
+# The ones every iPad here has. Most have no cellular modem, and none makes calls.
+PAD_FEATURES = tuple(name for name in FEATURES if name not in ("cellular-data", "gps", "sms", "telephony"))
 # The ones without a Home button whose lists begin 16 points from the edge, not 20: screens 375 points wide, and the
 # iPhone 17e. The iPhone 16e has the same screen and is assumed to be like it.
 NARROW_LISTS = frozenset(
@@ -49,6 +52,11 @@ def graphics_fallbacks(gpu: int) -> str:
     older = [f"APPLE{family}" for family in range(gpu - 1, 0, -1)]
     older.insert(older.index("APPLE3") + 1, "APPLE3v1")
     return ":".join([*older, "GLES2,0"])
+
+
+def float32(value: float) -> float:
+    """iOS reads some numbers as 32-bit ones, and stops the process when digits would be lost."""
+    return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
 @dataclass(frozen=True)
@@ -123,14 +131,66 @@ class Phone:
                 "HomeButtonType": 2,  # No Home button.
                 "pearl-id": True,  # Face ID.
                 "IsLargeFormatPhone": self.name not in NARROW_LISTS,
-                # iOS reads this as a 32-bit number, and stops the process when digits would be lost.
-                "DeviceCornerRadius": struct.unpack("<f", struct.pack("<f", self.corner_radius))[0],
+                "DeviceCornerRadius": float32(self.corner_radius),
                 # iOS tells the notches and the Dynamic Island apart by the height of the screen in pixels.
                 "subtype": self.panel[1],
             }
         else:
             # A solid-state Home button, and the number iOS uses for every 4.7-inch screen.
             answers |= {"HomeButtonType": 1, "subtype": 569, "touch-id": True}
+        return {"capabilities": answers}
+
+
+@dataclass(frozen=True)
+class Pad:
+    name: str
+    slug: str  # The end of its identifier.
+    model: str
+    board: str
+    width: int
+    height: int
+    ppi: int
+    gpu: int
+    memory: int
+    corner_radius: float  # 0 is a square screen with a Home button below it.
+    face_id: bool = False
+    scale: int = 2
+
+    @property
+    def identifier(self) -> str:
+        return IDENTIFIER + self.slug
+
+    @property
+    def panel(self) -> tuple[int, int]:
+        return (self.width, self.height)
+
+    def profile(self) -> dict[str, object]:
+        return {
+            "modelIdentifier": self.model,
+            "productClass": self.board,
+            "mainScreenWidth": self.width,
+            "mainScreenHeight": self.height,
+            "mainScreenScale": float(self.scale),
+            "mainScreenWidthDPI": self.ppi,
+            "mainScreenHeightDPI": self.ppi,
+        }
+
+    def capabilities(self) -> dict[str, object]:
+        answers: dict[str, object] = dict.fromkeys(PAD_FEATURES, True)
+        answers |= {
+            "marketing-name": self.name,
+            "idiom": "pad",
+            "displayGamut": "P3",
+            "memoryClass": 3 if self.memory == 4 else self.memory,
+            "graphicsFeatureSetClass": f"APPLE{self.gpu}",
+            "graphicsFeatureSetFallbacks": graphics_fallbacks(self.gpu),
+            "ASTC": True,
+            "ipad": True,
+            "HomeButtonType": 2 if self.corner_radius else 1,
+            "pearl-id" if self.face_id else "touch-id": True,
+        }
+        if self.corner_radius:
+            answers |= {"HasThinBezel": True, "DeviceCornerRadius": float32(self.corner_radius)}
         return {"capabilities": answers}
 
 
@@ -169,16 +229,269 @@ PHONES = (
     Phone("iPhone 11", "iPhone12,1", "N104", 828, 1792, 2, 326, 6, 4, 41.5),
 )
 
+PADS = (
+    Pad(
+        "iPad Pro 13-inch (M5) (16GB)",
+        "iPad-Pro-13-inch-M5-16GB",
+        "iPad17,4",
+        "J821",
+        2064,
+        2752,
+        264,
+        10,
+        16,
+        30.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro 13-inch (M5)",
+        "iPad-Pro-13-inch-M5-12GB",
+        "iPad17,4",
+        "J821",
+        2064,
+        2752,
+        264,
+        10,
+        12,
+        30.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro 11-inch (M5) (16GB)",
+        "iPad-Pro-11-inch-M5-16GB",
+        "iPad17,2",
+        "J818",
+        1668,
+        2420,
+        264,
+        10,
+        16,
+        30.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro 11-inch (M5)",
+        "iPad-Pro-11-inch-M5-12GB",
+        "iPad17,2",
+        "J818",
+        1668,
+        2420,
+        264,
+        10,
+        12,
+        30.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro 11-inch (M4) (16GB)",
+        "iPad-Pro-11-inch-M4-16GB",
+        "iPad16,4",
+        "J718",
+        1668,
+        2420,
+        264,
+        9,
+        16,
+        30.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro 11-inch (M4)",
+        "iPad-Pro-11-inch-M4-8GB",
+        "iPad16,4",
+        "J718",
+        1668,
+        2420,
+        264,
+        9,
+        8,
+        30.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro 13-inch (M4) (16GB)",
+        "iPad-Pro-13-inch-M4-16GB",
+        "iPad16,6",
+        "J721",
+        2064,
+        2752,
+        264,
+        9,
+        16,
+        30.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro 13-inch (M4)",
+        "iPad-Pro-13-inch-M4-8GB",
+        "iPad16,6",
+        "J721",
+        2064,
+        2752,
+        264,
+        9,
+        8,
+        30.0,
+        face_id=True,
+    ),
+    Pad("iPad Air 13-inch (M4)", "iPad-Air-13-inch-M4", "iPad16,11", "J738", 2048, 2732, 264, 9, 12, 18.0),
+    Pad("iPad Air 11-inch (M4)", "iPad-Air-11-inch-M4", "iPad16,9", "J708", 1640, 2360, 264, 9, 12, 18.0),
+    Pad("iPad (A16)", "iPad-A16", "iPad15,7", "J481", 1640, 2360, 264, 8, 6, 25.0),
+    Pad("iPad Air 13-inch (M3)", "iPad-Air-13-inch-M3", "iPad15,5", "J637", 2048, 2732, 264, 9, 8, 18.0),
+    Pad("iPad Air 11-inch (M3)", "iPad-Air-11-inch-M3", "iPad15,3", "J607", 1640, 2360, 264, 9, 8, 18.0),
+    Pad("iPad Air 11-inch (M2)", "iPad-Air-11-inch-M2", "iPad14,9", "J508", 1640, 2360, 264, 8, 8, 18.0),
+    Pad("iPad Air 13-inch (M2)", "iPad-Air-13-inch-M2", "iPad14,11", "J538", 2048, 2732, 264, 8, 8, 18.0),
+    Pad("iPad mini (A17 Pro)", "iPad-mini-A17-Pro", "iPad16,2", "J411", 1488, 2266, 326, 9, 8, 21.5),
+    Pad(
+        "iPad Pro (11-inch) (4th generation) (16GB)",
+        "iPad-Pro-11-inch-4th-generation-16GB",
+        "iPad14,4",
+        "J618",
+        1668,
+        2388,
+        264,
+        8,
+        16,
+        18.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro (11-inch) (4th generation)",
+        "iPad-Pro-11-inch-4th-generation-8GB",
+        "iPad14,3",
+        "J617",
+        1668,
+        2388,
+        264,
+        8,
+        8,
+        18.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro (12.9-inch) (6th generation) (16GB)",
+        "iPad-Pro-12-9-inch-6th-generation-16GB",
+        "iPad14,5",
+        "J620",
+        2048,
+        2732,
+        264,
+        8,
+        16,
+        18.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro (12.9-inch) (6th generation)",
+        "iPad-Pro-12-9-inch-6th-generation-8GB",
+        "iPad14,5",
+        "J620",
+        2048,
+        2732,
+        264,
+        8,
+        8,
+        18.0,
+        face_id=True,
+    ),
+    Pad("iPad (10th generation)", "iPad-10th-generation", "iPad13,18", "J271", 1640, 2360, 264, 7, 4, 25.0),
+    Pad("iPad Air (5th generation)", "iPad-Air-5th-generation", "iPad13,17", "J408", 1640, 2360, 264, 7, 8, 18.0),
+    Pad("iPad mini (6th generation)", "iPad-mini-6th-generation", "iPad14,1", "J310", 1488, 2266, 326, 8, 4, 21.5),
+    Pad(
+        "iPad Pro (11-inch) (3rd generation)",
+        "iPad-Pro-11-inch-3rd-generation",
+        "iPad13,5",
+        "J517x",
+        1668,
+        2388,
+        264,
+        7,
+        8,
+        18.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro (12.9-inch) (5th generation)",
+        "iPad-Pro-12-9-inch-5th-generation",
+        "iPad13,10",
+        "J523",
+        2048,
+        2732,
+        264,
+        7,
+        8,
+        18.0,
+        face_id=True,
+    ),
+    Pad("iPad (9th generation)", "iPad-9th-generation", "iPad12,2", "J182", 1620, 2160, 264, 6, 3, 0.0),
+    Pad("iPad Air (4th generation)", "iPad-Air--4th-generation-", "iPad13,2", "J308", 1640, 2360, 264, 7, 4, 18.0),
+    Pad("iPad (8th generation)", "iPad--8th-generation-", "iPad11,7", "J172a", 1620, 2160, 264, 5, 3, 0.0),
+    Pad("iPad Air (3rd generation)", "iPad-Air--3rd-generation-", "iPad11,3", "J217", 1668, 2224, 264, 5, 3, 0.0),
+    Pad("iPad mini (5th generation)", "iPad-mini--5th-generation-", "iPad11,1", "J210", 1536, 2048, 326, 5, 3, 0.0),
+    Pad(
+        "iPad Pro (11-inch) (2nd generation)",
+        "iPad-Pro--11-inch---2nd-generation-",
+        "iPad8,9",
+        "J417",
+        1668,
+        2388,
+        264,
+        5,
+        6,
+        18.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro (12.9-inch) (4th generation)",
+        "iPad-Pro--12-9-inch---4th-generation-",
+        "iPad8,12",
+        "J421",
+        2048,
+        2732,
+        264,
+        5,
+        6,
+        18.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro (11-inch) (1st generation)",
+        "iPad-Pro--11-inch-",
+        "iPad8,1",
+        "J317",
+        1668,
+        2388,
+        264,
+        5,
+        4,
+        18.0,
+        face_id=True,
+    ),
+    Pad(
+        "iPad Pro (12.9-inch) (3rd generation)",
+        "iPad-Pro--12-9-inch---3rd-generation-",
+        "iPad8,5",
+        "J320",
+        2048,
+        2732,
+        264,
+        5,
+        4,
+        18.0,
+        face_id=True,
+    ),
+)
+
 
 def write_device_types(root: Path) -> None:
-    """Write every phone below `root`, in the folders where CoreSimulator keeps its device types."""
-    for phone in PHONES:
-        contents = root / PROFILES / f"{phone.name}.simdevicetype/Contents"
+    """Write every device below `root`, in the folders where CoreSimulator keeps its device types."""
+    for device in (*PHONES, *PADS):
+        contents = root / PROFILES / f"{device.name}.simdevicetype/Contents"
         resources = contents / "Resources"
         resources.mkdir(parents=True, exist_ok=True)
         for path, value in (
-            (contents / "Info.plist", {"CFBundleIdentifier": phone.identifier, "CFBundleName": phone.name}),
-            (resources / "profile.plist", phone.profile()),
-            (resources / "capabilities.plist", phone.capabilities()),
+            (contents / "Info.plist", {"CFBundleIdentifier": device.identifier, "CFBundleName": device.name}),
+            (resources / "profile.plist", device.profile()),
+            (resources / "capabilities.plist", device.capabilities()),
         ):
             path.write_bytes(plistlib.dumps(value))

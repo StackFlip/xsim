@@ -1,4 +1,4 @@
-//! Resolve installed iPhone bundles without changing the prepared runtime manifest.
+//! Resolve installed iPhone and iPad bundles without changing the prepared runtime manifest.
 
 use std::path::Path;
 use xsim_runtime::{DiscoveredRuntime, device_type_identifier_for_name};
@@ -39,6 +39,44 @@ const IPHONES: &[(&str, [u8; 3])] = &[
     ("iPhone 11 Pro", [13, 0, 0]),
     ("iPhone 11 Pro Max", [13, 0, 0]),
     ("iPhone 11", [13, 0, 0]),
+];
+
+/// The iPads, in the same form.
+const IPADS: &[(&str, [u8; 3])] = &[
+    ("iPad Pro 13-inch (M5) (16GB)", [26, 0, 0]),
+    ("iPad Pro 13-inch (M5)", [26, 0, 0]),
+    ("iPad Pro 11-inch (M5) (16GB)", [26, 0, 0]),
+    ("iPad Pro 11-inch (M5)", [26, 0, 0]),
+    ("iPad Pro 11-inch (M4) (16GB)", [17, 4, 0]),
+    ("iPad Pro 11-inch (M4)", [17, 4, 0]),
+    ("iPad Pro 13-inch (M4) (16GB)", [17, 4, 0]),
+    ("iPad Pro 13-inch (M4)", [17, 4, 0]),
+    ("iPad Air 13-inch (M4)", [26, 3, 0]),
+    ("iPad Air 11-inch (M4)", [26, 3, 0]),
+    ("iPad (A16)", [18, 3, 0]),
+    ("iPad Air 13-inch (M3)", [18, 3, 0]),
+    ("iPad Air 11-inch (M3)", [18, 3, 0]),
+    ("iPad Air 11-inch (M2)", [17, 4, 0]),
+    ("iPad Air 13-inch (M2)", [17, 4, 0]),
+    ("iPad mini (A17 Pro)", [18, 1, 0]),
+    ("iPad Pro (11-inch) (4th generation) (16GB)", [16, 1, 0]),
+    ("iPad Pro (11-inch) (4th generation)", [16, 1, 0]),
+    ("iPad Pro (12.9-inch) (6th generation) (16GB)", [16, 1, 0]),
+    ("iPad Pro (12.9-inch) (6th generation)", [16, 1, 0]),
+    ("iPad (10th generation)", [16, 1, 0]),
+    ("iPad Air (5th generation)", [15, 4, 0]),
+    ("iPad mini (6th generation)", [15, 0, 0]),
+    ("iPad Pro (11-inch) (3rd generation)", [14, 5, 0]),
+    ("iPad Pro (12.9-inch) (5th generation)", [14, 5, 0]),
+    ("iPad (9th generation)", [15, 0, 0]),
+    ("iPad Air (4th generation)", [12, 2, 0]),
+    ("iPad (8th generation)", [13, 0, 0]),
+    ("iPad Air (3rd generation)", [12, 2, 0]),
+    ("iPad mini (5th generation)", [12, 2, 0]),
+    ("iPad Pro (11-inch) (2nd generation)", [13, 4, 0]),
+    ("iPad Pro (12.9-inch) (4th generation)", [13, 4, 0]),
+    ("iPad Pro (11-inch) (1st generation)", [12, 0, 0]),
+    ("iPad Pro (12.9-inch) (3rd generation)", [12, 0, 0]),
 ];
 
 /// The model of a device type whose description is complete.
@@ -109,7 +147,11 @@ fn entry(
         min_runtime_version_string: format!("{major}.{minor}.{patch}"),
         model_identifier: model,
         name: name.to_owned(),
-        product_family: rt.product_family.clone(),
+        product_family: if name.starts_with("iPad") {
+            "iPad".to_owned()
+        } else {
+            rt.product_family.clone()
+        },
     }
 }
 
@@ -130,7 +172,7 @@ pub(crate) fn installed(rt: &DiscoveredRuntime) -> Vec<DeviceTypeEntry> {
     let sources = [rt.prepared_dir.join("devices"), root.clone()];
     let mut entries = Vec::new();
     if rt.product_family == "iPhone" {
-        for &(name, first) in IPHONES {
+        for &(name, first) in IPHONES.iter().chain(IPADS) {
             let Some((bundle, model)) = sources
                 .iter()
                 .map(|source| source.join(PROFILES).join(format!("{name}.simdevicetype")))
@@ -148,7 +190,7 @@ pub(crate) fn installed(rt: &DiscoveredRuntime) -> Vec<DeviceTypeEntry> {
                             .to_owned(),
                     )
                 })
-                .filter(|id| id.starts_with("com.apple.CoreSimulator.SimDeviceType.iPhone-"))
+                .filter(|id| id.starts_with("com.apple.CoreSimulator.SimDeviceType.iP"))
                 .unwrap_or_else(|| device_type_identifier_for_name(name));
             entries.push(entry(rt, &bundle, (name, identifier, model), first));
         }

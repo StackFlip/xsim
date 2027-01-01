@@ -2522,6 +2522,7 @@ fn exec_io(
         Err(out) => return out,
     };
     let socket = record.socket_dir.join("serve.sock");
+    let cut = |mask| crate::screen_mask::Cut::new(mask, &dev.device_type_identifier);
     match action {
         IoAction::Enumerate => crate::io_ports::enumerate(ctx, &dev.udid),
         IoAction::NoSuchDisplay { name, note } => {
@@ -2539,7 +2540,7 @@ fn exec_io(
             display_named,
         } => {
             let display = (!display_named).then(|| crate::capture::display_uuid(&dev.udid));
-            let options = (*image_type, *mask, display.as_deref());
+            let options = (*image_type, cut(*mask), display.as_deref());
             crate::capture::screenshot(&socket, output_path, options)
         }
         IoAction::RecordVideo {
@@ -2559,7 +2560,7 @@ fn exec_io(
                     note.as_bytes(),
                 ));
             }
-            let options = (*codec, duration_secs.map(Duration::from_secs), *mask);
+            let options = (*codec, duration_secs.map(Duration::from_secs), cut(*mask));
             crate::capture::record_video(&socket, output_path, *force, options, interactive)
         }
     }

@@ -481,7 +481,7 @@ def build_base_environment(
 
     coresim_meta = manifest["coresim"]
     if selected := os.environ.get("XSIM_DEVICE_TYPE_NAME"):
-        if not selected.startswith("iPhone ") or Path(selected).name != selected:
+        if not selected.startswith(("iPhone ", "iPad ")) or Path(selected).name != selected:
             raise ValueError("Invalid device type name")
         bundle = Path("Library/Developer/CoreSimulator/Profiles/DeviceTypes") / f"{selected}.simdevicetype"
         coresim_meta = {

@@ -5678,6 +5678,7 @@ class DeviceProfileTests(unittest.TestCase):
             for name, model, width, height, scale in (
                 ("iPhone 11", "iPhone12,1", 828, 1792, 2),
                 ("iPhone 16 Pro Max", "iPhone17,2", 1320, 2868, 3),
+                ("iPad Pro (11-inch) (4th generation)", "iPad14,3", 1668, 2388, 2),
             ):
                 folder = (
                     root

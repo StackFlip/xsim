@@ -15,7 +15,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::execute::{SimctlOutcome, push_fmt};
 use crate::ns_error::{NsError, no_such_folder};
-use crate::screen_mask::{self, Mask};
+use crate::screen_mask::{self, Cut, Mask};
 use crate::session::{unix_http_get, unix_http_post};
 use crate::{IoAction, SimctlParseError};
 
@@ -277,7 +277,7 @@ fn extension_note(chosen: Option<ImageType>, path: &Path) -> String {
 pub fn screenshot(
     socket: &Path,
     path: &Path,
-    (chosen, mask, display): (Option<ImageType>, Mask, Option<&str>),
+    (chosen, cut, display): (Option<ImageType>, impl Into<Cut>, Option<&str>),
 ) -> SimctlOutcome {
     let from_name = ImageType::from_file_name(path);
     let image_type = chosen.or(from_name).unwrap_or_default();
@@ -285,7 +285,7 @@ pub fn screenshot(
     if let Some(display) = display {
         notes.push_str(&default_display_note(display));
     }
-    let image = match screenshot_image(socket, image_type, mask) {
+    let image = match screenshot_image(socket, image_type, cut.into()) {
         Ok(image) => image,
         Err(err) => return SimctlOutcome::err(1, err),
     };
@@ -307,7 +307,7 @@ pub fn screenshot(
     }
 }
 
-fn screenshot_image(socket: &Path, image_type: ImageType, mask: Mask) -> Result<Vec<u8>, String> {
+fn screenshot_image(socket: &Path, image_type: ImageType, mut cut: Cut) -> Result<Vec<u8>, String> {
     let (code, png) = unix_http_get(socket, "/screenshot.png")?;
     if code != 200 {
         let text = String::from_utf8_lossy(&png);
@@ -317,8 +317,10 @@ fn screenshot_image(socket: &Path, image_type: ImageType, mask: Mask) -> Result<
         return Err("invalid PNG header returned from /screenshot.png".to_owned());
     }
     // JPEG has no transparency.
-    let opaque = image_type == ImageType::Jpeg && mask == Mask::Alpha;
-    let png = screen_mask::apply(png, if opaque { Mask::Black } else { mask })?;
+    if image_type == ImageType::Jpeg && cut.mask == Mask::Alpha {
+        cut.mask = Mask::Black;
+    }
+    let png = screen_mask::apply(png, cut)?;
     if image_type == ImageType::Png {
         return Ok(png);
     }
@@ -384,7 +386,7 @@ fn ffmpeg() -> Command {
 
 /// When a recording ends, who hears that it began, and what it does with the corners of the screen.
 struct Control<'a> {
-    mask: Mask,
+    cut: Cut,
     /// `None` keeps the simulator's own H.264.
     hevc: Option<Encoder>,
     duration: Option<Duration>,
@@ -397,7 +399,7 @@ pub(crate) fn record_video(
     socket: &Path,
     path: &Path,
     force: bool,
-    (codec, duration, mask): (MovieCodec, Option<Duration>, Mask),
+    (codec, duration, cut): (MovieCodec, Option<Duration>, impl Into<Cut>),
     interactive: bool,
 ) -> SimctlOutcome {
     if !interactive && duration.is_none() {
@@ -426,7 +428,7 @@ pub(crate) fn record_video(
         say("Note: no graphics card here encodes HEVC, so the movie is H.264.\n");
     }
     let control = Control {
-        mask,
+        cut: cut.into(),
         hevc,
         duration,
         stop: &|| signalled.load(Ordering::Relaxed),
@@ -461,7 +463,7 @@ fn record(socket: &Path, path: &Path, control: &Control<'_>) -> Result<(), Strin
         .and_then(|()| File::create(path))
         .map_err(|err| format!("create `{}`: {err}", path.display()))?;
     (control.started)();
-    let corners = Corners::new(path, control.mask, packets.size)?;
+    let corners = Corners::new(path, control.cut, packets.size)?;
     let mut movie = Movie::start(path, corners.as_ref(), control.hevc.as_ref())?;
     let streamed = movie.begin(&first).and_then(|()| {
         let begin = Instant::now();
@@ -717,12 +719,13 @@ impl Encoder {
 struct Corners(PathBuf);
 
 impl Corners {
-    fn new(movie: &Path, mask: Mask, (width, height): (u32, u32)) -> Result<Option<Self>, String> {
+    fn new(movie: &Path, cut: impl Into<Cut>, size: (u32, u32)) -> Result<Option<Self>, String> {
+        let cut = cut.into();
         // A movie has no transparency, so `alpha` is black there, as Apple's help says.
-        if mask == Mask::Ignored {
+        if cut.mask == Mask::Ignored {
             return Ok(None);
         }
-        let Some(image) = screen_mask::overlay(width, height)? else {
+        let Some(image) = screen_mask::overlay(size, cut)? else {
             return Ok(None);
         };
         let mut name = movie.as_os_str().to_owned();
@@ -1074,7 +1077,7 @@ mod tests {
         let path = root.join("new/clip.mov");
         let begin = Instant::now();
         let control = Control {
-            mask: Mask::Ignored,
+            cut: Mask::Ignored.into(),
             hevc: None,
             duration: None,
             stop: &|| begin.elapsed() > Duration::from_secs(1),
