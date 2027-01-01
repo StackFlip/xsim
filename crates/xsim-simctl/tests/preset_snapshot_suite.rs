@@ -182,7 +182,7 @@ fn snapshot_keeps_apps_and_independent_user_data_after_repeated_uninstalls() {
     for _ in 0..2 {
         fs::write(data.join(DOC), "changed").unwrap();
         assert_eq!(fs::read(copy.join(DOC)).unwrap(), b"original");
-        ok(&ctx, "uninstall Phone dev.test.Sample");
+        fs::remove_dir_all(data.join("Containers")).unwrap();
         assert!(!data.join(APP).exists());
         assert!(!data.join(DOC).exists());
         fs::write(data.join("stale"), "stale").unwrap();
@@ -790,34 +790,22 @@ fn bulk_preflight_leaves_first_device_intact_on_busy_or_live_second_device() {
 }
 
 #[test]
-fn offline_mutations_recheck_state_after_waiting_for_boot() {
+fn a_clone_looks_again_whether_the_device_runs_after_waiting() {
     let root = temp();
     let ctx = fixture(&root);
     let layout = device_layout(&ctx.paths, ID);
     let server = mock_serve(&root);
-    for line in [
-        "clone Phone Other",
-        "install Phone missing.app",
-        "uninstall Phone dev.test.Sample",
-        "keychain Phone reset",
-    ] {
-        let guard = fs::File::open(&layout.device_dir).unwrap();
-        guard.lock_shared().unwrap();
-        let result = thread::scope(|scope| {
-            let job = scope.spawn(|| run(&ctx, line));
-            let waiting = wait_for_lock_waiter(&layout.device_dir);
-            mark_live(&ctx, &root);
-            drop(guard);
-            assert!(waiting);
-            job.join().unwrap()
-        });
-        assert_eq!(
-            result.exit_code, EXIT_INVALID_STATE,
-            "{line}: {}",
-            result.stderr
-        );
-        fs::remove_file(&layout.session_json).unwrap();
-    }
+    let guard = fs::File::open(&layout.device_dir).unwrap();
+    guard.lock_shared().unwrap();
+    let result = thread::scope(|scope| {
+        let job = scope.spawn(|| run(&ctx, "clone Phone Other"));
+        let waiting = wait_for_lock_waiter(&layout.device_dir);
+        mark_live(&ctx, &root);
+        drop(guard);
+        assert!(waiting);
+        job.join().unwrap()
+    });
+    assert_eq!(result.exit_code, EXIT_INVALID_STATE, "{}", result.stderr);
     assert_eq!(load_device_set(&ctx.paths).unwrap().devices.len(), 1);
     drop(std::os::unix::net::UnixStream::connect(root.join("serve.sock")).unwrap());
     server.join().unwrap();

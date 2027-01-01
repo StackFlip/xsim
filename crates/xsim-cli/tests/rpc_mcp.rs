@@ -154,21 +154,17 @@ fn verify_sample_rpc_responses(resps: &[Value]) {
             .and_then(|r| r.get("udid"))
             .is_some_and(Value::is_string)
     );
-    assert_eq!(
-        resps
-            .get(4)
-            .and_then(|v| v.get("ok"))
-            .and_then(Value::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        resps
-            .get(5)
-            .and_then(|v| v.get("error"))
-            .and_then(|e| e.get("code"))
-            .and_then(Value::as_i64),
-        Some(-32149)
-    );
+    // Certificates and the clipboard need a running simulator.
+    for refused in [4, 5] {
+        assert_eq!(
+            resps
+                .get(refused)
+                .and_then(|v| v.get("error"))
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_i64),
+            Some(-32149)
+        );
+    }
     assert_eq!(
         resps
             .get(6)

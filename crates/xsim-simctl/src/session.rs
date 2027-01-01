@@ -38,7 +38,7 @@ use crate::ipa::PreparedInstallApp;
 use crate::runtime_cmd::check_pinned_platform;
 use crate::store::{
     DeviceLayout, FileLock, SessionRecord, StoredDevice, device_layout, generate_uuid_v4_upper,
-    read_bundle_plist, save_session_record,
+    save_session_record,
 };
 
 // Allow ten seconds beyond the maximum guest launch watchdog.
@@ -3980,92 +3980,8 @@ pub fn merge_launcher_diag(exit_code: i32, launcher_stdout: &str, child_stderr: 
     child_stderr.to_owned()
 }
 
-/// Relative path inside device data staging offline `simctl install` bundles for boot registration.
+/// Where earlier versions kept the apps that were installed on a stopped simulator. Its next start installs them.
 pub const PENDING_OFFLINE_INSTALLS_REL: &str = "Library/Caches/xsim-pending-installs";
-
-/// Install a `.app` bundle directory into `<device_data>/Containers/Bundle/Application/<UUID>/`.
-///
-/// # Errors
-/// Returns an error string when `app_path` is not a valid `.app` bundle or file copy fails.
-pub fn install_app(
-    device_data_dir: &Path,
-    app_path: &Path,
-    engine: ContainerEngine,
-) -> Result<String, String> {
-    install_prepared_app(
-        device_data_dir,
-        &PreparedInstallApp::borrowed(app_path),
-        engine,
-    )
-}
-
-pub(crate) fn install_prepared_app(
-    device_data_dir: &Path,
-    prepared: &PreparedInstallApp,
-    engine: ContainerEngine,
-) -> Result<String, String> {
-    let app_path = prepared.app_path();
-    if app_path.extension().and_then(|s| s.to_str()) != Some("app") || !app_path.is_dir() {
-        return Err(format!(
-            "invalid .app bundle path: `{}`",
-            app_path.display()
-        ));
-    }
-    let (bundle_id, _exec) = read_bundle_plist(app_path)?;
-    let bundle_root = device_data_dir
-        .join("Containers")
-        .join("Bundle")
-        .join("Application");
-    crate::safe_path::reject_symlink_ancestors(device_data_dir, &bundle_root)?;
-    remove_user_bundle(device_data_dir, &bundle_root, &bundle_id, engine)?;
-
-    let app_name = app_path
-        .file_name()
-        .ok_or_else(|| "app_path missing directory name".to_owned())?;
-    let container_uuid = generate_uuid_v4_upper()?;
-    let uuid_dir = bundle_root.join(container_uuid);
-    let dest = uuid_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(
-        device_data_dir,
-        &bundle_root,
-        &PreparedInstallApp::borrowed(app_path),
-        &dest,
-    ) {
-        if engine == ContainerEngine::Podman {
-            podman_install_bundle(device_data_dir, app_path, &uuid_dir)?;
-        } else {
-            return Err(err);
-        }
-    }
-    stage_pending_offline_install(device_data_dir, &bundle_id, prepared, app_name, engine)?;
-    Ok(bundle_id)
-}
-
-fn stage_pending_offline_install(
-    device_data_dir: &Path,
-    bundle_id: &str,
-    prepared: &PreparedInstallApp,
-    app_name: &std::ffi::OsStr,
-    engine: ContainerEngine,
-) -> Result<(), String> {
-    let pending_dir = device_data_dir
-        .join(PENDING_OFFLINE_INSTALLS_REL)
-        .join(bundle_id);
-    crate::safe_path::reject_symlink_ancestors(device_data_dir, &pending_dir)?;
-    if pending_dir.symlink_metadata().is_ok() {
-        remove_dir_tree(&pending_dir, engine)?;
-    }
-    let pending_dest = pending_dir.join(app_name);
-    if let Err(err) = install_bundle_on_host(device_data_dir, &pending_dir, prepared, &pending_dest)
-    {
-        if engine == ContainerEngine::Podman {
-            podman_install_bundle(device_data_dir, prepared.app_path(), &pending_dir)?;
-        } else {
-            return Err(err);
-        }
-    }
-    Ok(())
-}
 
 fn install_bundle_on_host(
     confined_root: &Path,
@@ -4100,39 +4016,6 @@ fn reflink_copy_bundle(app_path: &Path, dest_parent: &Path) -> bool {
         STAGE_TIMEOUT,
     )
     .is_ok_and(|out| out.status.success())
-}
-
-fn podman_install_bundle(
-    device_data_dir: &Path,
-    app_path: &Path,
-    uuid_dir: &Path,
-) -> Result<(), String> {
-    crate::safe_path::reject_symlink_ancestors(device_data_dir, uuid_dir)?;
-    let containers_dir = device_data_dir.join("Containers");
-    crate::safe_path::reject_symlink_ancestors(device_data_dir, &containers_dir)?;
-    let out = bounded_output(
-        Command::new("podman")
-            .args([
-                "unshare",
-                "sh",
-                "-c",
-                "mkdir -p \"$2\" && cp -a \"$1\" \"$2/\" && chown -Rh 0:0 \"$3\"",
-                "_",
-            ])
-            .arg(app_path)
-            .arg(uuid_dir)
-            .arg(&containers_dir),
-        STAGE_TIMEOUT,
-    )
-    .map_err(|e| format!("podman unshare install failed: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "podman unshare install into `{}` failed: {stderr}",
-            uuid_dir.display()
-        ));
-    }
-    Ok(())
 }
 
 /// Ensure a directory exists inside device data, falling back to `podman unshare` for subuid parents.
@@ -4281,92 +4164,6 @@ fn podman_stage_tmp_bundle(app_path: &Path, stage_dir: &Path) -> Result<(), Stri
         ));
     }
     Ok(())
-}
-
-/// Remove a user-installed application bundle by `CFBundleIdentifier`.
-///
-/// # Errors
-/// Returns an error string when the app is a system app, absent, or removal fails.
-pub fn uninstall_app(
-    runtime: Option<&DiscoveredRuntime>,
-    device_data_dir: &Path,
-    bundle_id: &str,
-    engine: ContainerEngine,
-) -> Result<(), String> {
-    let bundle_root = device_data_dir
-        .join("Containers")
-        .join("Bundle")
-        .join("Application");
-    if remove_user_bundle(device_data_dir, &bundle_root, bundle_id, engine)? {
-        let app_data = device_data_dir
-            .join("Containers")
-            .join("Data")
-            .join("Application")
-            .join(bundle_id);
-        if crate::safe_path::ensure_confined_dir_exists(device_data_dir, &app_data)? {
-            drop(remove_dir_tree(&app_data, engine));
-        }
-        let pending_dir = device_data_dir
-            .join(PENDING_OFFLINE_INSTALLS_REL)
-            .join(bundle_id);
-        if crate::safe_path::ensure_confined_dir_exists(device_data_dir, &pending_dir)? {
-            drop(remove_dir_tree(&pending_dir, engine));
-        }
-        return Ok(());
-    }
-    if let Some(rt) = runtime {
-        let sys_apps = rt.manifest.runtime_root.join("Applications");
-        if crate::store::find_app_bundle(Some(rt), device_data_dir, bundle_id).is_ok()
-            && sys_apps.is_dir()
-        {
-            return Err(format!("cannot uninstall system application `{bundle_id}`"));
-        }
-    }
-    Err(format!(
-        "application `{bundle_id}` is not installed on simulator"
-    ))
-}
-
-fn remove_user_bundle(
-    device_data_dir: &Path,
-    bundle_root: &Path,
-    target_bundle_id: &str,
-    engine: ContainerEngine,
-) -> Result<bool, String> {
-    if !crate::safe_path::ensure_confined_dir_exists(device_data_dir, bundle_root)? {
-        return Ok(false);
-    }
-    let mut removed = false;
-    let entries = fs::read_dir(bundle_root)
-        .map_err(|e| format!("read_dir `{}` failed: {e}", bundle_root.display()))?;
-    for entry in entries.flatten() {
-        let uuid_dir = entry.path();
-        if !uuid_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            continue;
-        }
-        if dir_contains_bundle(&uuid_dir, target_bundle_id) {
-            remove_dir_tree(&uuid_dir, engine)?;
-            removed = true;
-        }
-    }
-    Ok(removed)
-}
-
-fn dir_contains_bundle(uuid_dir: &Path, target_bundle_id: &str) -> bool {
-    let Ok(items) = fs::read_dir(uuid_dir) else {
-        return false;
-    };
-    for item in items.flatten() {
-        let path = item.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("app")
-            && path.is_dir()
-            && let Ok((bid, _)) = read_bundle_plist(&path)
-            && bid == target_bundle_id
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn wait_for_daemon_file(
@@ -6668,34 +6465,6 @@ esac
     }
 
     #[test]
-    fn offline_install_stages_and_uninstall_clears_pending_boot_bundle() {
-        let root = PathBuf::from(format!("/tmp/xsim-offline-pending-{}", now_nanos()));
-        let data_dir = root.join("data");
-        let app_dir = root.join("Sample.app");
-        fs::create_dir_all(&app_dir).unwrap();
-        let plist_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>dev.stackflip.offline.sample</string>
-<key>CFBundleExecutable</key><string>Sample</string>
-</dict></plist>"#;
-        fs::write(app_dir.join("Info.plist"), plist_xml).unwrap();
-        fs::write(app_dir.join("Sample"), b"bin").unwrap();
-
-        let bid = install_app(&data_dir, &app_dir, ContainerEngine::Podman).unwrap();
-        assert_eq!(bid, "dev.stackflip.offline.sample");
-        let pending = data_dir
-            .join(PENDING_OFFLINE_INSTALLS_REL)
-            .join(&bid)
-            .join("Sample.app");
-        assert!(pending.join("Info.plist").is_file());
-
-        uninstall_app(None, &data_dir, &bid, ContainerEngine::Podman).unwrap();
-        assert!(!pending.exists());
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
     fn stage_bundle_normalizes_restrictive_permissions_and_records_spawn_faults() {
         let root = PathBuf::from(format!("/tmp/xsim-stage-perm-{}", now_nanos()));
         let data_dir = root.join("data");
@@ -6892,7 +6661,7 @@ esac
     }
 
     #[test]
-    fn install_stage_and_uninstall_refuse_symlinked_device_directories() {
+    fn the_copy_for_an_installation_refuses_linked_device_directories() {
         let root = PathBuf::from(format!("/tmp/xsim-symlink-guard-{}", now_nanos()));
         let data_dir = root.join("data");
         let outside = root.join("outside");
@@ -6910,23 +6679,11 @@ esac
         )
         .unwrap();
 
-        std::os::unix::fs::symlink(&outside, data_dir.join("Containers/Bundle/Application"))
-            .unwrap();
         std::os::unix::fs::symlink(&outside, data_dir.join("tmp")).unwrap();
 
-        let install_err = install_app(&data_dir, &app_dir, ContainerEngine::Docker).unwrap_err();
-        assert!(install_err.contains("symlink"), "{install_err}");
         let stage_err =
             stage_bundle_for_appctl(&data_dir, &app_dir, ContainerEngine::Docker).unwrap_err();
         assert!(stage_err.contains("symlink"), "{stage_err}");
-        let uninstall_err = uninstall_app(
-            None,
-            &data_dir,
-            "dev.stackflip.demo",
-            ContainerEngine::Docker,
-        )
-        .unwrap_err();
-        assert!(uninstall_err.contains("symlink"), "{uninstall_err}");
         assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 
         fs::remove_dir_all(root).unwrap();

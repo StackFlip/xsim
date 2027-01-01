@@ -2172,13 +2172,22 @@ pub fn prepare_app(
         .map_err(|e| e.to_string())
 }
 
+/// Why a command that needs a running simulator cannot do its work.
+fn not_running(state: SessionState) -> Option<SimctlOutcome> {
+    match state {
+        SessionState::Standby => Some(wrong_state("lookup", "Standby")),
+        SessionState::Dead => Some(wrong_state("lookup", "Shutdown")),
+        SessionState::Booting | SessionState::Booted => None,
+    }
+}
+
 fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlOutcome {
     let (dev, maybe_rec, sess_state, runtimes) = match resolve_device_and_session(ctx, selector) {
         Ok(tuple) => tuple,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
-    if sess_state == SessionState::Standby {
-        return wrong_state("lookup", "Standby");
+    if let Some(refusal) = not_running(sess_state) {
+        return refusal;
     }
     let _guard = match app_mutation_guard(ctx, &dev, sess_state) {
         Ok(lock) => lock,
@@ -2197,13 +2206,7 @@ fn exec_install(ctx: &SimctlContext, selector: &str, app_path: &Path) -> SimctlO
         if let (Some(record), Some(appctl)) = (maybe_rec, appctl_darwin_path(rt)) {
             return exec_install_booted(&record, &data_dir, &appctl, &prepared, ctx.engine);
         }
-        if sess_state != SessionState::Dead {
-            return SimctlOutcome::err(EXIT_UNSUPPORTED, "in-guest appctl bridge is unavailable");
-        }
-        if let Err(err) = crate::session::install_prepared_app(&data_dir, &prepared, ctx.engine) {
-            return SimctlOutcome::err(1, err);
-        }
-        SimctlOutcome::ok_text(String::new())
+        SimctlOutcome::err(EXIT_UNSUPPORTED, "in-guest appctl bridge is unavailable")
     };
     install().with_warnings(&warnings)
 }
@@ -2266,8 +2269,8 @@ fn exec_uninstall(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> Simct
         Ok(tuple) => tuple,
         Err((code, msg)) => return SimctlOutcome::err(code, msg),
     };
-    if sess_state == SessionState::Standby {
-        return wrong_state("lookup", "Standby");
+    if let Some(refusal) = not_running(sess_state) {
+        return refusal;
     }
     let _guard = match app_mutation_guard(ctx, &dev, sess_state) {
         Ok(lock) => lock,
@@ -2297,13 +2300,7 @@ fn exec_uninstall(ctx: &SimctlContext, selector: &str, bundle_id: &str) -> Simct
             Err(err) => SimctlOutcome::err(1, err),
         };
     }
-    if sess_state != SessionState::Dead {
-        return SimctlOutcome::err(EXIT_UNSUPPORTED, "in-guest appctl bridge is unavailable");
-    }
-    if let Err(err) = crate::session::uninstall_app(rt, &data_dir, bundle_id, ctx.engine) {
-        return SimctlOutcome::err(1, err);
-    }
-    SimctlOutcome::ok_text(String::new())
+    SimctlOutcome::err(EXIT_UNSUPPORTED, "in-guest appctl bridge is unavailable")
 }
 
 fn exec_get_app_container(
@@ -2325,11 +2322,10 @@ fn exec_get_app_container(
     {
         return outcome;
     }
-    // A Mac knows the apps of booted devices only. We also find those of a stopped one.
-    if sess_state != SessionState::Booted && find_app_bundle(rt, &data_dir, bundle_id).is_err() {
+    if sess_state != SessionState::Booted {
         return ns_error::not_booted(active_state_label(sess_state).unwrap_or("Shutdown"));
     }
-    exec_get_app_container_offline(rt, &data_dir, bundle_id, kind, ctx.engine)
+    exec_get_app_container_from_files(rt, &data_dir, bundle_id, kind, ctx.engine)
 }
 
 fn exec_get_app_container_booted(
@@ -2369,7 +2365,7 @@ fn exec_get_app_container_booted(
     }
 }
 
-fn exec_get_app_container_offline(
+fn exec_get_app_container_from_files(
     rt: Option<&DiscoveredRuntime>,
     data_dir: &Path,
     bundle_id: &str,
@@ -3432,26 +3428,19 @@ mod tests {
         if fs::File::open(&tombstone).is_ok() {
             return fs::remove_dir_all(root);
         }
-        let app = root.join("Host.app");
-        fs::create_dir(&app)?;
-        fs::write(
-            app.join("Info.plist"),
-            concat!(
-                "<plist><dict><key>CFBundleIdentifier</key><string>dev.test.Host</string>",
-                "<key>CFBundleExecutable</key><string>Host</string></dict></plist>"
-            ),
-        )?;
-        fs::write(app.join("Host"), [])?;
         let erase = exec_erase(&ctx, &EraseTarget::Devices(vec!["second".into()]));
         let delete = exec_delete(&ctx, &DeleteTarget::Devices(vec!["third".into()]));
-        let install = exec_install(&ctx, "second", &app);
+        let install = crate::ipa::reap_install_staging(&ctx.paths.state_dir.join("tmp"));
         for path in [&tombstone, &staging] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
         for (out, name) in [
             (erase, ".deleted-blocked"),
             (delete, ".deleted-blocked"),
-            (install, "xsim-install-blocked"),
+            (
+                SimctlOutcome::ok_text(String::new()).with_warnings(&install),
+                "xsim-install-blocked",
+            ),
         ] {
             assert_eq!(out.exit_code, EXIT_OK, "{out:?}");
             assert_eq!(out.stdout, "");
@@ -3461,13 +3450,6 @@ mod tests {
             );
         }
         assert!(!device_layout(&ctx.paths, "third").device_dir.exists());
-        assert!(
-            device_layout(&ctx.paths, "second")
-                .data_dir
-                .join(crate::session::PENDING_OFFLINE_INSTALLS_REL)
-                .join("dev.test.Host/Host.app/Host")
-                .is_file()
-        );
         fs::remove_dir_all(root)
     }
 

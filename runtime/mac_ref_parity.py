@@ -480,27 +480,19 @@ def _verify_list_and_lifecycle_cli(
     _assert(_run_xsim(xsim_bin, env, ["simctl", "unpair", pair_udid]).returncode == 0, "unpair failed")
     outcomes.append(ParityCheckOutcome("simctl_pair_lifecycle", True, "pair/list_pairs/pair_activate/unpair match"))
 
-    der_path = tmp_dir / "root.der"
-    der_path.write_bytes(bytes([0x30, 0x08, 0x02, 0x01, 0x01, 0x04, 0x03, 0x61, 0x62, 0x63]))
     bad_path = tmp_dir / "bad.der"
     bad_path.write_bytes(b"not-der")
-    _assert(
-        _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, "add-root-cert", str(der_path)]).returncode == 0,
-        "keychain add-root-cert failed",
-    )
-    _assert(
-        _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, "add-cert", str(bad_path)]).returncode == 22,
-        "invalid cert expected exit 22",
-    )
+    for args in (["add-root-cert", str(bad_path)], ["add-cert", str(bad_path)], ["reset"]):
+        refused = _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, *args])
+        _assert(
+            refused.returncode == 149 and "Unable to lookup in current state: Shutdown" in refused.stderr,
+            f"keychain {args[0]} on a stopped device",
+        )
     _assert(
         _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, "bogus"]).returncode == 117,
         "invalid keychain action expected exit 117",
     )
-    _assert(
-        _run_xsim(xsim_bin, env, ["simctl", "keychain", udid, "reset"]).returncode == 0,
-        "keychain reset failed",
-    )
-    outcomes.append(ParityCheckOutcome("simctl_keychain_parity", True, "add-root-cert/reset + exit 1/64 validation"))
+    outcomes.append(ParityCheckOutcome("simctl_keychain_parity", True, "a stopped device refuses certificates and reset"))
     return outcomes
 
 

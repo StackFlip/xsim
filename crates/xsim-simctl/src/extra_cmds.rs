@@ -582,10 +582,7 @@ pub(crate) fn exec_keychain(
         ),
         (SessionState::Booting, _) => not_booted("Booting"),
         (SessionState::Standby, _) => not_booted("Standby"),
-        (SessionState::Dead, _) => match crate::execute::offline_guard(ctx, &device) {
-            Ok(_guard) => apply_keychain(ctx, &device, action, None),
-            Err(err) => err,
-        },
+        (SessionState::Dead, _) => not_booted("Shutdown"),
     }
 }
 
@@ -595,7 +592,7 @@ pub(crate) fn exec_keychain_resolved(
     action: &KeychainAction,
 ) -> SimctlOutcome {
     match session.appctl("keychain") {
-        Ok(bridge) => apply_keychain(ctx, session.device, action, Some((session.record, &bridge))),
+        Ok(bridge) => apply_keychain(ctx, session.device, action, (session.record, &bridge)),
         Err(err) => err,
     }
 }
@@ -604,7 +601,7 @@ fn apply_keychain(
     ctx: &SimctlContext,
     device: &StoredDevice,
     action: &KeychainAction,
-    live: Option<(&SessionRecord, &str)>,
+    (rec, bridge): (&SessionRecord, &str),
 ) -> SimctlOutcome {
     let data_dir = device_layout(&ctx.paths, &device.udid).data_dir;
     let dir = data_dir.join("Library/Keychains");
@@ -620,29 +617,26 @@ fn apply_keychain(
     };
     match action {
         KeychainAction::Reset => {
-            if let Some((rec, bridge)) = live {
-                if let Err(err) =
-                    invoke_appctl(rec, bridge, "keychain", &["keychain-reset".to_owned()])
-                {
-                    return err;
-                }
-                let certs_dir = dir.join("xsim-certs");
-                match crate::safe_path::ensure_confined_dir_exists(&data_dir, &certs_dir) {
-                    Ok(true) => {
-                        if let Err(err) = remove_dir_tree(&certs_dir, ctx.engine) {
-                            return SimctlOutcome::err(1, err);
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(err) => return SimctlOutcome::err(1, err),
-                }
-                SimctlOutcome::ok_text(String::new())
-            } else {
-                reset_keychain_dir(&dir, ctx.engine)
+            if let Err(err) = invoke_appctl(rec, bridge, "keychain", &["keychain-reset".to_owned()])
+            {
+                return err;
             }
+            let certs_dir = dir.join("xsim-certs");
+            match crate::safe_path::ensure_confined_dir_exists(&data_dir, &certs_dir) {
+                Ok(true) => {
+                    if let Err(err) = remove_dir_tree(&certs_dir, ctx.engine) {
+                        return SimctlOutcome::err(1, err);
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => return SimctlOutcome::err(1, err),
+            }
+            SimctlOutcome::ok_text(String::new())
         }
-        KeychainAction::AddRootCert { path } => install_certs(ctx, &dir, path, "root", live),
-        KeychainAction::AddCert { path } => install_certs(ctx, &dir, path, "cert", live),
+        KeychainAction::AddRootCert { path } => {
+            install_certs(ctx, &dir, path, "root", (rec, bridge))
+        }
+        KeychainAction::AddCert { path } => install_certs(ctx, &dir, path, "cert", (rec, bridge)),
     }
 }
 
@@ -887,36 +881,12 @@ fn deactivate_related_pairs(pairs: &mut [StoredPair], watch_udid: &str, phone_ud
     }
 }
 
-fn reset_keychain_dir(
-    keychains_dir: &Path,
-    engine: xsim_runtime::ContainerEngine,
-) -> SimctlOutcome {
-    let certs_dir = keychains_dir.join("xsim-certs");
-    if certs_dir.exists()
-        && let Err(err) = remove_dir_tree(&certs_dir, engine)
-    {
-        return SimctlOutcome::err(1, err);
-    }
-    for name in ["TrustStore.sqlite3", "keychain-2.db"]
-        .into_iter()
-        .flat_map(|base| ["", "-wal", "-shm", "-journal"].map(|suffix| format!("{base}{suffix}")))
-    {
-        let candidate = keychains_dir.join(name);
-        if candidate.exists()
-            && let Err(err) = fs::remove_file(&candidate)
-        {
-            return SimctlOutcome::err(1, format!("remove {}: {err}", candidate.display()));
-        }
-    }
-    SimctlOutcome::ok_text(String::new())
-}
-
 fn install_certs(
     ctx: &SimctlContext,
     keychains_dir: &Path,
     path: &Path,
     kind: &str,
-    live: Option<(&SessionRecord, &str)>,
+    (rec, bridge): (&SessionRecord, &str),
 ) -> SimctlOutcome {
     let raw = if path == Path::new("-") {
         let Some(stdin_bytes) = ctx.stdin_bytes.as_deref() else {
@@ -937,18 +907,6 @@ fn install_certs(
             Err(err) => return not_a_certificate(&format!("{}: {err}", path.display())),
         }
     };
-    // Preserve offline staging of opaque DER sequences accepted by the original
-    // keychain importer. Only X.509 certificates can enter trustd or the live bridge.
-    if live.is_none() && is_opaque_der_sequence(&raw) {
-        if let Err(err) = write_cert_artifacts(keychains_dir, &[raw], kind, ctx.engine) {
-            return SimctlOutcome::err(1, err);
-        }
-        let mut outcome = SimctlOutcome::ok_text(String::new());
-        outcome
-            .stderr
-            .push_str("simctl keychain: staged non-X.509 DER only, trust store unchanged\n");
-        return outcome;
-    }
     let ders = match parse_certificates(&raw) {
         Ok(list) => list,
         Err(err) => return not_a_certificate(&err),
@@ -959,7 +917,7 @@ fn install_certs(
         Err(err) => return not_a_certificate(&err),
     };
     let result = write_cert_artifacts(keychains_dir, &ders, kind, ctx.engine).and_then(|()| {
-        if live.is_none() || kind != "root" {
+        if kind != "root" {
             write_trust_store(keychains_dir, &rows)?;
         }
         Ok(())
@@ -967,19 +925,17 @@ fn install_certs(
     if let Err(err) = result {
         return SimctlOutcome::err(1, err);
     }
-    if let Some((record, bridge)) = live {
-        for der in ders {
-            let name = format!("stage-cert-{}.der", nonce_tag());
-            let (host, guest) = match stage_log_file(record, &name, &der) {
-                Ok(paths) => paths,
-                Err(err) => return SimctlOutcome::err(1, err),
-            };
-            let args = ["keychain-add-root".to_owned(), guest];
-            let reply = invoke_appctl(record, bridge, "keychain", &args);
-            drop(fs::remove_file(host));
-            if let Err(err) = reply {
-                return err;
-            }
+    for der in ders {
+        let name = format!("stage-cert-{}.der", nonce_tag());
+        let (host, guest) = match stage_log_file(rec, &name, &der) {
+            Ok(paths) => paths,
+            Err(err) => return SimctlOutcome::err(1, err),
+        };
+        let args = ["keychain-add-root".to_owned(), guest];
+        let reply = invoke_appctl(rec, bridge, "keychain", &args);
+        drop(fs::remove_file(host));
+        if let Err(err) = reply {
+            return err;
         }
     }
     SimctlOutcome::ok_text(String::new())
@@ -1175,26 +1131,6 @@ fn append_der(out: &mut Vec<u8>, tag: u8, body: &[u8]) -> Option<()> {
     }
     out.extend_from_slice(body);
     Some(())
-}
-
-fn is_opaque_der_sequence(mut der: &[u8]) -> bool {
-    const MIN_STAGED_DER_BYTES: usize = 8;
-    if der.len() < MIN_STAGED_DER_BYTES {
-        return false;
-    }
-    let Some(mut fields) = take_der(&mut der, 0x30) else {
-        return false;
-    };
-    // X.509 begins with a TBSCertificate SEQUENCE. Never downgrade malformed certificates.
-    if !der.is_empty() || fields.is_empty() || fields.first() == Some(&0x30) {
-        return false;
-    }
-    while let Some(&tag) = fields.first() {
-        if tag == 0 || take_der(&mut fields, tag).is_none() {
-            return false;
-        }
-    }
-    true
 }
 
 // trustd indexes normalized Name contents, excluding the outer SEQUENCE header.
@@ -1644,6 +1580,59 @@ mod app_list_tests {
             text,
             "  SBAppTags =   (\n      \"watch-companion\",\n      b\n  );\n"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod certificate_tests {
+    use std::sync::Barrier;
+    use std::thread;
+
+    use xsim_runtime::ContainerEngine;
+
+    use super::*;
+
+    #[test]
+    fn certificates_added_at_the_same_time_all_stay() {
+        let dir = PathBuf::from(format!("/tmp/xsim-certs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let add = |id: u8| {
+            let _guard = lock_file(&dir.join(".xsim-keychain.lock")).unwrap();
+            write_cert_artifacts(&dir, &[vec![0x30, 1, id]], "root", ContainerEngine::Podman)
+        };
+        let (pem, index) = (
+            dir.join("xsim-certs/extra-roots.pem"),
+            dir.join("xsim-certs/index.json"),
+        );
+        let count =
+            |path: &Path, what: &str| fs::read_to_string(path).unwrap().matches(what).count();
+        add(1).unwrap();
+        let first = dir.join("first.pem");
+        fs::hard_link(&pem, &first).unwrap();
+        let start = Barrier::new(8);
+        thread::scope(|scope| {
+            for id in 1..=8 {
+                let (start, add) = (&start, &add);
+                scope.spawn(move || {
+                    start.wait();
+                    add(id).unwrap();
+                });
+            }
+        });
+        assert_eq!(
+            count(&first, "BEGIN CERTIFICATE"),
+            1,
+            "replaced, not changed"
+        );
+        assert_eq!(count(&pem, "BEGIN CERTIFICATE"), 8);
+        assert_eq!(count(&index, "\"digest\""), 8);
+
+        let before = fs::read(&index).unwrap();
+        fs::write(&pem, [0xff]).unwrap();
+        assert!(add(9).unwrap_err().contains("read extra-roots.pem"));
+        assert_eq!(fs::read(&pem).unwrap(), [0xff]);
+        assert_eq!(fs::read(&index).unwrap(), before);
         fs::remove_dir_all(dir).unwrap();
     }
 }

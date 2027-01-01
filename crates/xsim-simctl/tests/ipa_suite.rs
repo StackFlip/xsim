@@ -13,7 +13,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use xsim_core::env::XsimPaths;
 use xsim_runtime::ContainerEngine;
-use xsim_simctl::execute::{SimctlContext, execute_simctl};
+use xsim_simctl::execute::{SimctlContext, execute_simctl, prepare_app};
 use xsim_simctl::ipa::{TargetArch, prepare_install_app, target_arch};
 use xsim_simctl::parse_simctl_args;
 use xsim_simctl::store::{
@@ -493,6 +493,10 @@ fn xcarchive_requires_applications_and_exactly_one_app_directory() {
     let apps = archive.join("Products/Applications");
     fs::create_dir(&archive).unwrap();
     reject_xcarchive(&fixture, &archive, "Products");
+    let link = fixture.0.join("Linked.xcarchive");
+    symlink(&archive, &link).unwrap();
+    reject_xcarchive(&fixture, &link, "symlink");
+    fs::remove_file(&link).unwrap();
     fs::create_dir(archive.join("Products")).unwrap();
     reject_xcarchive(&fixture, &archive, "Products/Applications");
     fs::create_dir_all(apps.join("Support/Nested.app")).unwrap();
@@ -700,7 +704,7 @@ fn rejects_unsafe_members_before_extraction_and_requires_one_app() {
     assert!(err.contains("no .app"), "{err}");
 }
 
-fn offline_device(fixture: &Fixture, cpu: u32) -> (SimctlContext, String) {
+fn stopped_device(fixture: &Fixture, cpu: u32) -> (SimctlContext, String) {
     let paths = XsimPaths {
         apple_store: fixture.0.join("apple"),
         runtimes_dir: fixture.0.join("runtimes"),
@@ -750,7 +754,7 @@ fn offline_device(fixture: &Fixture, cpu: u32) -> (SimctlContext, String) {
 }
 
 #[test]
-fn offline_install_uses_discovered_runtime_and_copies_prepared_ipa() {
+fn an_app_is_prepared_for_the_chip_of_the_runtime() {
     let fixture = Fixture::new();
     let cpu = match target_arch(None) {
         TargetArch::Arm64 => X86,
@@ -758,47 +762,15 @@ fn offline_install_uses_discovered_runtime_and_copies_prepared_ipa() {
     };
     fixture.app(&macho(cpu, 2, true), "iPhoneOS");
     let archive = fixture.archive("ipa", "");
-    let (ctx, udid) = offline_device(&fixture, cpu);
-    let data = device_layout(&ctx.paths, &udid).data_dir;
-    let cmd = parse_simctl_args(&["install".into(), udid, archive.display().to_string()]).unwrap();
-    let result = execute_simctl(&cmd, &ctx);
-    assert_eq!(result.exit_code, 0, "{}", result.stderr);
-    assert_eq!(result.stdout, "");
-    let scratch_parent = ctx.paths.state_dir.join("tmp");
-    assert!(fs::read_dir(&scratch_parent).unwrap().next().is_none());
-    let mut containers = fs::read_dir(data.join("Containers/Bundle/Application")).unwrap();
-    let app = containers
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
-        .join("Sample.app");
-    assert!(containers.next().is_none());
-    verify_plist(&app);
+    let (ctx, udid) = stopped_device(&fixture, cpu);
+    let scratch = ctx.paths.state_dir.join("tmp");
+    let prepared = prepare_app(&ctx, &udid, &archive).unwrap();
+    let app = prepared.app_path();
+    assert!(app.starts_with(&scratch));
+    verify_plist(app);
     verify_signature(&fs::read(app.join("Sample")).unwrap(), cpu);
-
-    // The guest may mutate the pending copy during registration.
-    let pending = data
-        .join(xsim_simctl::session::PENDING_OFFLINE_INSTALLS_REL)
-        .join("dev.test.Sample/Sample.app/Sample");
-    assert_eq!(
-        fs::read(&pending).unwrap(),
-        fs::read(app.join("Sample")).unwrap()
-    );
-    fs::write(pending, b"guest change").unwrap();
-    verify_signature(&fs::read(app.join("Sample")).unwrap(), cpu);
-
-    // A refusal must leave the previous installation intact and stdout clean.
-    let mut encrypted = macho(cpu, 2, true);
-    write32(&mut encrypted, CRYPT + 16, 1);
-    fixture.app(&encrypted, "iPhoneOS");
-    fixture.archive("ipa", "");
-    let result = execute_simctl(&cmd, &ctx);
-    assert_eq!(result.exit_code, 42);
-    assert_eq!(result.stdout, "");
-    assert!(result.stderr.contains("FairPlay"));
-    assert!(fs::read_dir(scratch_parent).unwrap().next().is_none());
-    verify_signature(&fs::read(app.join("Sample")).unwrap(), cpu);
+    drop(prepared);
+    assert!(fs::read_dir(&scratch).unwrap().next().is_none());
 }
 
 fn serve_archive(body: Vec<u8>, headers: &'static str) -> (PathBuf, std::thread::JoinHandle<()>) {
@@ -825,7 +797,7 @@ fn serve_archive(body: Vec<u8>, headers: &'static str) -> (PathBuf, std::thread:
 #[test]
 fn remote_install_runs_the_same_archive_and_fairplay_checks() {
     let fixture = Fixture::new();
-    let (ctx, udid) = offline_device(&fixture, X86);
+    let (ctx, udid) = stopped_device(&fixture, X86);
     for (entry, encrypted, error) in [
         ("", false, ""),
         ("../escape", false, "unsafe archive"),
@@ -836,18 +808,12 @@ fn remote_install_runs_the_same_archive_and_fairplay_checks() {
         fixture.app(&image, "iPhoneOS");
         let (url, server) =
             serve_archive(fs::read(fixture.archive("ipa", entry)).unwrap(), "200 OK");
-        let cmd = parse_simctl_args(&["install".into(), udid.clone(), url.display().to_string()])
-            .unwrap();
-        let result = execute_simctl(&cmd, &ctx);
+        let result = prepare_app(&ctx, &udid, &url).map(drop);
         server.join().unwrap();
-        assert_eq!(
-            result.exit_code,
-            i32::from(!error.is_empty()),
-            "{}",
-            result.stderr
-        );
-        assert!(result.stderr.contains(error), "{}", result.stderr);
-        assert!(!result.stderr.contains("ticket"));
+        assert_eq!(result.is_ok(), error.is_empty(), "{result:?}");
+        let text = result.err().unwrap_or_default();
+        assert!(text.contains(error), "{text}");
+        assert!(!text.contains("ticket"), "{text}");
         assert!(
             fs::read_dir(ctx.paths.state_dir.join("tmp"))
                 .unwrap()
@@ -888,7 +854,7 @@ fn remote_install_rejects_unsafe_redirects_truncation_and_oversize() {
 #[test]
 fn addfile_uses_registered_local_storage_and_rejects_symlinks() {
     let fixture = Fixture::new();
-    let (ctx, udid) = offline_device(&fixture, X86);
+    let (ctx, udid) = stopped_device(&fixture, X86);
     let data = device_layout(&ctx.paths, &udid).data_dir;
     let group = data.join("Containers/Shared/AppGroup/ID");
     let documents = group.join("File Provider Storage");

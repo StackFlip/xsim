@@ -250,30 +250,6 @@ fn full_offline_device_and_app_lifecycle_enforces_apple_exit_codes() {
     let udid = created.stdout.trim().to_owned();
     assert_eq!(udid.len(), 36);
 
-    let inst = execute_simctl(
-        &SimctlCommand::Install {
-            device: udid.clone(),
-            app_path: make_sample_app(&root),
-        },
-        &ctx,
-    );
-    assert_eq!(inst.exit_code, EXIT_OK);
-
-    let container = execute_simctl(
-        &SimctlCommand::GetAppContainer {
-            device: udid.clone(),
-            bundle_id: "dev.stackflip.Sample".to_owned(),
-            kind: xsim_simctl::AppContainerKind::App,
-        },
-        &ctx,
-    );
-    assert_eq!(container.exit_code, EXIT_OK);
-    assert!(
-        PathBuf::from(container.stdout.trim())
-            .join("Info.plist")
-            .is_file()
-    );
-
     let shut_err = execute_simctl(
         &SimctlCommand::Shutdown {
             devices: vec![udid.clone()],
@@ -540,6 +516,36 @@ fn standby_and_fast_resume_work_without_runtimes_dir() {
     assert!(fs::remove_dir_all(root).is_ok());
 }
 
+/// Recorded with a stopped simulator on macOS 26.6.
+#[test]
+fn a_stopped_simulator_refuses_work_on_its_apps_and_certificates() {
+    let root = unique_root("stopped");
+    let ctx = setup_fake_runtime(&root);
+    let udid = run(&ctx, &["create", "Phone", "iPhone 17e"]).stdout;
+    let (udid, app) = (udid.trim(), make_sample_app(&root));
+    let app = app.to_str().unwrap();
+    let id = "dev.stackflip.Sample";
+    for args in [
+        &["install", udid, app][..],
+        &["uninstall", udid, id],
+        &["get_app_container", udid, id],
+        &["get_app_container", udid, id, "data"],
+        &["keychain", udid, "reset"],
+        &["keychain", udid, "add-cert", "/none.pem"],
+        &["keychain", udid, "add-root-cert", "/none.pem"],
+    ] {
+        let refused = run(&ctx, args);
+        assert_eq!(refused.exit_code, EXIT_INVALID_STATE, "{args:?}");
+        assert_eq!(refused.stdout, "", "{args:?}");
+        assert_eq!(
+            refused.stderr,
+            "An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):\nUnable to lookup in current state: Shutdown\n",
+            "{args:?}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn run(ctx: &SimctlContext, args: &[&str]) -> xsim_simctl::execute::SimctlOutcome {
     let tokens = args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
     match parse_simctl_args(&tokens) {
@@ -551,40 +557,6 @@ fn run(ctx: &SimctlContext, args: &[&str]) -> xsim_simctl::execute::SimctlOutcom
             raw_stdout: None,
         },
     }
-}
-
-#[test]
-fn install_xcarchive_resolves_only_the_application_and_rejects_root_links() -> std::io::Result<()> {
-    let root = unique_root("install-archive");
-    let ctx = setup_fake_runtime(&root);
-    let created = run(&ctx, &["create", "Phone", "iPhone 17e"]);
-    assert_eq!(created.exit_code, EXIT_OK, "{}", created.stderr);
-    let archive = root.join("Sample.xcarchive");
-    let path = archive.to_string_lossy();
-    let install = || run(&ctx, &["install", "Phone", &path]);
-    let outside = root.join("outside.zip");
-    fs::write(&outside, b"outside")?;
-    std::os::unix::fs::symlink(&outside, &archive)?;
-    let rejected = install();
-    assert_eq!(rejected.exit_code, 42);
-    assert!(rejected.stderr.contains("symlink"), "{}", rejected.stderr);
-    fs::remove_file(&archive)?;
-
-    let apps = archive.join("Products/Applications");
-    fs::create_dir_all(&apps)?;
-    make_sample_app(&apps);
-    fs::write(archive.join("metadata"), b"archive only")?;
-    let installed = install();
-    assert_eq!(installed.exit_code, EXIT_OK, "{}", installed.stderr);
-    let container = run(
-        &ctx,
-        &["get_app_container", "Phone", "dev.stackflip.Sample", "app"],
-    );
-    assert_eq!(container.exit_code, EXIT_OK, "{}", container.stderr);
-    let bundle = Path::new(container.stdout.trim());
-    assert_eq!(fs::read(bundle.join("Sample"))?, b"bin");
-    assert!(!bundle.join("metadata").exists());
-    fs::remove_dir_all(root)
 }
 
 #[test]
@@ -881,12 +853,11 @@ fn check_guest_calls(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         check(&["openurl", "booted", url], "");
     }
     assert_eq!(run(&ctx, &["openurl", "booted", "bad:test"]).exit_code, 7);
-    check_live_certs(&ctx);
-    check(&["keychain", "booted", "reset"], "");
+    check_live_certs(&ctx, root)?;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(server.join().is_ok());
     let log = fs::read_to_string(calls)?;
-    assert_eq!(log.matches("keychain-add-root ").count(), 2);
+    assert_eq!(log.matches("keychain-add-root ").count(), 3);
     assert_eq!(log.matches("openurl App-prefs:").count(), 3);
     assert_eq!(log.matches("openurl bad:test").count(), 1);
     for expected in [
@@ -980,7 +951,7 @@ fn check_ui_and_sensors(
     Ok(())
 }
 
-fn check_live_certs(ctx: &SimctlContext) {
+fn check_live_certs(ctx: &SimctlContext, root: &Path) -> std::io::Result<()> {
     const PEM: &str = "-----BEGIN CERTIFICATE-----
 MIIBgzCCASqgAwIBAgIBATAKBggqhkjOPQQDAjAhMQswCQYDVQQGEwJ1czESMBAG
 A1UEAwwJWHNpbSBUZXN0MB4XDTI2MTIxMjE4MDYwNloXDTM2MTIwOTE4MDYwNlow
@@ -1001,6 +972,62 @@ q0V6085OQA==
         .session_dir
         .join("staging");
     assert!(fs::read_dir(stage).is_ok_and(|mut entries| entries.next().is_none()));
+
+    let mut add = |pem: &str| {
+        live.stdin_bytes = Some(pem.as_bytes().to_vec());
+        run(&live, &["keychain", "booted", "add-cert", "-"]).exit_code
+    };
+    assert_eq!(add(PEM), 0);
+    assert_ne!(add("-----BEGIN CERTIFICATE-----\nMAgCAQEEAWFiYw=="), 0);
+    assert_ne!(add("not a certificate"), 0);
+    let keychains = device_layout(&ctx.paths, SAMPLE_UDID)
+        .data_dir
+        .join("Library/Keychains");
+    let store = keychains.join("xsim-certs");
+    for name in ["extra-roots.pem", "extra-certs.pem", "index.json"] {
+        assert!(store.join(name).is_file(), "{name}");
+    }
+    assert_trust_store(&keychains.join("TrustStore.sqlite3"), &root_der(root, PEM)?)?;
+    assert_eq!(run(ctx, &["keychain", "booted", "reset"]).exit_code, 0);
+    assert!(!store.exists());
+    Ok(())
+}
+
+fn root_der(root: &Path, pem: &str) -> std::io::Result<PathBuf> {
+    let script = "import ssl,sys; sys.stdout.buffer.write(ssl.PEM_cert_to_DER_cert(sys.argv[1]))";
+    let der = std::process::Command::new("python3")
+        .args(["-I", "-c", script, pem])
+        .output()?;
+    assert!(der.status.success());
+    let path = root.join("root.der");
+    fs::write(&path, der.stdout)?;
+    Ok(path)
+}
+
+fn assert_trust_store(db: &Path, der: &Path) -> std::io::Result<()> {
+    let script = r"
+import hashlib, pathlib, plistlib, sqlite3, sys
+db, cert = map(pathlib.Path, sys.argv[1:])
+assert db.stat().st_mode & 0o777 == 0o666
+con = sqlite3.connect(db)
+assert con.execute('PRAGMA index_info(isubj)').fetchone()[2] == 'subj'
+(row,) = con.execute('SELECT sha256, subj, tset, data, uuid FROM tsettings').fetchall()
+digest, subject, settings, data, uuid = row
+assert data == cert.read_bytes() and digest == hashlib.sha256(data).digest()
+assert subject.hex() == '310b30090603550406130255533112301006035504030c095873696d2054657374'
+assert settings.startswith(b'<?xml') and plistlib.loads(settings) == [] and uuid == b''
+";
+    let out = std::process::Command::new("python3")
+        .args(["-I", "-c", script])
+        .arg(db)
+        .arg(der)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
 }
 
 #[test]
