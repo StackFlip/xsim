@@ -696,7 +696,7 @@ fn run_engine_pause_op(engine: &str, op: &str, container_name: &str) -> Result<(
     ))
 }
 
-fn short_udid_slug(udid: &str) -> String {
+pub(crate) fn short_udid_slug(udid: &str) -> String {
     use sha2::{Digest as _, Sha256};
     // Preserve a bounded AF_UNIX path while distinguishing devices with a shared prefix.
     format!(
@@ -705,7 +705,7 @@ fn short_udid_slug(udid: &str) -> String {
     )
 }
 
-fn resolve_socket_dir(
+pub(crate) fn resolve_socket_dir(
     paths: &XsimPaths,
     env_vars: &BTreeMap<String, String>,
     udid: &str,
@@ -885,7 +885,7 @@ impl SpawnedDaemons {
 /// Darling rejects writable catalog files even on a read-only bind mount.
 /// Detect that before starting a guest with missing process identities.
 /// The guest still checks both file contents against the pinned digests.
-fn check_boot_catalog(prepared_dir: &Path) -> Result<(), String> {
+pub(crate) fn check_boot_catalog(prepared_dir: &Path) -> Result<(), String> {
     let catalog = prepared_dir.join("catalog");
     for name in ["server.v2.tsv", "entitlements.bin"] {
         let path = catalog.join(name);
@@ -906,7 +906,7 @@ fn check_boot_catalog(prepared_dir: &Path) -> Result<(), String> {
 }
 
 /// Refuse a boot this host cannot do, before anything is pulled or started.
-fn check_boot_host(
+pub(crate) fn check_boot_host(
     runtime: &DiscoveredRuntime,
     image_ref: &str,
     host: AbiHostArch,
@@ -1321,7 +1321,7 @@ pub(crate) fn refresh_centihz(env_vars: &BTreeMap<String, String>) -> u32 {
         .unwrap_or(DEFAULT_REFRESH_CENTIHZ)
 }
 
-fn prepare_boot_script(
+pub(crate) fn prepare_boot_script(
     layout: &DeviceLayout,
     fresh: bool,
     engine: ContainerEngine,
@@ -1398,7 +1398,7 @@ fn prepare_boot_dirs(
     Ok(())
 }
 
-fn prepare_socket_dir(socket_dir: &Path) -> Result<(), String> {
+pub(crate) fn prepare_socket_dir(socket_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(socket_dir)
         .map_err(|e| format!("create_dir_all `{}` failed: {e}", socket_dir.display()))?;
     fs::set_permissions(socket_dir, fs::Permissions::from_mode(0o700))
@@ -1439,7 +1439,7 @@ fn is_container_name_conflict_stderr(stderr: &str) -> bool {
     lower.contains("already in use") || lower.contains("already exists")
 }
 
-fn run_with_image_retry(
+pub(crate) fn run_with_image_retry(
     engine: ContainerEngine,
     image_ref: &str,
     env_vars: &BTreeMap<String, String>,
@@ -1614,7 +1614,7 @@ fn gpud_start_timeout(env: &BTreeMap<String, String>) -> Duration {
 
 // Use the engine-written ID for failed runs. A name conflict alone never
 // proves ownership of the other container.
-fn launch_detached_container(
+pub(crate) fn launch_detached_container(
     prog: &str,
     argv: &[String],
     layout: &DeviceLayout,
@@ -1826,7 +1826,7 @@ fn admission_for_options(
         .unwrap_or(options.resources.memory_bytes))
 }
 
-fn boot_options(
+pub(crate) fn boot_options(
     runtime: &DiscoveredRuntime,
     engine: ContainerEngine,
     env_vars: &BTreeMap<String, String>,
@@ -3230,7 +3230,7 @@ pub(crate) fn resolve_detached_image(
     clippy::too_many_arguments,
     reason = "detached OCI boot command construction"
 )]
-fn build_detached_run_argv_with_options(
+pub(crate) fn build_detached_run_argv_with_options(
     layout: &DeviceLayout,
     runtime: &DiscoveredRuntime,
     udid: &str,
@@ -3241,13 +3241,9 @@ fn build_detached_run_argv_with_options(
     env_vars: &BTreeMap<String, String>,
     mut opts: ContainerLaunchOptions,
 ) -> Result<(&'static str, Vec<String>), String> {
-    let boot_profile = if env_vars
-        .get("XSIM_BOOT_PROFILE")
-        .is_some_and(|v| v.trim() == "fast")
-    {
-        "fast".to_owned()
-    } else {
-        "full".to_owned()
+    let boot_profile = match env_vars.get("XSIM_BOOT_PROFILE").map(|v| v.trim()) {
+        Some(reduced @ ("fast" | "programs")) => reduced.to_owned(),
+        _ => "full".to_owned(),
     };
     let mut manifest = runtime.manifest.clone();
     manifest.image = resolve_detached_image(runtime, env_vars);
@@ -3260,7 +3256,8 @@ fn build_detached_run_argv_with_options(
         session_dir: layout.session_dir.clone(),
         socket_dir: socket_dir.to_path_buf(),
         boot_script_host_path: boot_script.to_path_buf(),
-        metal_enabled: true,
+        // Nothing draws for programs that run without a started simulator.
+        metal_enabled: boot_profile != "programs",
         debug_logs: debug_logs_enabled(env_vars),
         refresh_centihz: refresh_centihz(env_vars),
         boot_profile,
@@ -4534,7 +4531,7 @@ fn daemon_failure_grace(session_dir: &Path) -> &'static str {
     }
 }
 
-fn rollback_container_best_effort(engine: &str, name: &str, grace: &str) {
+pub(crate) fn rollback_container_best_effort(engine: &str, name: &str, grace: &str) {
     // Older Podman versions accept -t only on stop. Keep Docker's immediate
     // removal and always attempt rm even if stop fails or times out.
     if engine == "podman" {

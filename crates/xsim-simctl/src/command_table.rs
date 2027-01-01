@@ -1277,7 +1277,7 @@ pub const COMMAND_TABLE: &[CommandSpec] = &[
         mcp_name: "sim_spawn",
         category: "apps",
         summary: "Spawn a process inside the simulator environment",
-        usage: "spawn [-w|--wait-for-debugger] [-a <arch>|--arch=<arch>] <device> <executable> [args...]",
+        usage: "spawn [-w|--wait-for-debugger] [-s|--standalone] [-a <arch>|--arch=<arch>] <device> <executable> [args...]",
         fixed_prefix: &["spawn"],
         fixed_suffix: &[],
         is_primary_cli: true,

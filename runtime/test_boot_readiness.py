@@ -1,9 +1,11 @@
 """Offline tests for Home polling during warm and unmigrated boots."""
 
 import errno
+import fcntl
 import json
 import os
 import plistlib
+import socket
 import subprocess
 import sys
 import unittest
@@ -50,6 +52,38 @@ print(json.dumps([result, state, status, after_exec]))
         with patch("ctypes.CDLL") as libc, patch("ctypes.get_errno", return_value=errno.EPERM):
             libc.return_value.prctl.side_effect = [-1, 1]
             self.assertEqual(readiness.disable_guest_thp(), {"rc": -1, "errno": errno.EPERM, "disabled": False})
+
+
+class StandaloneProgramTests(unittest.TestCase):
+    def test_the_boot_lasts_as_long_as_its_caller(self) -> None:
+        with TemporaryDirectory() as tmp:
+            session = Path(tmp)
+            caller = (session / "programs.lock").open("wb")
+            fcntl.flock(caller, fcntl.LOCK_EX)
+            waits = 0
+
+            def wait(_seconds: float) -> bool:
+                nonlocal waits
+                waits += 1
+                self.assertTrue((session / "programs-ready").is_file())
+                if waits == 3:
+                    caller.close()
+                return waits > 5
+
+            readiness.hold_for_programs(wait, session)
+            self.assertEqual(waits, 3)
+
+    def test_the_servers_find_a_viewer_without_one(self) -> None:
+        with TemporaryDirectory() as tmp:
+            sockets = Path(tmp)
+            (sockets / "display.sock").touch()
+            viewer = readiness.stand_in_viewer(sockets)
+            for name in ("display.sock", "input.sock"):
+                with socket.socket(socket.AF_UNIX) as server:
+                    server.settimeout(5)
+                    server.connect(str(sockets / name))
+            for listener in viewer:
+                listener.close()
 
 
 class HomeWaitTests(unittest.TestCase):

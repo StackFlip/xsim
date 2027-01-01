@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -989,6 +990,85 @@ def wait_for_log_marker(
         time.sleep(0.005)
     tail = log_path.read_text(errors="replace")[-1000:] if log_path.is_file() else "<missing>"
     raise TimeoutError(f"Timed out waiting for {marker!r} in {log_path}; tail={tail!r}")
+
+
+ICONS_CACHE_REL = Path(
+    "Containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache"
+)
+
+
+def _strip_acl_xattrs(target: Path) -> None:
+    for attr in ("system.posix_acl_access", "system.posix_acl_default"):
+        with contextlib.suppress(OSError):
+            os.removexattr(target, attr, follow_symlinks=False)
+
+
+def ensure_icons_cache_ownership(data_dir: Path) -> bool:
+    cache_dir = data_dir / ICONS_CACHE_REL
+    if not cache_dir.is_dir() or cache_dir.is_symlink():
+        return False
+    euid = os.geteuid()
+    is_root = euid == 0
+    owner = (240, 1000) if is_root else (euid, os.getegid())
+    mode = 0o775 if is_root else 0o700
+    stamp = cache_dir.parent / ".xsim-icons-owned"
+    if stamp.is_file():
+        st = cache_dir.stat()
+        if (st.st_uid, st.st_gid) == owner and stat.S_IMODE(st.st_mode) == mode:
+            return True
+    if is_root:
+        subprocess.run(["chown", "-Rh", "240:1000", str(cache_dir)], check=True)
+    _strip_acl_xattrs(cache_dir)
+    with contextlib.suppress(PermissionError):
+        os.chmod(cache_dir, mode)
+    for root, dirnames, filenames in os.walk(cache_dir, followlinks=False):
+        root_path = Path(root)
+        for name in dirnames:
+            dpath = root_path / name
+            _strip_acl_xattrs(dpath)
+            if not dpath.is_symlink() and dpath.is_dir():
+                with contextlib.suppress(PermissionError):
+                    os.chmod(dpath, 0o775)
+        for name in filenames:
+            fpath = root_path / name
+            _strip_acl_xattrs(fpath)
+            if not fpath.is_symlink() and fpath.is_file():
+                with contextlib.suppress(PermissionError):
+                    os.chmod(fpath, 0o664)
+    stamp.write_text("1\n", encoding="utf-8")
+    if is_root:
+        with contextlib.suppress(PermissionError):
+            os.chown(stamp, 240, 1000)
+    with contextlib.suppress(PermissionError):
+        os.chmod(stamp, 0o664)
+    return True
+
+
+def stand_in_viewer(socket_dir: Path) -> list[socket.socket]:
+    """Take the connections of the screen and input servers, which end without a viewer. Nothing reads them."""
+    listeners = []
+    for name in ("display.sock", "input.sock"):
+        path = socket_dir / name
+        path.unlink(missing_ok=True)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(path))
+        path.chmod(0o666)
+        listener.listen()
+        listeners.append(listener)
+    return listeners
+
+
+def hold_for_programs(wait: Callable[[float], bool], session_dir: Path) -> None:
+    """Stay up for `simctl spawn --standalone` until a stop signal, or until that `simctl` is gone.
+
+    It holds a lock on the file as long as it runs, and the kernel releases it however it ends.
+    """
+    with (session_dir / "programs.lock").open("rb") as caller:
+        (session_dir / "programs-ready").touch()
+        while not wait(0.5):
+            with contextlib.suppress(BlockingIOError):
+                fcntl.flock(caller, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return
 
 
 def stage_host_jobs(jobs: Path, logs_darwin: str, services: Sequence[HostService]) -> None:

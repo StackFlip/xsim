@@ -202,7 +202,7 @@ template capture still requires the migration plist.
 
 | Variable | Default and accepted values |
 | --- | --- |
-| `XSIM_BOOT_PROFILE` | `full` unless set to `fast`, which stages a reduced job set |
+| `XSIM_BOOT_PROFILE` | `full` unless set to `fast`, which stages a reduced job set. `simctl spawn --standalone` uses `programs` itself: the basic services of iOS without a screen. |
 | `XSIM_BOOT_TIMEOUT_SECS` | Positive integer seconds for the initial boot wait, default 180 |
 | `XSIM_BOOTSTATUS_TIMEOUT_SECS` | Positive integer seconds for the status checks. Falls back to `XSIM_BOOT_TIMEOUT_SECS`, then 120 (`DEFAULT_BOOTSTATUS_TIMEOUT_SECS`). Invalid nonempty values produce a warning. |
 | `XSIM_PREWARM_SETTLE_SECS` | Positive integer seconds to wait for Home. Fresh devices get 180 (`PREWARM_FRESH_SECS`), migrated devices 60 (`PREWARM_MIGRATED_SECS`). Prewarm then allows up to 12 s (`PREWARM_DEFERRED_MAX`) for deferred jobs. |

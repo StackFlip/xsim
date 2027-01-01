@@ -234,12 +234,8 @@ fn notify_post(ctx: &SimctlContext, device: &str, name: &str) -> SimctlOutcome {
         return refused;
     }
     let args = ["-p".to_owned(), name.to_owned()];
-    let options = crate::spawn::Options {
-        arch: None,
-        wait_for_debugger: false,
-        stream_stdio: false,
-    };
-    let posted = crate::spawn::exec_spawn(ctx, device, ("notifyutil", &args), &options);
+    let options = crate::SpawnOptions::default();
+    let posted = crate::spawn::exec_spawn(ctx, device, ("notifyutil", &args), &options, false);
     if posted.exit_code == 0 {
         SimctlOutcome::ok_text(String::new())
     } else {

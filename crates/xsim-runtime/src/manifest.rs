@@ -1743,7 +1743,7 @@ impl PreparedSessionLaunch {
         if self.manifest.image.trim().is_empty() {
             return Err(RuntimeSpecError::EmptyField { field: "image" });
         }
-        if self.boot_profile != "fast" && self.boot_profile != "full" {
+        if !matches!(self.boot_profile.as_str(), "fast" | "full" | "programs") {
             return Err(RuntimeSpecError::EmptyField {
                 field: "boot_profile",
             });

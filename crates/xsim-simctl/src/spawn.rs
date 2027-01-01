@@ -11,20 +11,25 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 
 use xsim_runtime::{
-    CONTAINER_SESSION_MOUNT, ContainerEngine, SpawnEnv, build_exec_spawn_argv_with_env,
+    CONTAINER_SESSION_MOUNT, ContainerEngine, DiscoveredRuntime, SpawnEnv,
+    build_exec_spawn_argv_with_env,
 };
 
 use crate::dev_ops::nonce_tag;
-use crate::execute::{SimctlContext, SimctlOutcome, find_device_runtime, resolve_booted_session};
+use crate::execute::{
+    SimctlContext, SimctlOutcome, find_device_runtime, resolve_booted_session,
+    resolve_device_and_session,
+};
 use crate::launch::{AppLogs, create_log, end_on_interrupt, refuse_arch};
-use crate::ns_error::{NsError, no_such_file};
+use crate::ns_error::{NsError, no_such_file, wrong_state};
 use crate::session::{
     BOOTSTRAP_LAUNCH_TIMEOUT_ENV, extract_simctl_child_env, merge_launcher_diag,
     record_spawn_fault_if_any, spawn_in_device_with_env,
 };
 use crate::spawn_input::{self, Feed};
-use crate::store::SessionRecord;
-use crate::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED};
+use crate::standalone::Standalone;
+use crate::store::{SessionRecord, StoredDevice};
+use crate::{EXIT_INVALID_STATE, EXIT_UNSUPPORTED, SpawnOptions};
 
 /// Folders of the runtime that a bare program name is looked up in.
 const PROGRAM_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
@@ -37,28 +42,33 @@ const FAULT_HEAD_BYTES: u64 = 4096;
 /// Read by the launcher in the container.
 const WAIT_FOR_DEBUGGER_ENV: &str = "XSIM_SPAWN_WAIT_FOR_DEBUGGER";
 
-pub(crate) struct Options<'a> {
-    pub(crate) arch: Option<&'a str>,
-    /// Start the program stopped, before its first instruction.
-    pub(crate) wait_for_debugger: bool,
-    pub(crate) stream_stdio: bool,
-}
-
 pub(crate) fn exec_spawn(
     ctx: &SimctlContext,
     selector: &str,
     program: (&str, &[String]),
-    options: &Options<'_>,
+    options: &SpawnOptions,
+    stream_stdio: bool,
 ) -> SimctlOutcome {
     let (binary, args) = program;
-    if options.wait_for_debugger && !options.stream_stdio {
+    if options.wait_for_debugger && !stream_stdio {
         return SimctlOutcome::err(
             EXIT_UNSUPPORTED,
             format!("simctl spawn {binary}: waiting for a debugger works at the command line only"),
         );
     }
+    // Ends its container when this function returns.
+    let mut alone = None;
     let (dev, record, runtimes) = match resolve_booted_session(ctx, selector) {
         Ok(tuple) => tuple,
+        Err(out) if out.exit_code == EXIT_INVALID_STATE && options.standalone => {
+            match start_alone(ctx, selector, options) {
+                Ok((dev, started, runtimes)) => {
+                    let record = alone.insert(started).record.clone();
+                    (dev, record, runtimes)
+                }
+                Err(refused) => return refused,
+            }
+        }
         Err(out) if out.exit_code == EXIT_INVALID_STATE => {
             return NsError::sim(405)
                 .outcome(&["Process spawn via launchd failed because device is not booted."]);
@@ -66,7 +76,7 @@ pub(crate) fn exec_spawn(
         Err(out) => return out,
     };
     let runtime = find_device_runtime(&runtimes, &dev);
-    if let Some(reason) = refuse_arch(options.arch, runtime) {
+    if let Some(reason) = refuse_arch(options.arch.as_deref(), runtime) {
         return not_a_program().with_warnings(&format!("{reason}\n"));
     }
     let root = runtime.map(|rt| {
@@ -82,7 +92,7 @@ pub(crate) fn exec_spawn(
         Err(err) => return SimctlOutcome::err(1, format!("simctl spawn {binary}: {err}")),
     };
     let mut child_env = extract_simctl_child_env(&ctx.env_vars);
-    if options.stream_stdio {
+    if stream_stdio {
         let mut notice = None;
         if options.wait_for_debugger {
             child_env.insert(WAIT_FOR_DEBUGGER_ENV.to_owned(), "1".to_owned());
@@ -109,6 +119,31 @@ pub(crate) fn exec_spawn(
         },
         Err(err) => SimctlOutcome::err(1, err),
     }
+}
+
+/// A stopped device with a container for one program.
+fn start_alone(
+    ctx: &SimctlContext,
+    selector: &str,
+    options: &SpawnOptions,
+) -> Result<(StoredDevice, Standalone, Vec<DiscoveredRuntime>), SimctlOutcome> {
+    let (dev, record, _, runtimes) =
+        resolve_device_and_session(ctx, selector).map_err(|(c, m)| SimctlOutcome::err(c, m))?;
+    if record.is_some() {
+        return Err(wrong_state("spawn", "Standby"));
+    }
+    let Some(runtime) = find_device_runtime(&runtimes, &dev) else {
+        return Err(SimctlOutcome::err(
+            1,
+            "simctl spawn: the iOS version of this device is not installed",
+        ));
+    };
+    if let Some(reason) = refuse_arch(options.arch.as_deref(), Some(runtime)) {
+        return Err(not_a_program().with_warnings(&format!("{reason}\n")));
+    }
+    let started = Standalone::start(ctx, runtime, &dev)
+        .map_err(|e| SimctlOutcome::err(1, format!("simctl spawn --standalone: {e}")))?;
+    Ok((dev, started, runtimes))
 }
 
 /// Whether iOS refused the file, as it does with a program of this computer.

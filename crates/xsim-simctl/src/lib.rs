@@ -43,6 +43,7 @@ pub mod session;
 pub mod snapshot;
 mod spawn;
 mod spawn_input;
+mod standalone;
 mod status_bar;
 mod status_bar_time;
 pub mod store;
@@ -173,6 +174,16 @@ pub struct BootOptions {
     pub arch: Option<String>,
 }
 
+/// What stands before the device in `simctl spawn`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpawnOptions {
+    pub arch: Option<String>,
+    /// Start the program stopped, before its first instruction.
+    pub wait_for_debugger: bool,
+    /// Run it on a stopped device, without starting that.
+    pub standalone: bool,
+}
+
 /// Parsed Apple `simctl` subcommand and validated arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimctlCommand {
@@ -232,8 +243,7 @@ pub enum SimctlCommand {
         device: String,
         binary: String,
         args: Vec<String>,
-        arch: Option<String>,
-        wait_for_debugger: bool,
+        options: SpawnOptions,
     },
     /// `simctl launch [options] <device> <bundle-id> [args...]`
     Launch {
@@ -920,14 +930,14 @@ fn parse_pair_args(
 fn parse_spawn(mut args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let mut arch = None;
     let mut wait_for_debugger = false;
+    let mut standalone = false;
     while let Some((flag, tail)) = args.split_first().filter(|(flag, _)| flag.starts_with('-')) {
         if matches!(flag.as_str(), "-w" | "--wait-for-debugger") {
             (wait_for_debugger, args) = (true, tail);
             continue;
         }
-        // Lets a Mac use a stopped device as well. Ours has to be booted all the same.
         if matches!(flag.as_str(), "-s" | "--standalone") {
-            args = tail;
+            (standalone, args) = (true, tail);
             continue;
         }
         (arch, args) = match (flag.split_once('='), tail.split_first()) {
@@ -957,8 +967,11 @@ fn parse_spawn(mut args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         device: device.clone(),
         binary: binary.clone(),
         args: tail.to_vec(),
-        arch,
-        wait_for_debugger,
+        options: SpawnOptions {
+            arch,
+            wait_for_debugger,
+            standalone,
+        },
     })
 }
 
@@ -1078,21 +1091,24 @@ mod tests {
 
     #[test]
     fn spawn_takes_the_program_type_before_the_device() {
-        for (flags, arch, wait_for_debugger) in [
-            (&["-a", "arm64"][..], Some("arm64"), false),
-            (&["--arch=arm64", "-w"], Some("arm64"), true),
-            (&["--wait-for-debugger"], None, true),
-            (&["-s"], None, false),
-            (&["--standalone", "-a", "arm64"], Some("arm64"), false),
-            (&[], None, false),
+        for (flags, arch, wait_for_debugger, standalone) in [
+            (&["-a", "arm64"][..], Some("arm64"), false, false),
+            (&["--arch=arm64", "-w"], Some("arm64"), true, false),
+            (&["--wait-for-debugger"], None, true, false),
+            (&["-s"], None, false, true),
+            (&["--standalone", "-a", "arm64"], Some("arm64"), false, true),
+            (&[], None, false, false),
         ] {
             let args = [&["spawn"], flags, &["booted", "ls", "-a", "/"]].concat();
             let expected = SimctlCommand::Spawn {
                 device: "booted".to_owned(),
                 binary: "ls".to_owned(),
                 args: vecs(&["-a", "/"]),
-                arch: arch.map(str::to_owned),
-                wait_for_debugger,
+                options: SpawnOptions {
+                    arch: arch.map(str::to_owned),
+                    wait_for_debugger,
+                    standalone,
+                },
             };
             assert_eq!(parse_simctl_args(&vecs(&args)), Ok(expected), "{flags:?}");
         }

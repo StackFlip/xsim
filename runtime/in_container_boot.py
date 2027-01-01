@@ -252,9 +252,6 @@ SIM_BRIDGE_DYLIBS = (
 
 METAL_SIM_BRIDGE_DYLIB = "XsimMetalHostSim.dylib"
 METAL_SERVICE_NAME = "com.apple.metal.simulator"
-ICONS_CACHE_REL = Path(
-    "Containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache"
-)
 
 HOME_KEYS = ("HOME", "CFFIXED_USER_HOME", "TMPDIR")
 
@@ -414,53 +411,6 @@ def ensure_device_data(data_dir: Path) -> None:
     warning = data_dir / "var/run/memory_warning_simulation"
     if not warning.exists():
         warning.touch(mode=0o644)
-
-
-def _strip_acl_xattrs(target: Path) -> None:
-    for attr in ("system.posix_acl_access", "system.posix_acl_default"):
-        with contextlib.suppress(OSError):
-            os.removexattr(target, attr, follow_symlinks=False)
-
-
-def ensure_icons_cache_ownership(data_dir: Path) -> bool:
-    cache_dir = data_dir / ICONS_CACHE_REL
-    if not cache_dir.is_dir() or cache_dir.is_symlink():
-        return False
-    euid = os.geteuid()
-    is_root = euid == 0
-    owner = (240, 1000) if is_root else (euid, os.getegid())
-    mode = 0o775 if is_root else 0o700
-    stamp = cache_dir.parent / ".xsim-icons-owned"
-    if stamp.is_file():
-        st = cache_dir.stat()
-        if (st.st_uid, st.st_gid) == owner and stat.S_IMODE(st.st_mode) == mode:
-            return True
-    if is_root:
-        subprocess.run(["chown", "-Rh", "240:1000", str(cache_dir)], check=True)
-    _strip_acl_xattrs(cache_dir)
-    with contextlib.suppress(PermissionError):
-        os.chmod(cache_dir, mode)
-    for root, dirnames, filenames in os.walk(cache_dir, followlinks=False):
-        root_path = Path(root)
-        for name in dirnames:
-            dpath = root_path / name
-            _strip_acl_xattrs(dpath)
-            if not dpath.is_symlink() and dpath.is_dir():
-                with contextlib.suppress(PermissionError):
-                    os.chmod(dpath, 0o775)
-        for name in filenames:
-            fpath = root_path / name
-            _strip_acl_xattrs(fpath)
-            if not fpath.is_symlink() and fpath.is_file():
-                with contextlib.suppress(PermissionError):
-                    os.chmod(fpath, 0o664)
-    stamp.write_text("1\n", encoding="utf-8")
-    if is_root:
-        with contextlib.suppress(PermissionError):
-            os.chown(stamp, 240, 1000)
-    with contextlib.suppress(PermissionError):
-        os.chmod(stamp, 0o664)
-    return True
 
 
 def build_base_environment(
@@ -889,7 +839,7 @@ def stage_boot_configurations(
     }
     write_plist(config_jobs / f"{CONFIGD_HOST_ADAPTER_LABEL}.plist", configd_host_plist)
 
-    for label in UI_JOBS:
+    for label in UI_JOBS if boot_profile != "programs" else ():
         if label == "com.apple.runningboardd":
             write_rewritten_job(ui_jobs, label, base_extra)
             continue
@@ -1082,6 +1032,8 @@ def build_host_services_spec(
 
 
 stage_host_jobs = _readiness.stage_host_jobs
+ensure_icons_cache_ownership = _readiness.ensure_icons_cache_ownership
+ICONS_CACHE_REL = _readiness.ICONS_CACHE_REL
 build_host_and_parent_batch_script = _readiness.build_host_and_parent_batch_script
 wait_for_host_services_ready = _readiness.wait_for_host_services_ready
 
@@ -1136,7 +1088,7 @@ _install_stop_handlers = _readiness._install_stop_handlers
 def main(argv: Sequence[str] | None = None) -> int:
     _raise_nofile_soft_limit()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--boot-profile", choices=("fast", "full"), default="full")
+    parser.add_argument("--boot-profile", choices=("fast", "full", "programs"), default="full")
     parser.add_argument("--udid", default=None)
     parser.add_argument("--debug-logs", action="store_true")
     parser.add_argument("--refresh-centihz", type=int, default=12000)
@@ -1315,6 +1267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             iosurface_diag=os.environ.get("XSIM_IOSURFACE_DIAG") == "1",
             boot_pace_marker=pace_marker_darwin,
         )
+        viewer = _readiness.stand_in_viewer(socket_dir) if args.boot_profile == "programs" else []
         stage_host_jobs(session_dir / "config/host-jobs", logs_darwin, services)
         batch_script = build_host_and_parent_batch_script(
             session_darwin=str(staged["session_darwin"]), metal=metal_enabled, mdns_socket=mdns_sock_darwin
@@ -1412,7 +1365,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         _sync_dserver_log(prefix, session_dir)
         server = _readiness.open_server_pidfd()
         with _install_stop_handlers(server) as wait:
-            if _wait_for_home(
+            if args.boot_profile == "programs":
+                _readiness.hold_for_programs(wait, session_dir)
+                for listener in viewer:
+                    listener.close()
+            elif _wait_for_home(
                 wait,
                 phases,
                 write_boot_phases,
