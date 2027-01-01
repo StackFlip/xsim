@@ -8,8 +8,12 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 
+use signal_hook::SigId;
+use signal_hook::consts::SIGINT;
 use xsim_runtime::{
     CONTAINER_SESSION_MOUNT, ContainerEngine, DiscoveredRuntime, SpawnEnv,
     build_exec_spawn_argv_with_env,
@@ -20,7 +24,7 @@ use crate::execute::{
     SimctlContext, SimctlOutcome, find_device_runtime, resolve_booted_session,
     resolve_device_and_session,
 };
-use crate::launch::{AppLogs, create_log, end_on_interrupt, refuse_arch};
+use crate::launch::{AppLogs, create_log, refuse_arch};
 use crate::ns_error::{NsError, no_such_file, wrong_state};
 use crate::session::{
     BOOTSTRAP_LAUNCH_TIMEOUT_ENV, extract_simctl_child_env, merge_launcher_diag,
@@ -345,7 +349,7 @@ fn stream(
         return Ok((run.exit_code, String::new()));
     }
     if let Some(signal) = ending_signal(&run.launcher_stdout) {
-        return Ok((run.exit_code, signal_report(signal)));
+        return Ok(signal_outcome(signal));
     }
     let report = merge_launcher_diag(run.exit_code, &run.launcher_stdout, &head);
     let report = report.strip_prefix(&head).unwrap_or_default().to_owned();
@@ -359,8 +363,10 @@ pub(crate) fn ending_signal(launcher_stdout: &str) -> Option<i32> {
     (status > 0 && status & 0x7f != 0).then_some(status & 0x7f)
 }
 
-fn signal_report(signal: i32) -> String {
+/// The exit code and the words of a Mac. The launcher itself ends with 78 then.
+fn signal_outcome(signal: i32) -> (i32, String) {
     let name = match signal {
+        2 => ": Interrupt",
         4 => ": Illegal instruction",
         5 => ": Trace/BPT trap",
         6 => ": Abort trap",
@@ -372,7 +378,8 @@ fn signal_report(signal: i32) -> String {
         15 => ": Terminated",
         _ => "",
     };
-    format!("Child process terminated with signal {signal}{name}\n")
+    let report = format!("Child process terminated with signal {signal}{name}\n");
+    (128 + signal, report)
 }
 
 struct SpawnLogs {
@@ -440,7 +447,6 @@ fn follow_with_own_input(
     logs: &SpawnLogs,
     waits_in: Option<String>,
 ) -> Result<Run, String> {
-    end_on_interrupt()?;
     let own_input = io::stdin()
         .as_fd()
         .try_clone_to_owned()
@@ -451,6 +457,7 @@ fn follow_with_own_input(
         &logs.files,
         &mut io::stdout().lock(),
         &mut io::stderr(),
+        true,
         move |line| {
             if let Some(notice) = waits_in.as_deref().and_then(|udid| wait_notice(udid, line)) {
                 drop(writeln!(io::stderr(), "{notice}"));
@@ -474,6 +481,7 @@ fn follow(
     logs: &AppLogs,
     out: &mut dyn io::Write,
     err: &mut dyn io::Write,
+    pass_interrupts: bool,
     on_launcher_line: impl FnMut(&str) + Send + 'static,
 ) -> Result<Run, String> {
     let mut child = command
@@ -484,9 +492,11 @@ fn follow(
         .process_group(0)
         .spawn()
         .map_err(|e| format!("cannot run the engine: {e}"))?;
+    let interrupts = pass_interrupts.then(|| Interrupts::pass_to(&child));
     let launcher_stdout = read_in_background(child.stdout.take(), on_launcher_line);
     let launcher_stderr = read_in_background(child.stderr.take(), |_| {});
     let copied = logs.copy_until_exit(&mut child, "", out, err);
+    drop(interrupts);
     let status = end(&mut child)?;
     let exit_code = match copied {
         Ok(()) => status.unwrap_or(1),
@@ -498,6 +508,33 @@ fn follow(
         launcher_stdout: launcher_stdout.join().unwrap_or_default(),
         launcher_stderr: launcher_stderr.join().unwrap_or_default(),
     })
+}
+
+/// Sends Ctrl-C to the program, which decides what it means, as on a Mac. A second one ends `simctl`.
+struct Interrupts(Option<SigId>);
+
+impl Interrupts {
+    fn pass_to(child: &Child) -> Self {
+        let again = Arc::new(AtomicBool::new(false));
+        let pass = || {
+            let input = child.stdin.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+            let input = input.as_fd().try_clone_to_owned()?;
+            // The actions of a signal run in this order.
+            signal_hook::flag::register_conditional_shutdown(SIGINT, 0, Arc::clone(&again))?;
+            signal_hook::flag::register(SIGINT, again)?;
+            signal_hook::low_level::pipe::register(SIGINT, input)
+        };
+        // Without this, Ctrl-C ends `simctl`, and the program with it.
+        Self(pass().ok())
+    }
+}
+
+impl Drop for Interrupts {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.take() {
+            signal_hook::low_level::unregister(id);
+        }
+    }
 }
 
 /// Closes the input, which ends a program that still runs, and waits.
@@ -531,14 +568,13 @@ fn read_in_background(
 
 /// Runs the launcher given after the two log files and the folder with the copied program. When
 /// standard input closes, `simctl` is gone: remove those and end the program, whose guest PID the
-/// launcher prints.
+/// launcher prints. Each byte before that is an interrupt for the program.
 /// The last value of `NSpid` is the PID that the guest sees.
 const RUN_FOR_CALLER: &str = r#"
 exec 3<&0 4< <("${@:4}" </dev/null)
 launcher=$!
-end_with_caller() {
-  while read -r -u 3 _; do :; done
-  rm -rf -- "$2" "$3" "${2%.stdout.log}.stdin" ${4:+"$4"}
+find_program() {
+  program=
   for status in /proc/[0-9]*/status; do
     while read -r key pids; do
       if [[ $key == NSpid: ]]; then
@@ -546,9 +582,20 @@ end_with_caller() {
         break
       fi
     done 2>/dev/null <"$status"
-    [[ -n ${program:-} ]] && break
+    [[ -n $program ]] && break
   done
-  if [[ -n ${program:-} ]]; then
+}
+end_with_caller() {
+  while read -r -N 1 -u 3 _; do
+    find_program "$1"
+    [[ -n $program ]] || continue
+    kill -INT "${program#/proc/}"
+    # Linux keeps the signal for later while the program is stopped. A Mac doesn't.
+    [[ $(<"$program/stat") == *') T '* ]] && kill -CONT "${program#/proc/}"
+  done
+  rm -rf -- "$2" "$3" "${2%.stdout.log}.stdin" ${4:+"$4"}
+  find_program "$1"
+  if [[ -n $program ]]; then
     kill -TERM "${program#/proc/}"
     for _ in {1..20}; do
       [[ -d $program ]] || break
@@ -667,8 +714,11 @@ mod tests {
             assert_eq!(ending_signal(quiet), None, "{quiet}");
         }
         assert_eq!(
-            signal_report(6),
-            "Child process terminated with signal 6: Abort trap\n"
+            signal_outcome(2),
+            (
+                130,
+                "Child process terminated with signal 2: Interrupt\n".to_owned()
+            )
         );
     }
 
@@ -736,7 +786,7 @@ mod tests {
         let logs = SpawnLogs::create(&dir.0).unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut command = fake_launcher(&logs, r"printf 'a\xff\n'; echo bad >&2; exit 7");
-        let run = follow(&mut command, &logs.files, &mut out, &mut err, |_| {}).unwrap();
+        let run = follow(&mut command, &logs.files, &mut out, &mut err, false, |_| {}).unwrap();
         assert_eq!(run.exit_code, 7, "{}", run.launcher_stderr);
         assert_eq!(
             (out.as_slice(), err.as_slice()),
@@ -746,6 +796,48 @@ mod tests {
         assert_eq!(logs.error_head(), "bad\n");
         drop(logs);
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    /// Bash ignores interrupts in its background jobs, and the programs in the simulator don't.
+    const WITH_INTERRUPTS: &str = r#"exec python3 -c 'import os, signal
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.execvp("bash", ["bash", "-c", os.environ["PROGRAM"]])'"#;
+
+    #[test]
+    fn an_interrupt_reaches_the_program_also_while_it_is_stopped() {
+        for (script, code) in [
+            (
+                "trap 'echo bye; exit 5' INT; echo ready; while :; do sleep 0.05; done",
+                5,
+            ),
+            ("echo ready; kill -STOP $$; sleep 60", 130),
+        ] {
+            let dir = TempDir::new("interrupt");
+            let logs = SpawnLogs::create(&dir.0).unwrap();
+            let mut child = fake_launcher(&logs, WITH_INTERRUPTS)
+                .env("PROGRAM", script)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let out = logs.files.stdout.clone().unwrap();
+            let started = Instant::now();
+            while !fs::read_to_string(&out).unwrap().contains("ready") {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_millis(10));
+            }
+            thread::sleep(Duration::from_millis(100));
+            child.stdin.as_mut().unwrap().write_all(b"X").unwrap();
+            let ended = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20), "{script}");
+                thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(ended.code(), Some(code), "{script}");
+        }
     }
 
     struct Closed;
@@ -771,6 +863,7 @@ mod tests {
             &logs.files,
             &mut Closed,
             &mut Vec::new(),
+            false,
             |_| {},
         )
         .unwrap();
