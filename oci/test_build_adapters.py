@@ -689,6 +689,21 @@ class AppleImageCheckTests(unittest.TestCase):
     def test_x86_64_images(self) -> None:
         self.check_images(X86_64_IMAGES, "x86_64", build_adapters.MACHO_CPU_ARM64)
 
+    def test_functions_with_optional_arguments_are_declared_so(self) -> None:
+        # Darwin on ARM64 passes them on the stack. With a fixed argument in the declaration the callee reads
+        # whatever is there, which gave shared pictures a random access mode on ARM64 Linux.
+        root = Path(__file__).resolve().parent.parent
+        names = "open openat shm_open sem_open semctl fcntl ioctl syscall printf fprintf dprintf snprintf sscanf execl"
+        declared = re.compile(rf"\b({'|'.join(names.split())})\s*\(([^()]*)\)")
+        sources = [path for folder in ("adapters", "runtime") for path in (root / folder).rglob("*.[chm]")]
+        found = {}
+        for path in sources:
+            for statement in re.findall(r"^extern\b[^;{]*;", path.read_text(), re.MULTILINE):
+                for name, arguments in declared.findall(statement):
+                    found[f"{path.relative_to(root)}: {name}"] = arguments.rstrip().endswith("...")
+        self.assertGreater(len(found), 20)
+        self.assertEqual([place for place, optional in found.items() if not optional], [])
+
 
 if __name__ == "__main__":
     unittest.main()

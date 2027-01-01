@@ -105,7 +105,7 @@ sha256 = "1da5d778ecb691a9774afc8687ffafd09c85783658edc332ccfd3e3f6d1a0fd4"
 [[files]]
 path = "display/iosurface_cpu.m"
 group = "display"
-sha256 = "08beb46d6298adbff9fe9f28fe8ac0f941c28cb5836543fed1fd907c1ca6a541"
+sha256 = "38c962021b2d581888326cc1d0979c7a0264b8c3d1ad4dc48436a0e2989d14ec"
 
 [[files]]
 path = "display/iosurface_export.c"
@@ -160,7 +160,7 @@ sha256 = "8b6e5efe4342954421393934177760b710f67935f2eaa8a689e2bbc1eae7f179"
 [[files]]
 path = "display/metal_sim_server.c"
 group = "display"
-sha256 = "23f19d7b7ddeb697b73d118afc91179ef6ff8edc77ad295ec5bcb7841e5aa2d9"
+sha256 = "0e7b85b585df769619275e800f3832f21bc86d9f9623cce530b0ed998c21c2d8"
 
 [[files]]
 path = "display/metal_vulkan_ipc.h"
@@ -335,7 +335,7 @@ sha256 = "f3a11caaf174d582ed14e7dc49ae60011da48c4fd664cdbdcac4ca7c5f031fe6"
 [[files]]
 path = "kernel/xpc_shmem.c"
 group = "kernel"
-sha256 = "9ece88eaed8002a5f56a51b880f2f5ec6923b3ea55a5a1a6ef8ba14b3115ed90"
+sha256 = "b8652cfbca3a4b785eab4e173edcd7cbd257fe0aff5cf0694b8e7be60777aee4"
 
 [[files]]
 path = "kernel/xpc_shmem.h"

@@ -40,7 +40,7 @@ extern int fstat64(int, struct DarwinStat64 *);
 extern void *malloc(size_t);
 extern void free(void *);
 extern void arc4random_buf(void *, size_t);
-extern int shm_open(const char *, int, unsigned);
+extern int shm_open(const char *, int, ...);
 extern int shm_unlink(const char *);
 extern int ftruncate(int, int64_t);
 extern int close(int);

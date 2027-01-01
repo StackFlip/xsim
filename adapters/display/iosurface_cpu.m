@@ -29,7 +29,7 @@ extern uint32_t mach_reply_port(void);
 extern int mach_msg(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 extern int pthread_create(unsigned long *, const void *, void *(*)(void *), void *);
 extern int pthread_detach(unsigned long);
-extern int shm_open(const char *, int, unsigned);
+extern int shm_open(const char *, int, ...);
 extern int shm_unlink(const char *);
 extern int ftruncate(int, int64_t);
 extern int close(int);

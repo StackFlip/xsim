@@ -63,7 +63,7 @@ extern void *IOSurfaceGetBaseAddress(const void *);
 extern int IOSurfaceLock(const void *, uint32_t, uint32_t *);
 extern int IOSurfaceUnlock(const void *, uint32_t, uint32_t *);
 extern void CFRelease(const void *);
-extern int shm_open(const char *, int, unsigned);
+extern int shm_open(const char *, int, ...);
 extern void *malloc(size_t);
 extern void *calloc(size_t, size_t);
 extern void *realloc(void *, size_t);
