@@ -864,10 +864,10 @@ pub(crate) fn exec_location_resolved(
 
 /// Check a payload as Apple's tool does, and find the app that it is for.
 fn push_target(payload: &[u8], bundle_id: Option<&str>) -> Result<String, SimctlOutcome> {
-    let json: serde_json::Value = serde_json::from_slice(payload).map_err(|err| {
+    let json: serde_json::Value = serde_json::from_slice(payload).map_err(|_| {
         NsError::new("NSCocoaErrorDomain", 3840).outcome(&[
             "The data couldn’t be read because it isn’t in the correct format.",
-            &format!("The data is not in the correct format: {err}"),
+            "The data is not in the correct format.",
         ])
     })?;
     if payload.len() > MAX_PUSH_BYTES {

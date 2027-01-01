@@ -189,7 +189,7 @@ fn refuse_options(
     if options.console.is_some() && (options.stdout.is_some() || options.stderr.is_some()) {
         return Some(wrong_usage(
             "launch",
-            "Cannot combine --console with --stdout or --stderr",
+            "Cannot combine --console with --stdout or --stderr: Error 117",
         ));
     }
     if options.console.is_some() && !stream_stdio {

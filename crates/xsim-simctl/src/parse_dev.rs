@@ -622,12 +622,12 @@ fn parse_sb_overrides(args: &[String]) -> Result<StatusBarOverrides, SimctlParse
             Some((flag, value)) => (flag, Some(value)),
             None => (tok.as_str(), None),
         };
-        let val = joined.or_else(|| iter.next().map(String::as_str)).ok_or(
-            SimctlParseError::MissingArg {
+        let val = joined
+            .or_else(|| iter.next().map(String::as_str))
+            .ok_or_else(|| SimctlParseError::Refused {
                 subcommand: "status_bar",
-                arg: "override-value",
-            },
-        )?;
+                reason: format!("simctl: option `{flag}' requires an argument"),
+            })?;
         apply_sb_flag(&mut ov, flag, val)?;
     }
     Ok(ov)
@@ -685,9 +685,10 @@ fn apply_sb_flag(
 fn parse_bounded_u8(flag: &str, what: &str, raw: &str, max: u8) -> Result<u8, SimctlParseError> {
     let number = raw
         .parse::<i64>()
-        .map_err(|_| SimctlParseError::UnknownFlag {
+        .map_err(|_| SimctlParseError::WrongWord {
             subcommand: "status_bar",
-            flag: format!("{flag}={raw}"),
+            option: flag.trim_start_matches('-').to_owned(),
+            value: raw.to_owned(),
         })?;
     u8::try_from(number)
         .ok()
@@ -900,9 +901,9 @@ pub(crate) fn parse_privacy(args: &[String]) -> Result<SimctlCommand, SimctlPars
         "revoke" => PrivacyAction::Revoke,
         "reset" => PrivacyAction::Reset,
         _ => {
-            return Err(SimctlParseError::UnknownFlag {
+            return Err(SimctlParseError::Refused {
                 subcommand: "privacy",
-                flag: verb.clone(),
+                reason: format!("Unknown action '{verb}'"),
             });
         }
     };
@@ -922,9 +923,9 @@ pub(crate) fn parse_privacy(args: &[String]) -> Result<SimctlCommand, SimctlPars
         Some(bid.clone())
     } else {
         if action != PrivacyAction::Reset {
-            return Err(SimctlParseError::MissingArg {
+            return Err(SimctlParseError::Refused {
                 subcommand: "privacy",
-                arg: "bundle-id",
+                reason: format!("Bundle identifier is required for {verb} actions"),
             });
         }
         None

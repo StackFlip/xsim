@@ -401,11 +401,7 @@ fn exec_runtime_add(
         return SimctlOutcome::err(1, err);
     }
     if !path.exists() {
-        let path = path.display();
-        return SimctlOutcome::err(
-            ENOENT,
-            format!("({ENOENT}) No such file or directory: {path}"),
-        );
+        return SimctlOutcome::err(ENOENT, format!("({ENOENT}) No such file or directory"));
     }
     let mut buffered_stderr = String::new();
     let mut emit = |line: &str| {

@@ -244,9 +244,9 @@ fn parse_keychain_action(op: &str, rest: &[String]) -> Result<KeychainAction, Si
             [path] => Ok(KeychainAction::AddRootCert {
                 path: PathBuf::from(path),
             }),
-            [] => Err(SimctlParseError::MissingArg {
+            [] => Err(SimctlParseError::Refused {
                 subcommand: "keychain",
-                arg: "<cert path>",
+                reason: "Path to certificate is required".to_owned(),
             }),
             _ => Err(SimctlParseError::UnknownFlag {
                 subcommand: "keychain",
@@ -257,9 +257,9 @@ fn parse_keychain_action(op: &str, rest: &[String]) -> Result<KeychainAction, Si
             [path] => Ok(KeychainAction::AddCert {
                 path: PathBuf::from(path),
             }),
-            [] => Err(SimctlParseError::MissingArg {
+            [] => Err(SimctlParseError::Refused {
                 subcommand: "keychain",
-                arg: "<cert path>",
+                reason: "Path to certificate is required".to_owned(),
             }),
             _ => Err(SimctlParseError::UnknownFlag {
                 subcommand: "keychain",
@@ -847,17 +847,9 @@ fn validate_watch_phone_pair(
     watch: &StoredDevice,
     phone: &StoredDevice,
 ) -> Result<(), String> {
-    if !is_watch_device(watch) {
-        return Err(format!(
-            "Invalid watch device: {} ({})",
-            watch.name, watch.udid
-        ));
-    }
-    if !is_phone_device(phone) {
-        return Err(format!(
-            "Invalid companion phone device: {} ({})",
-            phone.name, phone.udid
-        ));
+    if !is_watch_device(watch) || !is_phone_device(phone) {
+        let reason = "At least one of the requested devices does not support pairing.";
+        return Err(reason.to_owned());
     }
     if watch.udid == phone.udid {
         return Err("Watch and phone devices must be distinct".to_owned());
@@ -903,17 +895,15 @@ fn install_certs(
                     "The file doesn’t exist.",
                 );
             }
-            Err(err) => return not_a_certificate(&format!("{}: {err}", path.display())),
+            Err(_) => return not_a_certificate(),
         }
     };
-    let ders = match parse_certificates(&raw) {
-        Ok(list) => list,
-        Err(err) => return not_a_certificate(&err),
+    let Ok(ders) = parse_certificates(&raw) else {
+        return not_a_certificate();
     };
     let rows: Result<Vec<_>, _> = ders.iter().map(|der| trust_row(der)).collect();
-    let rows = match rows {
-        Ok(rows) => rows,
-        Err(err) => return not_a_certificate(&err),
+    let Ok(rows) = rows else {
+        return not_a_certificate();
     };
     let result = write_cert_artifacts(keychains_dir, &ders, kind, ctx.engine).and_then(|()| {
         if kind != "root" {
@@ -940,10 +930,10 @@ fn install_certs(
     SimctlOutcome::ok_text(String::new())
 }
 
-fn not_a_certificate(detail: &str) -> SimctlOutcome {
+fn not_a_certificate() -> SimctlOutcome {
     NsError::posix(22).request(
         "Simulator device failed to complete the requested operation.",
-        &format!("Failed to read certificate ({detail})"),
+        "Failed to read certificate",
         "Certificate is not a supported CER or PEM certificate file",
     )
 }

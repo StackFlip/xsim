@@ -111,7 +111,14 @@ pub(crate) fn parse_screenshot(args: &[String]) -> Result<IoAction, SimctlParseE
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if let Some(name) = option_value(arg, "--type", &mut args)? {
-            image_type = Some(ImageType::parse(name).ok_or_else(|| unknown(arg, name))?);
+            image_type = Some(ImageType::parse(name).ok_or_else(|| {
+                let types = "PNG, BMP, TIFF, JPEG";
+                let reason = format!("Invalid file type: {name}. Supported types: {types}");
+                SimctlParseError::Refused {
+                    subcommand: "io",
+                    reason,
+                }
+            })?);
         } else if arg.starts_with("--display")
             && is_shared_option(arg, &mut mask, &mut other_display, &mut args)?
         {

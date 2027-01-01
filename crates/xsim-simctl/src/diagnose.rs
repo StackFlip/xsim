@@ -168,6 +168,7 @@ fn collect(
         search: None,
         available_only: false,
         json: Some(Slashes::Escaped),
+        verbose: false,
     };
     report.add("list.json", execute_simctl(&list, ctx).stdout.as_bytes())?;
     report.add("host.txt", host_facts(ctx).as_bytes())?;

@@ -195,6 +195,8 @@ pub enum SimctlCommand {
         available_only: bool,
         /// JSON with this form of slashes, or the plain list.
         json: Option<Slashes>,
+        /// Also where each runtime is, in the plain list of devices.
+        verbose: bool,
     },
     /// `simctl create [--no-template] [--locale <id>] <name> <device-type> [<runtime>]`
     Create {
@@ -655,6 +657,7 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
     let mut available_only = false;
     let mut json = false;
     let mut slashes = Slashes::Escaped;
+    let mut verbose = false;
     for tok in &args {
         let section = match tok.as_str() {
             "devices" => Some(ListFilter::Devices),
@@ -667,8 +670,7 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
             "available" => available_only = true,
             "--json" | "-j" => json = true,
             "--no-escape-slashes" | "-e" => slashes = Slashes::Plain,
-            // There is nothing more to say.
-            "-v" => {}
+            "-v" => verbose = true,
             _ if section.is_some() && filter.is_none() && search.is_none() => filter = section,
             term if !term.starts_with('-') && !term.is_empty() && search.is_none() => {
                 search = Some(term.to_owned());
@@ -693,6 +695,7 @@ fn parse_list(args: &[String]) -> Result<SimctlCommand, SimctlParseError> {
         search,
         available_only,
         json: json.then_some(slashes),
+        verbose,
     };
     Ok(list.json_to(target))
 }
@@ -1131,6 +1134,8 @@ mod tests {
                 search: search.map(str::to_owned),
                 available_only: false,
                 json: Some(slashes),
+                // Only the call for device types has `-v`.
+                verbose: filter == ListFilter::DeviceTypes,
             })
         };
         assert_eq!(
@@ -1244,6 +1249,7 @@ mod tests {
                 search: None,
                 available_only: true,
                 json: Some(Slashes::Escaped),
+                verbose: false,
             }
         );
         assert_eq!(

@@ -199,7 +199,14 @@ fn execute_simctl_with_stdio(
             search,
             available_only,
             json,
-        } => exec_list(ctx, *filter, search.as_deref(), *available_only, *json),
+            verbose,
+        } => exec_list(
+            ctx,
+            (*filter, *verbose),
+            search.as_deref(),
+            *available_only,
+            *json,
+        ),
         SimctlCommand::Create {
             name,
             device_type,
@@ -308,7 +315,7 @@ fn execute_developer_command(
 
 fn exec_list(
     ctx: &SimctlContext,
-    filter: ListFilter,
+    (filter, verbose): (ListFilter, bool),
     search: Option<&str>,
     available_only: bool,
     json: Option<Slashes>,
@@ -343,8 +350,13 @@ fn exec_list(
     }
 
     let Some(slashes) = json else {
-        let mut text =
-            format_plain_list(filter, &devicetypes, &runtimes, &devices, &state.runtimes);
+        let mut text = format_plain_list(
+            (filter, verbose),
+            &devicetypes,
+            &runtimes,
+            &devices,
+            &state.runtimes,
+        );
         if matches!(filter, ListFilter::All | ListFilter::Pairs) {
             crate::extra_cmds::append_plain_pairs(&mut text, &pair_entries);
         }
@@ -490,7 +502,7 @@ fn build_device_map(
 }
 
 fn format_plain_list(
-    filter: ListFilter,
+    (filter, verbose): (ListFilter, bool),
     devicetypes: &[DeviceTypeEntry],
     runtimes: &[RuntimeEntry],
     devices: &BTreeMap<String, Vec<DeviceEntry>>,
@@ -515,7 +527,7 @@ fn format_plain_list(
             let header = discovered
                 .iter()
                 .find(|r| r.runtime_identifier == *rt_id)
-                .map_or_else(|| rt_id.clone(), |r| r.runtime_name.clone());
+                .map_or_else(|| rt_id.clone(), |r| device_group(r, verbose));
             push_line(&mut out, &format!("-- {header} --"));
             for dev in list {
                 push_line(&mut out, &format!("    {}", device_line(dev)));
@@ -523,6 +535,16 @@ fn format_plain_list(
         }
     }
     out
+}
+
+/// The title of the devices of a runtime. `-v` adds the build and where the runtime is.
+fn device_group(runtime: &DiscoveredRuntime, verbose: bool) -> String {
+    let name = &runtime.runtime_name;
+    if !verbose {
+        return name.clone();
+    }
+    let folder = runtime.prepared_dir.display();
+    format!("{name} ({}) [{folder}]", runtime.build_version)
 }
 
 fn device_type_line(entry: &DeviceTypeEntry) -> String {
@@ -613,10 +635,11 @@ pub(crate) fn exec_create(
         Ok(r) => r,
         Err(err) => {
             let message = match runtime {
-                Some(name) => format!(
-                    "Invalid runtime: {name}
-{err}"
-                ),
+                // Without any runtime, say how to get one.
+                Some(name) if state.runtimes.is_empty() => {
+                    format!("Invalid runtime: {name}\n{err}")
+                }
+                Some(name) => format!("Invalid runtime: {name}"),
                 None => err,
             };
             return SimctlOutcome::err(EXIT_INVALID_RUNTIME, message);
@@ -1120,35 +1143,33 @@ fn run_boot_with_progress(
     fresh: bool,
     stream_stdio: bool,
 ) -> SimctlOutcome {
-    let mut buffered_stderr = String::new();
+    use std::io::{IsTerminal as _, Write as _};
+    // Apple's tool is silent while it starts a simulator. Only a person at a terminal sees more here.
+    let watched = stream_stdio && std::io::stderr().is_terminal();
+    let mut progress = String::new();
     let mut emit = |line: &str| {
-        if stream_stdio {
-            use std::io::Write as _;
+        if watched {
             let mut err_lock = std::io::stderr().lock();
             drop(err_lock.write_all(line.as_bytes()));
             drop(err_lock.write_all(b"\n"));
             drop(err_lock.flush());
         } else {
-            buffered_stderr.push_str(line);
-            buffered_stderr.push('\n');
+            progress.push_str(line);
+            progress.push('\n');
         }
     };
     if let Err(err) = boot_and_flush(ctx, rt, dev, fresh, &mut emit) {
         return SimctlOutcome {
             exit_code: 1,
             stdout: String::new(),
-            stderr: format!("{buffered_stderr}{err}\n"),
+            stderr: format!("{progress}{err}\n"),
         };
     }
     emit(&format!(
         "[boot 5/5] Simulator {} ({}) ready.",
         dev.name, dev.udid
     ));
-    let mut out = touch_last_booted_at(ctx, &dev.udid);
-    if !buffered_stderr.is_empty() {
-        out = out.with_warnings(&buffered_stderr);
-    }
-    out
+    touch_last_booted_at(ctx, &dev.udid)
 }
 
 fn boot_and_flush(
@@ -2783,14 +2804,9 @@ mod tests {
         assert!(map_darwin_container_path("/var/mobile/unknown", data_dir, rt_root).is_err());
     }
 
-    #[test]
-    fn detects_appctl_bridge_presence_in_prepared_dir() {
-        let nanos = now_epoch_secs();
-        let prep = PathBuf::from(format!("/tmp/xsim-exec-appctl-{nanos}"));
-        let bridges = prep.join("bridges");
-        assert!(fs::create_dir_all(&bridges).is_ok());
-        let rt = DiscoveredRuntime {
-            prepared_dir: prep.clone(),
+    fn prepared_runtime(prep: &Path) -> DiscoveredRuntime {
+        DiscoveredRuntime {
+            prepared_dir: prep.to_owned(),
             runtime_identifier: "com.apple.CoreSimulator.SimRuntime.iOS-26-5".to_owned(),
             runtime_name: "iOS 26.5".to_owned(),
             version: "26.5".to_owned(),
@@ -2824,7 +2840,24 @@ mod tests {
                 },
                 bridges: None,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn a_verbose_list_tells_where_the_runtime_is() {
+        let runtime = prepared_runtime(Path::new("/runtimes/ios/26.5"));
+        assert_eq!(device_group(&runtime, false), "iOS 26.5");
+        let verbose = device_group(&runtime, true);
+        assert_eq!(verbose, "iOS 26.5 (23F77) [/runtimes/ios/26.5]");
+    }
+
+    #[test]
+    fn detects_appctl_bridge_presence_in_prepared_dir() {
+        let nanos = now_epoch_secs();
+        let prep = PathBuf::from(format!("/tmp/xsim-exec-appctl-{nanos}"));
+        let bridges = prep.join("bridges");
+        assert!(fs::create_dir_all(&bridges).is_ok());
+        let rt = prepared_runtime(&prep);
         assert_eq!(appctl_darwin_path(Some(&rt)), None);
         let (root, ctx, record) = selector_fixture();
         let pending = device_layout(&ctx.paths, &record.udid)
@@ -3529,7 +3562,7 @@ mod tests {
             set_reply(reply);
             let out = exec_list(
                 &ctx,
-                ListFilter::Devices,
+                (ListFilter::Devices, false),
                 None,
                 false,
                 Some(Slashes::Escaped),
@@ -3782,6 +3815,7 @@ mod tests {
                 search: None,
                 available_only: false,
                 json: Some(Slashes::Escaped),
+                verbose: false,
             },
             ctx,
         );

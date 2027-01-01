@@ -1851,7 +1851,7 @@ pub fn rpc_discover_json() -> Value {
 #[must_use]
 pub fn render_simctl_help() -> String {
     let mut out = String::from(
-        "usage: simctl [--set <path>] [--profiles <path>] <subcommand>\n\nSubcommands:\n",
+        "usage: simctl [--set <path>] [--profiles <path>] <subcommand> ...\n       simctl help [subcommand]\n\nA <device> is a UDID, a name, or \"booted\" for a running simulator.\n\nSubcommands:\n",
     );
     let table = COMMAND_TABLE.iter().filter(|spec| spec.is_primary_cli);
     let commands = table

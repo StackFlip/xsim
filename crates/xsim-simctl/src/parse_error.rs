@@ -45,6 +45,11 @@ pub enum SimctlParseError {
         option: String,
         value: String,
     },
+    /// Wrong usage for which Apple's tool prints a reason of its own before the help.
+    Refused {
+        subcommand: &'static str,
+        reason: String,
+    },
     /// A value that the simulator doesn't take, which counts as success on a Mac.
     IgnoredValue,
     /// A valid option of Apple's tool that xsim doesn't have.
@@ -56,6 +61,10 @@ impl fmt::Display for SimctlParseError {
         match self {
             Self::MissingSubcommand => write!(f, "missing simctl subcommand"),
             Self::UnknownSubcommand(cmd) => write!(f, "Unrecognized subcommand: {cmd}"),
+            Self::UnknownFlag {
+                subcommand: "list" | "location" | "runtime" | "runtime list" | "status_bar",
+                flag,
+            } if flag.starts_with("--") => write!(f, "simctl: unrecognized option `{flag}'"),
             Self::UnknownFlag { subcommand, flag } => {
                 write!(f, "unknown argument {flag:?} for simctl {subcommand}")
             }
@@ -73,6 +82,7 @@ impl fmt::Display for SimctlParseError {
             Self::MissingSet(path) => write!(f, "Provided set path does not exist: {path}"),
             Self::OutOfRange(message) | Self::WrongValue(message) => f.write_str(message),
             Self::WrongWord { option, value, .. } => write!(f, "Invalid {option}: {value}"),
+            Self::Refused { reason, .. } => f.write_str(reason),
             Self::IgnoredValue => f.write_str("Invalid argument"),
             Self::Unsupported(option) => write!(f, "{option} is not supported"),
         }
@@ -97,6 +107,7 @@ impl SimctlParseError {
             Self::UnknownFlag { subcommand, .. }
             | Self::UnknownAction { subcommand, .. }
             | Self::WrongWord { subcommand, .. }
+            | Self::Refused { subcommand, .. }
             | Self::MissingArg { subcommand, .. } => wrong_usage(subcommand, &self.to_string()),
             Self::NoSuchDevice { .. } | Self::MissingDevice => {
                 SimctlOutcome::err(EXIT_INVALID_DEVICE, self.to_string())
@@ -188,6 +199,51 @@ mod tests {
                 "{args:?}: {}",
                 outcome.stderr
             );
+        }
+    }
+
+    #[test]
+    fn the_reason_before_the_help_is_the_one_of_apples_tool() {
+        let unknown = "simctl: unrecognized option `--frobnicate'";
+        for (args, reason) in [
+            (&["list", "--frobnicate"][..], unknown),
+            (&["runtime", "list", "--frobnicate"], unknown),
+            (
+                &["status_bar", "x", "override", "--frobnicate", "1"],
+                unknown,
+            ),
+            (
+                &["location", "x", "start", "--frobnicate=1", "1,1", "2,2"],
+                "simctl: unrecognized option `--frobnicate=1'",
+            ),
+            (
+                &["status_bar", "x", "override", "--time"],
+                "simctl: option `--time' requires an argument",
+            ),
+            (
+                &["privacy", "x", "grant", "photos"],
+                "Bundle identifier is required for grant actions",
+            ),
+            (
+                &["privacy", "x", "revoke", "photos"],
+                "Bundle identifier is required for revoke actions",
+            ),
+            (
+                &["privacy", "x", "frobnicate", "photos", "app"],
+                "Unknown action 'frobnicate'",
+            ),
+            (
+                &["keychain", "x", "add-cert"],
+                "Path to certificate is required",
+            ),
+            (
+                &["io", "x", "screenshot", "--type=frobnicate", "a.png"],
+                "Invalid file type: frobnicate. Supported types: PNG, BMP, TIFF, JPEG",
+            ),
+        ] {
+            let outcome = refused(args);
+            assert_eq!(outcome.exit_code, 117, "{args:?}");
+            assert_eq!(outcome.stderr.lines().next(), Some(reason), "{args:?}");
         }
     }
 

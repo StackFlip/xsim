@@ -216,6 +216,7 @@ impl Simulators for HostSimulators {
             search: None,
             available_only: true,
             json: Some(Slashes::Plain),
+            verbose: false,
         })?)
     }
 
