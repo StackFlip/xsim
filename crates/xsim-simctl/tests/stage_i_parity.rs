@@ -295,13 +295,22 @@ fn diagnose_takes_the_booted_devices_and_no_secret_settings() {
         let args = [&["diagnose", "--no-archive", &output], extra].concat();
         let outcome = run_cmd(ctx, &args);
         assert_eq!(outcome.exit_code, EXIT_OK, "stderr: {}", outcome.stderr);
-        assert_eq!(outcome.stdout, format!("{}\n", out.display()));
+        let place = out.display();
+        assert_eq!(
+            outcome.stdout,
+            format!("Writing to {place}\nSuccessfully wrote files to '{place}'\n")
+        );
         assert!(outcome.stderr.contains("before you share"));
         let has = |udid: &str| out.join(udid).join("logs/a.log").is_file();
-        let facts = fs::read_to_string(out.join("host.txt")).unwrap_or_default();
+        let facts = fs::read_to_string(out.join("host_version.log")).unwrap_or_default();
         assert!(facts.contains("XSIM_CI_PROFILE=lavapipe-2x"), "{facts}");
         assert!(!facts.contains("hunter2"), "{facts}");
         assert!(out.join("list.json").is_file());
+        assert!(out.join("device_set.plist").is_file());
+        assert_eq!(
+            out.join(off).join("device.plist").is_file(),
+            out.join(off).is_dir()
+        );
         (has(on), has(off))
     };
     assert_eq!(diagnose(&ctx, &[]), (true, true), "none is booted");

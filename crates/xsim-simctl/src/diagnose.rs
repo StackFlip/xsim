@@ -1,5 +1,6 @@
 //! `simctl diagnose`: collects logs and facts about simulators in one archive for a bug report.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -36,12 +37,19 @@ const SETTINGS: [&str; 12] = [
     "XSIM_OCI_IMAGE",
     "XSIM_REFRESH_CENTIHZ",
 ];
-/// Files of one device outside its log folders.
-const DEVICE_FILES: [&str; 3] = [
-    "session/boot-phases.json",
-    "session/dserver.log",
-    "session.json",
+/// Files of one device outside its log folders, and their names in the report.
+const DEVICE_FILES: [(&str, &str); 4] = [
+    (
+        "session/config/launchd_bootstrap.plist",
+        "launchd_bootstrap.plist",
+    ),
+    ("session/boot-phases.json", "session/boot-phases.json"),
+    ("session/dserver.log", "session/dserver.log"),
+    ("session.json", "session.json"),
 ];
+/// Where iOS itself puts logs and crash reports in the data of a device.
+const IOS_LOGS: &str = "Library/Logs";
+const CRASH_REPORTS: &str = "DiagnosticReports";
 /// Answers of `simctl` about all simulators, with the file names of a Mac's report.
 const ANSWERS: [(&str, &[&str]); 3] = [
     ("simctl_list.log", &["list"]),
@@ -116,10 +124,20 @@ pub(crate) fn exec_diagnose(ctx: &SimctlContext, options: &DiagnoseOptions) -> S
         Ok(devices) => devices,
         Err((code, err)) => return SimctlOutcome::err(code, err),
     };
-    let result = collect(ctx, options, &devices);
-    match result {
+    match collect(ctx, options, &state.set.devices, &devices) {
         Ok((path, skipped)) => {
-            let mut outcome = SimctlOutcome::ok_text(format!("{}\n", path.display()));
+            // As recorded on a Mac for a folder. The path stands between quotes there.
+            let (place, what) = (
+                path.display(),
+                if options.no_archive {
+                    "files"
+                } else {
+                    "archive"
+                },
+            );
+            let mut outcome = SimctlOutcome::ok_text(format!(
+                "Writing to {place}\nSuccessfully wrote {what} to '{place}'\n"
+            ));
             outcome.stderr = match skipped {
                 0 => format!("{PRIVACY}\n"),
                 _ => format!("{PRIVACY}\n{skipped} files could not be read; see skipped.txt\n"),
@@ -156,6 +174,7 @@ fn chosen_devices<'a>(
 fn collect(
     ctx: &SimctlContext,
     options: &DiagnoseOptions,
+    all: &[StoredDevice],
     devices: &[(&StoredDevice, bool)],
 ) -> io::Result<(PathBuf, usize)> {
     let seconds = SystemTime::now()
@@ -171,7 +190,10 @@ fn collect(
         verbose: false,
     };
     report.add("list.json", execute_simctl(&list, ctx).stdout.as_bytes())?;
-    report.add("host.txt", host_facts(ctx).as_bytes())?;
+    report.add("host_version.log", host_facts(ctx).as_bytes())?;
+    let version = format!("xsim {}\n", env!("CARGO_PKG_VERSION"));
+    report.add("simulator_version.log", version.as_bytes())?;
+    report.add("device_set.plist", &xml(&device_set(all))?)?;
     for (name, args) in ANSWERS {
         report.add(name, answer(ctx, args).as_bytes())?;
     }
@@ -183,6 +205,8 @@ fn collect(
             let ports = answer(ctx, &["io", udid, "enumerate"]);
             report.add(&format!("{udid}/io_enumerate.log"), ports.as_bytes())?;
         }
+        let record = xml(&device_record(device, *booted))?;
+        report.add(&format!("{udid}/device.plist"), &record)?;
         add_device(&mut report, &layout, udid, options.data_container)?;
     }
     report.finish()
@@ -213,12 +237,13 @@ fn add_device(
     udid: &str,
     with_data: bool,
 ) -> io::Result<()> {
-    for file in DEVICE_FILES {
+    for (file, name) in DEVICE_FILES {
         let path = layout.device_dir.join(file);
         if path.exists() {
-            report.add_file(&path, &format!("{udid}/{file}"))?;
+            report.add_file(&path, &format!("{udid}/{name}"))?;
         }
     }
+    add_ios_logs(report, &layout.data_dir.join(IOS_LOGS), udid)?;
     report.add_tree(&layout.logs_dir, &format!("{udid}/logs"))?;
     report.add_tree(&layout.host_logs_dir, &format!("{udid}/host-logs"))?;
     if let Ok(audit) = xsim_core::compat_audit::audit_log_dir(&layout.logs_dir) {
@@ -229,6 +254,83 @@ fn add_device(
         report.add_tree(&layout.data_dir, &format!("{udid}/data"))?;
     }
     Ok(())
+}
+
+/// As on a Mac, the crash reports of all devices are in one folder, apart from the other logs.
+fn add_ios_logs(report: &mut Report, folder: &Path, udid: &str) -> io::Result<()> {
+    // A device that never started has none.
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let target = if name == CRASH_REPORTS {
+            name
+        } else {
+            format!("{udid}/logs/{name}")
+        };
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => report.add_tree(&entry.path(), &target)?,
+            Ok(kind) if kind.is_file() => report.add_file(&entry.path(), &target)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn xml(dict: &plist::Dictionary) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    plist::to_writer_xml(&mut bytes, dict).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// The keys of the `device.plist` that a Mac keeps for each simulator.
+fn device_record(device: &StoredDevice, booted: bool) -> plist::Dictionary {
+    // Numbers of CoreSimulator: 1 is shut down, 3 is booted.
+    let state: u64 = if booted { 3 } else { 1 };
+    let booted_at = device.last_booted_at.as_deref();
+    let mut record: plist::Dictionary = [
+        ("UDID", device.udid.as_str().into()),
+        ("deviceType", device.device_type_identifier.as_str().into()),
+        ("isDeleted", false.into()),
+        ("isEphemeral", false.into()),
+    ]
+    .map(|(key, value): (&str, plist::Value)| (key.to_owned(), value))
+    .into_iter()
+    .collect();
+    if let Some(time) = booted_at.and_then(|time| plist::Date::from_xml_format(time).ok()) {
+        record.insert("lastBootedAt".to_owned(), time.into());
+    }
+    record.insert("name".to_owned(), device.name.as_str().into());
+    record.insert(
+        "runtime".to_owned(),
+        device.runtime_identifier.as_str().into(),
+    );
+    record.insert("state".to_owned(), state.into());
+    record
+}
+
+/// Which device stands for each type, per runtime: the oldest one, as on a Mac.
+fn device_set(devices: &[StoredDevice]) -> plist::Dictionary {
+    let mut defaults = BTreeMap::<&str, BTreeMap<&str, &str>>::new();
+    for device in devices {
+        let types = defaults.entry(&device.runtime_identifier).or_default();
+        types
+            .entry(&device.device_type_identifier)
+            .or_insert(&device.udid);
+    }
+    let dictionary = |types: BTreeMap<&str, &str>| -> plist::Dictionary {
+        types
+            .into_iter()
+            .map(|(kind, udid)| (kind.to_owned(), plist::Value::from(udid)))
+            .collect()
+    };
+    let defaults: plist::Dictionary = defaults
+        .into_iter()
+        .map(|(runtime, types)| (runtime.to_owned(), plist::Value::from(dictionary(types))))
+        .collect();
+    let mut set = plist::Dictionary::new();
+    set.insert("DefaultDevices".to_owned(), defaults.into());
+    set.insert("Version".to_owned(), 0_u64.into());
+    set
 }
 
 /// What a bug report about the host needs. No names of the computer or its user.
@@ -386,8 +488,6 @@ fn read_end(path: &Path) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
 
     fn parse(args: &[&str]) -> Result<SimctlCommand, SimctlParseError> {
@@ -446,16 +546,80 @@ mod tests {
             no_archive: true,
             ..DiagnoseOptions::default()
         };
-        let (path, skipped) = collect(&ctx, &options, &[]).unwrap();
+        let (path, skipped) = collect(&ctx, &options, &[], &[]).unwrap();
         assert_eq!(skipped, 0);
         let list = fs::read_to_string(path.join("simctl_list.log")).unwrap();
         assert!(list.starts_with("== Device Types =="), "{list}");
         let images = fs::read_to_string(path.join("simctl_runtime_list.log")).unwrap();
         assert!(images.starts_with("== Disk Images =="), "{images}");
+        assert!(path.join("host_version.log").exists());
         // Empty without a runtime.
         assert!(path.join("simctl_runtime_match_list.log").exists());
         assert!(answer(&ctx, &["frobnicate"]).contains("frobnicate"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_device_has_its_record_and_the_logs_of_ios() {
+        let dir = PathBuf::from(format!(
+            "/tmp/xsim-diagnose-device-{}",
+            crate::dev_ops::nonce_tag()
+        ));
+        let layout = device_layout(
+            &xsim_core::env::XsimPaths {
+                apple_store: dir.join("apple"),
+                runtimes_dir: dir.join("runtimes"),
+                state_dir: dir.join("state"),
+            },
+            "U",
+        );
+        let logs = layout.data_dir.join(IOS_LOGS);
+        fs::create_dir_all(logs.join("MobileInstallation")).unwrap();
+        fs::create_dir_all(logs.join(CRASH_REPORTS)).unwrap();
+        fs::create_dir_all(&layout.logs_dir).unwrap();
+        fs::write(logs.join("MobileInstallation/a.log.0"), "installed").unwrap();
+        fs::write(logs.join(CRASH_REPORTS).join("App.ips"), "crash").unwrap();
+        fs::write(logs.join("system.log"), "start").unwrap();
+        let options = DiagnoseOptions {
+            output: Some(dir.join("report")),
+            no_archive: true,
+            ..DiagnoseOptions::default()
+        };
+        let mut report = Report::create(&options, "r").unwrap();
+        add_device(&mut report, &layout, "U", false).unwrap();
+        let (path, _) = report.finish().unwrap();
+        let text = |name: &str| fs::read_to_string(path.join(name)).unwrap();
+        assert_eq!(text("DiagnosticReports/App.ips"), "crash");
+        assert_eq!(text("U/logs/MobileInstallation/a.log.0"), "installed");
+        assert_eq!(text("U/logs/system.log"), "start");
+        fs::remove_dir_all(dir).unwrap();
+
+        let mut device = StoredDevice {
+            udid: "U".to_owned(),
+            name: "A".to_owned(),
+            device_type_identifier: "type".to_owned(),
+            runtime_identifier: "runtime".to_owned(),
+            created_at_epoch_s: 0,
+            last_booted_at: None,
+        };
+        let record = device_record(&device, false);
+        assert!(!record.contains_key("lastBootedAt"));
+        device.last_booted_at = Some("2027-01-01T07:08:58Z".to_owned());
+        let record = String::from_utf8(xml(&device_record(&device, true)).unwrap()).unwrap();
+        assert!(
+            record.contains("<date>2027-01-01T07:08:58Z</date>"),
+            "{record}"
+        );
+        assert!(record.contains("<integer>3</integer>"), "{record}");
+        let newer = StoredDevice {
+            udid: "V".to_owned(),
+            ..device.clone()
+        };
+        let set = device_set(&[device, newer]);
+        let types = set["DefaultDevices"].as_dictionary().unwrap()["runtime"]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(types["type"].as_string(), Some("U"));
     }
 
     #[test]
