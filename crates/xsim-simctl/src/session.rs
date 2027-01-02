@@ -44,6 +44,8 @@ use crate::store::{
 // Allow ten seconds beyond the maximum guest launch watchdog.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(910);
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(8);
+/// How often a boot asks the engine for the process ID of its container.
+const IDENTITY_TRIES: usize = 3;
 // Give the guest the same shutdown window during rollback as during stop.
 const GUEST_STOP_SECS: &str = "3";
 // Leave room for engine cleanup after the guest exits.
@@ -646,12 +648,6 @@ fn wait_cgroup_frozen(freeze_path: &Path, freeze: bool, budget: Duration) -> Res
 pub(crate) fn write_cgroup_freeze(freeze_path: &Path, freeze: bool) -> Result<(), String> {
     request_cgroup_freeze(freeze_path, freeze)?;
     wait_cgroup_frozen(freeze_path, freeze, Duration::from_millis(500))
-}
-
-fn inspect_container_init_pid(engine: &str, container_name: &str) -> Option<u32> {
-    checked_container_init_pid(engine, container_name)
-        .ok()
-        .flatten()
 }
 
 fn checked_container_init_pid(engine: &str, container_name: &str) -> Result<Option<u32>, String> {
@@ -3347,7 +3343,10 @@ fn record_container_identity(
     record: &SessionRecord,
 ) -> Result<SessionRecord, String> {
     let mut updated = record.clone();
-    let pid = inspect_container_init_pid(&record.engine, &record.container_name);
+    // Without the process ID, every later command has to ask the engine again. So a busy engine gets more chances.
+    let pid = (0..IDENTITY_TRIES)
+        .find_map(|_| checked_container_init_pid(&record.engine, &record.container_name).ok())
+        .flatten();
     updated.container_pid = pid;
     updated.container_starttime = pid.and_then(read_proc_starttime);
     updated.cgroup_freeze_path = pid.and_then(discover_cgroup_freeze_path);
@@ -5765,7 +5764,13 @@ esac
         let engine = root.join("engine");
         let pid = process::id();
         let ticks = read_proc_starttime(pid).unwrap();
-        fs::write(&engine, format!("#!/bin/sh\necho {pid}\n")).unwrap();
+        // The first question gets no answer, as on a very busy computer.
+        let asked = root.join("asked");
+        let script = format!(
+            "#!/bin/sh\n[ -e '{0}' ] || {{ : > '{0}'; exit 125; }}\necho {pid}\n",
+            asked.display()
+        );
+        fs::write(&engine, script).unwrap();
         make_executable(&engine).unwrap();
         let pending = SessionRecord {
             udid: udid.to_owned(),
