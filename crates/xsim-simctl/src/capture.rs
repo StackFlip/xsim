@@ -353,7 +353,15 @@ fn convert(png: Vec<u8>, image_type: ImageType) -> Result<Vec<u8>, String> {
 }
 
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    // A pipe or a terminal, such as `/dev/stdout`, takes the bytes. A file is replaced in one step.
+    // It can be a file too, after `>` or `>>`, and then the bytes go where the shell wants them.
+    if is_standard_output(path) {
+        let mut out = io::stdout().lock();
+        return out.write_all(bytes).and_then(|()| out.flush());
+    }
+    // A link stays, and the file that it names gets the bytes.
+    let target = fs::canonicalize(path);
+    let path = target.as_deref().unwrap_or(path);
+    // A pipe or a terminal takes the bytes. A file is replaced in one step.
     if fs::metadata(path).is_ok_and(|there| !there.is_file()) {
         return fs::OpenOptions::new()
             .write(true)
@@ -365,6 +373,12 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let partial = PathBuf::from(name);
     fs::write(&partial, bytes)?;
     fs::rename(&partial, path).inspect_err(|_| drop(fs::remove_file(&partial)))
+}
+
+fn is_standard_output(path: &Path) -> bool {
+    ["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"]
+        .iter()
+        .any(|name| path == Path::new(name))
 }
 
 fn create_parent(path: &Path) -> io::Result<()> {
@@ -861,6 +875,29 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_picture_goes_through_a_link_to_the_file_that_it_names() {
+        let folder = PathBuf::from(format!("/tmp/xsim-link-{}", process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (file, link) = (folder.join("real.png"), folder.join("link.png"));
+        fs::write(&file, b"old").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        write_whole(&link, b"new").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn standard_output_is_known_by_its_names() {
+        assert!(is_standard_output(Path::new("/dev/stdout")));
+        assert!(is_standard_output(Path::new("/dev/fd/1")));
+        // A Mac writes a file with this name.
+        assert!(!is_standard_output(Path::new("-")));
+        assert!(!is_standard_output(Path::new("/dev/stderr")));
     }
 
     #[test]
