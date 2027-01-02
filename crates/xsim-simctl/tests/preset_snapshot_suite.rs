@@ -781,8 +781,12 @@ fn bulk_preflight_leaves_first_device_intact_on_busy_or_live_second_device() {
             assert_eq!(out.exit_code, expected, "{line}: {}", out.stderr);
             assert!(marker.is_file());
             assert_eq!(load_device_set(&ctx.paths).unwrap(), set);
-            fs::File::open(&first.device_dir).unwrap().lock().unwrap();
+            // Closing is not enough: a program that another test is just starting holds a copy.
+            let probe = fs::File::open(&first.device_dir).unwrap();
+            probe.lock().unwrap();
+            probe.unlock().unwrap();
         }
+        guard.unlock().unwrap();
     }
     drop(std::os::unix::net::UnixStream::connect(root.join("serve.sock")).unwrap());
     server.join().unwrap();
