@@ -972,17 +972,22 @@ pub(crate) fn active_state_label(state: SessionState) -> Option<&'static str> {
 }
 
 fn touch_last_booted_at(ctx: &SimctlContext, udid: &str) -> SimctlOutcome {
-    if let Err(err) = update_device_set(&ctx.paths, |set| {
+    note_start(ctx, udid).map_or_else(
+        |err| SimctlOutcome::err(1, err),
+        |()| SimctlOutcome::ok_text(String::new()),
+    )
+}
+
+/// Remember when a simulator last started, and with it when its runtime was last used.
+fn note_start(ctx: &SimctlContext, udid: &str) -> Result<(), String> {
+    update_device_set(&ctx.paths, |set| {
         if let Some(stored) = set.devices.iter_mut().find(|d| d.udid == udid) {
             let now = now_epoch_secs();
             stored.last_booted_at = Some(now.to_string());
             crate::store::note_runtime_used(&ctx.paths, &stored.runtime_identifier, now)?;
         }
         Ok(())
-    }) {
-        return SimctlOutcome::err(1, err);
-    }
-    SimctlOutcome::ok_text(String::new())
+    })
 }
 
 fn select_unique_device_index(
@@ -1168,7 +1173,7 @@ fn run_boot_with_progress(
         "[boot 5/5] Simulator {} ({}) ready.",
         dev.name, dev.udid
     ));
-    touch_last_booted_at(ctx, &dev.udid)
+    SimctlOutcome::ok_text(String::new())
 }
 
 fn boot_and_flush(
@@ -1182,6 +1187,7 @@ fn boot_and_flush(
     if let Err(err) = flush_pending_offline_apps(ctx, &record, rt) {
         return Err(rollback_boot(ctx, &record, err));
     }
+    note_start(ctx, &dev.udid)?;
     Ok((record, watch))
 }
 
@@ -1947,7 +1953,9 @@ fn bootstatus_session(
         SessionState::Standby if boot_if_needed => {
             let rec =
                 active.ok_or_else(|| SimctlOutcome::err(1, "missing standby session record"))?;
-            resume_device(&ctx.paths, rec).map_err(failure)?
+            let resumed = resume_device(&ctx.paths, rec).map_err(failure)?;
+            note_start(ctx, &dev.udid).map_err(failure)?;
+            resumed
         }
         SessionState::Standby => {
             return Err(SimctlOutcome::err(
