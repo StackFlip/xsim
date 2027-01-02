@@ -2018,7 +2018,7 @@ fn wait_for_a_start(
     let start = Instant::now();
     let mut waiting = false;
     loop {
-        let (.., state, _) = resolve_device_and_session(ctx, &dev.udid)
+        let (.., state, _) = find_device_and_session(ctx, &dev.udid)
             .map_err(|(code, msg)| SimctlOutcome::err(code, msg))?;
         if state != SessionState::Dead {
             return Ok(());
@@ -2056,7 +2056,7 @@ pub(crate) fn exec_bootstatus(
 ) -> SimctlOutcome {
     let mut warnings = String::new();
     let timeout = bootstatus_timeout(&ctx.env_vars, &mut warnings);
-    let (dev, _, state, _) = match resolve_device_and_session(ctx, selector) {
+    let (dev, _, state, _) = match find_device_and_session(ctx, selector) {
         Ok(found) => found,
         Err((code, msg)) => return SimctlOutcome::err(code, msg).with_warnings(&warnings),
     };
@@ -2721,6 +2721,17 @@ pub(crate) fn resolve_device_and_session(
     ctx: &SimctlContext,
     selector: &str,
 ) -> Result<DeviceSessionTuple, (i32, String)> {
+    let found = find_device_and_session(ctx, selector)?;
+    ensure_session_resolved(found.2)?;
+    Ok(found)
+}
+
+/// Like [`resolve_device_and_session`], also while nobody can say yet whether the simulator runs, as when its
+/// container engine answers too late.
+fn find_device_and_session(
+    ctx: &SimctlContext,
+    selector: &str,
+) -> Result<DeviceSessionTuple, (i32, String)> {
     let (runtimes, set) = load_inventory(&ctx.paths).map_err(|e| (1, e))?;
     if selector != "booted"
         && let Some(dev) = set
@@ -2729,7 +2740,6 @@ pub(crate) fn resolve_device_and_session(
             .find(|d| d.udid.eq_ignore_ascii_case(selector))
     {
         let (rec, state) = reconcile_session(&ctx.paths, &dev.udid).map_err(|e| (1, e))?;
-        ensure_session_resolved(state)?;
         return Ok((dev.clone(), rec, state, runtimes));
     }
 
@@ -2740,7 +2750,6 @@ pub(crate) fn resolve_device_and_session(
     let sess_state = idx
         .and_then(|i| state.session_states.get(i).copied())
         .unwrap_or(SessionState::Dead);
-    ensure_session_resolved(sess_state)?;
     Ok((dev, rec, sess_state, runtimes))
 }
 
@@ -3654,6 +3663,32 @@ mod tests {
             let session = reconcile_session(&ctx.paths, &rec.udid).unwrap();
             assert_eq!(session, (None, SessionState::Dead));
             assert!(!device_layout(&ctx.paths, &rec.udid).session_json.exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bootstatus_waits_while_the_engine_gives_no_answer() {
+        let (root, mut ctx, mut rec) = selector_fixture();
+        rec.engine = root.join("no-engine").display().to_string();
+        rec.container_pid = None;
+        rec.container_starttime = None;
+        rec.serve_pid = Some(std::process::id());
+        rec.serve_starttime = crate::session::read_proc_starttime(std::process::id());
+        crate::store::save_session_record(&ctx.paths, &rec).unwrap();
+        let limit = ("XSIM_BOOTSTATUS_TIMEOUT_SECS".to_owned(), "1".to_owned());
+        ctx.env_vars.extend([limit]);
+        for boot_if_needed in [false, true] {
+            let start = Instant::now();
+            let out = exec_bootstatus(&ctx, &rec.udid, boot_if_needed, false);
+            // It ends at the limit, and not with "Unable to lookup in current state: Booting".
+            assert_eq!(out.exit_code, 1, "{}", out.stderr);
+            assert!(start.elapsed() >= Duration::from_secs(1));
+            assert!(
+                load_session_record(&ctx.paths, &rec.udid)
+                    .unwrap()
+                    .is_some()
+            );
         }
         fs::remove_dir_all(root).unwrap();
     }
