@@ -546,6 +546,10 @@ def stage_boot_configurations(
     device_unmigrated: bool = False,
     host_tz: str | None = None,
 ) -> dict[str, object]:
+    # `simctl logverbose` writes this file. A simulator has no log level for everything, but each program has one.
+    log_settings = session_dir / "device/data/Library/Preferences/Logging/com.apple.system.logging.plist"
+    log_debug = log_settings.is_file() and b"<key>System</key>" in log_settings.read_bytes()
+    log_mode = "debug" if log_debug else "off"
     session_darwin = darwin_path(CONTAINER_SESSION_MOUNT)
     overlay_darwin = darwin_path(CONTAINER_OVERLAY_MOUNT)
     prepared_darwin = darwin_path(CONTAINER_PREPARED_MOUNT)
@@ -605,6 +609,7 @@ def stage_boot_configurations(
         **{key: base_env[key] for key in HOME_KEYS},
         "DYLD_INSERT_LIBRARIES": sim_inject,
         "XSIM_BG_NICE_PROGS": ",".join(BACKGROUND_PROGRAMS),
+        **({"OS_ACTIVITY_MODE": log_mode} if log_debug else {}),
     }
     if metal_enabled:
         child_env["XSIM_METAL_HOST_BRIDGE"] = "1"
@@ -624,7 +629,7 @@ def stage_boot_configurations(
         self_env["ACTIVITY_LOG_STDERR"] = child_env["ACTIVITY_LOG_STDERR"] = "1"
     else:
         # The system log of the daemons costs start time. Apps, extensions and spawned programs write to it.
-        self_env["OS_ACTIVITY_MODE"] = "off"
+        self_env["OS_ACTIVITY_MODE"] = log_mode
 
     sim_label = f"org.xsim.device.{udid}.launchd_sim"
     binary_order = str(manifest.get("simulator_arch", "x86_64"))
@@ -750,7 +755,7 @@ def stage_boot_configurations(
                 merged["OBJC_PRINT_EXCEPTIONS"] = "YES"
                 merged["OBJC_PRINT_EXCEPTION_THROW"] = "YES"
         else:
-            merged["OS_ACTIVITY_MODE"] = "off"
+            merged["OS_ACTIVITY_MODE"] = log_mode
         job["EnvironmentVariables"] = merged
         job["StandardOutPath"] = f"{logs_darwin}/{label}.stdout.log"
         job["StandardErrorPath"] = f"{logs_darwin}/{label}.stderr.log"

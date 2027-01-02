@@ -2997,7 +2997,7 @@ int main(void) { return calls; }
     ) -> Path:
         rr, cs, manifest = self._stage_fixture(root)
         sess = root / name
-        sess.mkdir()
+        sess.mkdir(exist_ok=True)
         in_container_boot.stage_boot_configurations(
             session_dir=sess,
             runtime_root=rr,
@@ -3159,6 +3159,19 @@ int main(void) { return calls; }
                 job = self._assert_ondemand_job(sess / f"ui-config/jobs/{label}.plist", run_at_load=True)
                 self.assertEqual(job["Label"], label)
                 self.assertNotIn("StandardErrorPath", job)
+
+    def test_logverbose_lets_every_program_log_debug_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, settings, mode in (("quiet", {}, "off"), ("verbose", {"System": {"Enable": "debug"}}, "debug")):
+                folder = Path(tmp) / name / "device/data/Library/Preferences/Logging"
+                folder.mkdir(parents=True)
+                (folder / "com.apple.system.logging.plist").write_bytes(plistlib.dumps(settings))
+                sess = self._stage(Path(tmp), name)
+                bootstrap = plistlib.loads((sess / "config/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
+                self.assertEqual(bootstrap["Self"]["OS_ACTIVITY_MODE"], mode)
+                self.assertEqual(bootstrap["ChildDefaults"].get("OS_ACTIVITY_MODE", "off"), mode)
+                job = plistlib.loads((sess / "ui-config/jobs/com.apple.SpringBoard.plist").read_bytes())
+                self.assertEqual(job["EnvironmentVariables"]["OS_ACTIVITY_MODE"], mode)
 
     def test_capture_ui_daemon_logs_preserves_home_staging(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XSIM_CAPTURE_UI_DAEMON_LOGS": "1"}):
