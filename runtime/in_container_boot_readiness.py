@@ -792,14 +792,19 @@ def run_darling(
     env["DPREFIX"] = str(prefix)
     if env_extra:
         env.update(env_extra)
-    return subprocess.run(
-        ["darling", *args],
-        env=env,
-        check=check,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    try:
+        return subprocess.run(
+            ["darling", *args],
+            env=env,
+            check=check,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as err:
+        # The error report ends with this: how far the programs came.
+        err.add_note(f"stdout={err.stdout!r} stderr={err.stderr!r}")
+        raise
 
 
 def _run_deferred(

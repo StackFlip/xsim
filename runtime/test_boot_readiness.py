@@ -361,6 +361,18 @@ class HomeWaitTests(unittest.TestCase):
 
 
 class HostLaunchTests(unittest.TestCase):
+    def test_a_start_that_takes_too_long_tells_how_far_it_came(self) -> None:
+        with TemporaryDirectory() as folder:
+            darling = Path(folder, "darling")
+            darling.write_text("#!/bin/sh\necho services loaded\necho waiting for the parent >&2\nexec sleep 20\n")
+            darling.chmod(0o755)
+            path = {"PATH": f"{folder}:{os.environ['PATH']}"}
+            with patch.dict(os.environ, path), self.assertRaises(subprocess.TimeoutExpired) as caught:
+                readiness.run_darling(Path(folder), "shell", timeout=1.0)
+        report = "\n".join(caught.exception.__notes__)
+        self.assertIn("services loaded", report)
+        self.assertIn("waiting for the parent", report)
+
     def test_registration_without_import_and_stale_markers(self) -> None:
         for fail in (False, True):
             with self.subTest(fail=fail), TemporaryDirectory() as tmp:
